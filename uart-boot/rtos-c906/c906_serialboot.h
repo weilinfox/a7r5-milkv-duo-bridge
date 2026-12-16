@@ -48,12 +48,18 @@
 #define C906_DEFAULT_RESET_BIT       23U /* GP6 (Pin 9, PWR_GPIO[23]) */
 #define C906_DEFAULT_BUTTON_BIT      22U /* GP7 (Pin 10, PWR_GPIO[22]) */
 
-/* CV1800B / SG2002 Pinmux & Hardware Spinlock Addresses */
-#define CVI_PINMUX_GP4_REG           0x03001090UL /* FMUX_GPIO_FUNCSEL_PWR_SD1_D2 */
+/* CV1800B / SG2002 Pinmux & Hardware Spinlock Addresses
+ * Note: 0x03001090 is live-verified via `duo-pinmux -r GP4` on Milk-V Duo CV1800B
+ * (value 2 = UART2_TX, value 3 = GP4 / PWR_GPIO[19]).
+ * Hardware spinlocks reside at MAILBOX_REG_BASE (0x01900000) + 0x00C0 = 0x019000C0
+ * (8 locks; slot 0 is SPIN_MBOX, so use slot 7 for GPIO).
+ */
+#define CVI_PINMUX_GP4_REG           0x03001090UL /* Verified GP4 / PWR_SD1_D2 mux register */
 #define CVI_PINMUX_GP4_FUNC_UART2_TX 2U
 #define CVI_PINMUX_GP4_FUNC_GPIO     3U
-#define CVI_HW_SPINLOCK_BASE         0x01900000UL
-#define CVI_HW_SPINLOCK_GPIO_ID      0U
+#define CVI_HW_SPINLOCK_BASE         0x019000C0UL /* MAILBOX_REG_BASE + 0xC0 */
+#define CVI_HW_SPINLOCK_GPIO_ID      7U
+#define CVI_HW_SPINLOCK_C906_TAG     0x20U
 
 /* CV1800B / SG2002 RISC-V C906 rdtime clock frequency (25 MHz = 25 ticks/us) */
 #define C906_RDTIME_FREQ_HZ          25000000ULL

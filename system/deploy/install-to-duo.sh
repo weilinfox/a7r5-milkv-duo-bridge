@@ -187,10 +187,11 @@ deploy_local_rootfs() {
         fi
     fi
 
-    # Optional FAT boot / TF card partition layout
+    # Optional FAT boot / TF card partition layout (config/payload/LAST_STATUS.txt only;
+    # ext4 backups/logs live under /mnt/sd/r5-duo/ on the rootfs partition)
     if [ -n "$BOOT_DIR" ]; then
-        log_msg "Preparing TF card r5-duo directory in --boot-dir: ${BOOT_DIR}"
-        run_cmd mkdir -p "${BOOT_DIR}/r5-duo/backups" "${BOOT_DIR}/r5-duo/logs"
+        log_msg "Preparing TF card FAT32 r5-duo directory in --boot-dir: ${BOOT_DIR}"
+        run_cmd mkdir -p "${BOOT_DIR}/r5-duo"
         run_cmd cp "${SYSTEM_DIR}/init/r5-duo.conf" "${BOOT_DIR}/r5-duo/r5-duo.conf.example"
     fi
 
@@ -208,8 +209,12 @@ deploy_ssh() {
     fi
 
     remote_cmd="set -e"
+    remote_cmd="${remote_cmd}; if [ -x /etc/init.d/S99z-r5-duo-bridge ]; then /etc/init.d/S99z-r5-duo-bridge stop >/dev/null 2>&1 || true; fi"
     remote_cmd="${remote_cmd}; for pf in /var/run/r5-duo/service.pid /var/run/r5-duo/runner.lock /var/run/r5-duo/led.pid; do"
-    remote_cmd="${remote_cmd} if [ -f \"\$pf\" ]; then p=\$(cat \"\$pf\" 2>/dev/null || true); [ -n \"\$p\" ] && kill \"\$p\" 2>/dev/null || true; rm -f \"\$pf\"; fi; done"
+    remote_cmd="${remote_cmd} if [ -f \"\$pf\" ]; then p=\$(cat \"\$pf\" 2>/dev/null || true);"
+    remote_cmd="${remote_cmd} case \"\$p\" in ''|*[!0-9]*) ;; *) if [ -r \"/proc/\$p/cmdline\" ] && tr '\\0' ' ' < \"/proc/\$p/cmdline\" 2>/dev/null | grep -Eq 'r5-duo-runner|duo-led'; then kill \"\$p\" 2>/dev/null || true; fi ;; esac;"
+    remote_cmd="${remote_cmd} rm -f \"\$pf\"; fi; done"
+    remote_cmd="${remote_cmd}; rmdir /var/run/r5-duo/runner.lock.d /var/run/r5-duo/start.lock 2>/dev/null || true"
     remote_cmd="${remote_cmd}; killall duo_uart_boot r5_fastboot_cli 2>/dev/null || true"
     remote_cmd="${remote_cmd}; rm -f /opt/r5-duo/bin/duo_uart_boot /opt/r5-duo/bin/r5_fastboot_cli /etc/init.d/S99r5-duo-bridge"
     remote_cmd="${remote_cmd}; mkdir -p /opt/r5-duo/bin /opt/r5-duo/python /etc/init.d /mnt/system /mnt/sd/r5-duo/backups /mnt/sd/r5-duo/logs"
@@ -219,6 +224,7 @@ deploy_ssh() {
     else
         remote_cmd="${remote_cmd}; if [ ! -f /etc/r5-duo.conf ]; then cp /etc/r5-duo.conf.example /etc/r5-duo.conf; fi"
     fi
+    remote_cmd="${remote_cmd}; if [ -d /boot ] && [ -w /boot ]; then mkdir -p /boot/r5-duo && cp /etc/r5-duo.conf.example /boot/r5-duo/r5-duo.conf.example || true; fi"
     remote_cmd="${remote_cmd}; chown -R 0:0 /opt/r5-duo /etc/r5-duo.conf /etc/r5-duo.conf.example /etc/init.d/S99z-r5-duo-bridge /mnt/system/auto.sh"
     remote_cmd="${remote_cmd}; chmod 755 /opt/r5-duo/bin/* /etc/init.d/S99z-r5-duo-bridge /mnt/system/auto.sh"
     remote_cmd="${remote_cmd}; chmod 644 /etc/r5-duo.conf /etc/r5-duo.conf.example"

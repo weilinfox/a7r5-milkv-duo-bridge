@@ -56,27 +56,32 @@ log_msg() {
     printf '[duo-led] %s\n' "$1"
 }
 
+source_conf_file() {
+    _scf_path="$1"
+    [ -r "$_scf_path" ] || return 0
+    _scf_tmp="/tmp/.r5-duo-led-conf.$$"
+    if tr -d '\r' < "$_scf_path" > "$_scf_tmp" 2>/dev/null; then
+        # shellcheck disable=SC1090
+        . "$_scf_tmp"
+        rm -f "$_scf_tmp" 2>/dev/null || true
+    else
+        rm -f "$_scf_tmp" 2>/dev/null || true
+        # shellcheck disable=SC1090
+        . "$_scf_path"
+    fi
+}
+
 load_config() {
     if [ -n "$CONFIG_OVERRIDE" ]; then
         if [ ! -r "$CONFIG_OVERRIDE" ]; then
             log_msg "ERROR: config file not readable: ${CONFIG_OVERRIDE}"
             exit 2
         fi
-        # shellcheck disable=SC1090
-        . "$CONFIG_OVERRIDE"
+        source_conf_file "$CONFIG_OVERRIDE"
     else
-        if [ -r /etc/r5-duo.conf ]; then
-            # shellcheck disable=SC1091
-            . /etc/r5-duo.conf
-        fi
-        if [ -r "${SD_DATA_DIR}/r5-duo.conf" ]; then
-            # shellcheck disable=SC1090
-            . "${SD_DATA_DIR}/r5-duo.conf"
-        fi
-        if [ -r "${BOOT_DATA_DIR}/r5-duo.conf" ]; then
-            # shellcheck disable=SC1090
-            . "${BOOT_DATA_DIR}/r5-duo.conf"
-        fi
+        source_conf_file /etc/r5-duo.conf
+        source_conf_file "${SD_DATA_DIR}/r5-duo.conf"
+        source_conf_file "${BOOT_DATA_DIR}/r5-duo.conf"
     fi
 }
 

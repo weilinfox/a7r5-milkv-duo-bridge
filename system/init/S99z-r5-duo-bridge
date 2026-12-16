@@ -22,18 +22,24 @@ SD_DATA_DIR="/mnt/sd/r5-duo"
 BOOT_DATA_DIR="/boot/r5-duo"
 MULTI_EN_GPIO="373"
 
-if [ -r /etc/r5-duo.conf ]; then
-    # shellcheck disable=SC1091
-    . /etc/r5-duo.conf
-fi
-if [ -r "${SD_DATA_DIR}/r5-duo.conf" ]; then
-    # shellcheck disable=SC1090
-    . "${SD_DATA_DIR}/r5-duo.conf"
-fi
-if [ -r "${BOOT_DATA_DIR}/r5-duo.conf" ]; then
-    # shellcheck disable=SC1090
-    . "${BOOT_DATA_DIR}/r5-duo.conf"
-fi
+source_conf_file() {
+    _scf_path="$1"
+    [ -r "$_scf_path" ] || return 0
+    _scf_tmp="/tmp/.r5-duo-init-conf.$$"
+    if tr -d '\r' < "$_scf_path" > "$_scf_tmp" 2>/dev/null; then
+        # shellcheck disable=SC1090
+        . "$_scf_tmp"
+        rm -f "$_scf_tmp" 2>/dev/null || true
+    else
+        rm -f "$_scf_tmp" 2>/dev/null || true
+        # shellcheck disable=SC1090
+        . "$_scf_path"
+    fi
+}
+
+source_conf_file /etc/r5-duo.conf
+source_conf_file "${SD_DATA_DIR}/r5-duo.conf"
+source_conf_file "${BOOT_DATA_DIR}/r5-duo.conf"
 
 pid_matches_runner() {
     p="$1"
@@ -114,14 +120,28 @@ do_start() {
     return 0
 }
 
+signal_workflow_py() {
+    sig="$1"
+    py_pids="$(ps 2>/dev/null | awk '$0 !~ /awk/ && $0 ~ /r5_duo_workflow\.py/ {print $1}' || true)"
+    for pp in $py_pids; do
+        case "$pp" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if [ "$pp" != "$$" ] && [ "$pp" != "${PPID:-0}" ]; then
+            kill "-${sig}" "$pp" 2>/dev/null || true
+        fi
+    done
+}
+
 do_stop() {
     printf 'Stopping %s...\n' "$NAME"
 
     if [ -f "$PID_FILE" ]; then
         pid="$(cat "$PID_FILE" 2>/dev/null || true)"
         if pid_matches_runner "$pid"; then
-            # Gracefully notify active child tools first so .part files & MULTI_EN clean up
+            # Gracefully notify active child tools (C & Python) first so .part files & MULTI_EN clean up
             killall -TERM r5_fastboot_cli duo_uart_boot 2>/dev/null || true
+            signal_workflow_py TERM
             kill "$pid" 2>/dev/null || true
             i=0
             while [ "$i" -lt 5 ]; do
@@ -134,6 +154,7 @@ do_stop() {
             if pid_matches_runner "$pid"; then
                 kill -9 "$pid" 2>/dev/null || true
                 killall -9 r5_fastboot_cli duo_uart_boot 2>/dev/null || true
+                signal_workflow_py KILL
             fi
         fi
         rm -f "$PID_FILE"
@@ -149,9 +170,16 @@ do_stop() {
     fi
 
     # Ensure 1.8V Multi level-shifter OE (GP8 / MULTI_EN_GPIO) is isolated on stop
-    if [ -w "/sys/class/gpio/gpio${MULTI_EN_GPIO}/value" ]; then
-        printf '0' > "/sys/class/gpio/gpio${MULTI_EN_GPIO}/value" 2>/dev/null || true
-    fi
+    # (strictly refuse UART0 console GPIOs 496/497/508/509 and non-numeric values)
+    case "$MULTI_EN_GPIO" in
+        ''|*[!0-9]*|496|497|508|509)
+            ;;
+        *)
+            if [ -w "/sys/class/gpio/gpio${MULTI_EN_GPIO}/value" ]; then
+                printf '0' > "/sys/class/gpio/gpio${MULTI_EN_GPIO}/value" 2>/dev/null || true
+            fi
+            ;;
+    esac
 
     # Turn LED off cleanly so background blinker does not stay orphaned
     if [ -x "$LED_CTL" ]; then

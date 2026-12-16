@@ -173,9 +173,17 @@ if [ "$STATUS_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-# Check whether the mounted ext4 filesystem is smaller than its partition
+# Check whether the mounted ext4 filesystem is materially smaller than its partition
 # (recovers cleanly if a prior boot ran `parted` but powered off before `resize2fs`).
-FS_TOTAL_KB="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $2}' || printf '0')"
+# Note: `df -Pk` reports usable blocks excluding ext4 metadata (~2%-3.5% of partition
+# size: ~600 MiB on 32 GB SD, ~2.5 GiB on 128 GB SD), so require BOTH >= 128 MiB AND
+# >= 10% of the partition size before triggering an online `resize2fs` fast-path.
+FS_TOTAL_KB="$(df -Pk "$PART_DEV" 2>/dev/null | awk 'NR==2 {print $2}' || true)"
+case "$FS_TOTAL_KB" in
+    ''|*[!0-9]*)
+        FS_TOTAL_KB="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $2}' || printf '0')"
+        ;;
+esac
 case "$FS_TOTAL_KB" in
     ''|*[!0-9]*) FS_TOTAL_KB=0 ;;
 esac
@@ -187,8 +195,8 @@ NEED_FS_RESIZE=0
 if [ "$FREE_SECTORS" -ge "$THRESHOLD" ]; then
     NEED_PART_EXPAND=1
     NEED_FS_RESIZE=1
-elif [ "$FS_TOTAL_KB" -gt 0 ] && [ "$FS_GAP_KB" -ge 32768 ]; then
-    # Filesystem lags partition by >= 32 MiB (e.g. deferred/interrupted resize2fs)
+elif [ "$FS_TOTAL_KB" -gt 0 ] && [ "$FS_GAP_KB" -ge 131072 ] && [ "$FS_GAP_KB" -ge $((PART_KB / 10)) ]; then
+    # Filesystem lags partition by >= 128 MiB and >= 10% (interrupted resize2fs)
     NEED_FS_RESIZE=1
 fi
 

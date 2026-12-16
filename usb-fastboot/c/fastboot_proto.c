@@ -712,6 +712,13 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
 
             unsigned long rb_done = 0;
             for (;;) {
+                if (session_aborted(s)) {
+                    fprintf(err, "Readback aborted by signal for %s\n", dest);
+                    (void)close(fd);
+                    (void)unlink(part_path);
+                    s->last_error = FB_ERR_ABORTED;
+                    return -1;
+                }
                 ssize_t r = read(fd, io_buf, FB_CHUNK_SIZE);
                 if (r < 0) {
                     if (errno == EINTR) {

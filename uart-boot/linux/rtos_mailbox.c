@@ -155,7 +155,10 @@ int duo_rtos_mbox_tx_blob(duo_rtos_mbox_t *m, const uint8_t *data, size_t len)
      * so C906 emits the 30-cycle 2 kHz preamble and full 48000-baud 8O1 record
      * back-to-back with zero Linux mailbox jitter or carrier interleaving.
      */
-    if (duo_rtos_mbox_send_wait(m, DUO_SB_CMD_RECORD_BEGIN, (uint32_t)len, 300U, NULL) < 0) {
+    uint32_t reply = 0U;
+    if (duo_rtos_mbox_send_wait(m, DUO_SB_CMD_RECORD_BEGIN, (uint32_t)len, 300U, &reply) < 0 ||
+        reply != 0U) {
+        errno = (reply != 0U) ? EPROTO : errno;
         return -1;
     }
 
@@ -164,14 +167,23 @@ int duo_rtos_mbox_tx_blob(duo_rtos_mbox_t *m, const uint8_t *data, size_t len)
         size_t rem = len - offset;
         uint8_t n = (rem >= 3U) ? 3U : (uint8_t)rem;
         uint32_t packed = duo_sb_pack_inline3(data + offset, n);
-        if (duo_rtos_mbox_send_wait(m, DUO_SB_CMD_RECORD_DATA, packed, 500U, NULL) < 0) {
+        reply = 0U;
+        if (duo_rtos_mbox_send_wait(m, DUO_SB_CMD_RECORD_DATA, packed, 500U, &reply) < 0 ||
+            reply != 0U) {
+            errno = (reply != 0U) ? EPROTO : errno;
             return -1;
         }
         offset += n;
     }
 
     /* Commit: preamble (~15 ms) + up to 4100 bytes @ 48000 8O1 (~940 ms) */
-    return duo_rtos_mbox_send_wait(m, DUO_SB_CMD_RECORD_COMMIT, 0U, 2000U, NULL);
+    reply = 0U;
+    if (duo_rtos_mbox_send_wait(m, DUO_SB_CMD_RECORD_COMMIT, 0U, 2000U, &reply) < 0 ||
+        reply != 0U) {
+        errno = (reply != 0U) ? EPROTO : errno;
+        return -1;
+    }
+    return 0;
 }
 
 int duo_rtos_mbox_get_status(duo_rtos_mbox_t *m, uint32_t *status_out)

@@ -5,7 +5,7 @@
 > **安全原则**
 > 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
 > 2. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
-> 3. **载荷自备**：本仓库不包含原厂固件、BootROM 或相机侧 `fastboot.bin`（用户需自行放入 `/mnt/sd/r5-duo/fastboot.bin` 或 FAT32 `/boot/r5-duo/fastboot.bin`；若在配置中设置了 `PAYLOAD_SHA256`，启动前会先强制校验其 SHA-256）。
+> 3. **载荷自备**：本仓库不包含原厂固件、BootROM 或相机侧 `fastboot.bin`（用户需自行放入 `/mnt/sd/r5-duo/fastboot.bin` 或 FAT32 `/boot/r5-duo/fastboot.bin`；支持在 `r5-duo.conf` 中可选配置 `PAYLOAD_SHA256` 校验和与 32 位 BootROM 解锁码 `UNLOCK_CODE`，且自动兼容 Windows CRLF 换行）。
 
 ---
 
@@ -83,7 +83,7 @@ make check
 该命令依次完成：
 1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
 2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
-3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 54 项 `--dry-run` 及安全负向测试。
+3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 60 项 `--dry-run`、CRLF 配置解析及安全负向测试。
 
 ### 2. 为 Milk-V Duo 交叉编译静态 RISC-V 二进制
 - **Linux（Milk-V 官方工具链）**：
@@ -108,7 +108,7 @@ sh system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries
 # 方式 B：离线写入本地挂载的 Milk-V Duo rootfs / boot 分区
 sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path/to/boot --require-binaries
 ```
-随后将自备的 `fastboot.bin` 放入 Milk-V Duo TF 卡的 `/mnt/sd/r5-duo/fastboot.bin`，完成硬件安全检查后再连接相机上电。
+随后将自备的 `fastboot.bin` 放入 Milk-V Duo TF 卡的 `/mnt/sd/r5-duo/fastboot.bin`（或 FAT32 `/boot/r5-duo/fastboot.bin`）。如需启用 32 位 BootROM 解锁码或外接带 10 kΩ 上拉的 `GP7/SW1` 模式按键，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `UNLOCK_CODE="0x..."` 或 `ENABLE_MODE_BUTTON="1"`（裸板默认 `ENABLE_MODE_BUTTON="0"`，避免 `GP7` 内部下拉误入桥接模式）。完成硬件安全检查后再连接相机上电。
 
 ---
 

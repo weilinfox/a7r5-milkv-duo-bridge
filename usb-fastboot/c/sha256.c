@@ -83,6 +83,9 @@ static void sha256_transform(sha256_ctx_t *ctx, const uint8_t block[64]) {
 }
 
 void sha256_init(sha256_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
     ctx->state[0] = 0x6a09e667U;
     ctx->state[1] = 0xbb67ae85U;
     ctx->state[2] = 0x3c6ef372U;
@@ -124,6 +127,9 @@ void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
 }
 
 void sha256_final(sha256_ctx_t *ctx, uint8_t digest[SHA256_DIGEST_LEN]) {
+    if (ctx == NULL || digest == NULL) {
+        return;
+    }
     uint64_t total_bits = ctx->bitlen + ((uint64_t)ctx->buflen * 8U);
     size_t i = ctx->buflen;
 
@@ -155,6 +161,9 @@ void sha256_final(sha256_ctx_t *ctx, uint8_t digest[SHA256_DIGEST_LEN]) {
 }
 
 void sha256_buffer(const uint8_t *data, size_t len, uint8_t digest[SHA256_DIGEST_LEN]) {
+    if (digest == NULL) {
+        return;
+    }
     sha256_ctx_t ctx;
     sha256_init(&ctx);
     if (len > 0 && data != NULL) {
@@ -164,6 +173,9 @@ void sha256_buffer(const uint8_t *data, size_t len, uint8_t digest[SHA256_DIGEST
 }
 
 void sha256_to_hex(const uint8_t digest[SHA256_DIGEST_LEN], char hex[SHA256_HEX_LEN]) {
+    if (digest == NULL || hex == NULL) {
+        return;
+    }
     static const char LUT[] = "0123456789abcdef";
     for (size_t i = 0; i < SHA256_DIGEST_LEN; i++) {
         hex[i * 2]     = LUT[(digest[i] >> 4) & 0x0fU];

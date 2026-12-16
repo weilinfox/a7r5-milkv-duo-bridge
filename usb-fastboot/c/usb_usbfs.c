@@ -258,10 +258,8 @@ static int usbfs_bulk_write(usb_transport_t *t, const uint8_t *buf, size_t len,
         xfer.timeout = timeout_ms;
         xfer.data = (void *)(buf + done);
 
-        int r;
-        do {
-            r = ioctl(ctx->fd, USBDEVFS_BULK, &xfer);
-        } while (r < 0 && errno == EINTR);
+        /* Do not loop on EINTR so SIGINT/SIGTERM wakes immediately and cleans up .part files. */
+        int r = ioctl(ctx->fd, USBDEVFS_BULK, &xfer);
 
         if (r < 0) {
             if (transferred != NULL) {
@@ -306,10 +304,8 @@ static int usbfs_bulk_read(usb_transport_t *t, uint8_t *buf, size_t len,
     xfer.timeout = timeout_ms;
     xfer.data = buf;
 
-    int r;
-    do {
-        r = ioctl(ctx->fd, USBDEVFS_BULK, &xfer);
-    } while (r < 0 && errno == EINTR);
+    /* Do not loop on EINTR so SIGINT/SIGTERM wakes immediately and cleans up .part files. */
+    int r = ioctl(ctx->fd, USBDEVFS_BULK, &xfer);
 
     if (r < 0) {
         if (transferred != NULL) {

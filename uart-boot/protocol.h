@@ -24,7 +24,18 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__
 #include <string.h>
+#endif
+
+static inline void ub_copy_bytes(void *dst, const void *src, size_t len)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < len; i++) {
+        d[i] = s[i];
+    }
+}
 
 #ifdef __linux__
 #include <sys/ioctl.h>
@@ -168,7 +179,7 @@ static inline size_t ub_frame_encode(uint8_t type,
     out_buf[0] = type;
     ub_write_le16(&out_buf[1], payload_len);
     if (payload_len > 0) {
-        memcpy(&out_buf[3], payload, payload_len);
+        ub_copy_bytes(&out_buf[3], payload, payload_len);
     }
     return total;
 }
@@ -198,7 +209,7 @@ static inline ub_err_code_t ub_frame_decode(const uint8_t *in_buf,
     out_frame->type = in_buf[0];
     out_frame->payload_len = plen;
     if (plen > 0) {
-        memcpy(out_frame->payload, &in_buf[3], plen);
+        ub_copy_bytes(out_frame->payload, &in_buf[3], plen);
     }
     return UB_ERR_OK;
 }
@@ -268,7 +279,7 @@ static inline int ub_parser_feed(ub_parser_t *p, uint8_t byte, ub_frame_t *out_f
     if (p->body_got == p->body_len) {
         out_frame->type = p->hdr[0];
         out_frame->payload_len = p->body_len;
-        memcpy(out_frame->payload, p->body, p->body_len);
+        ub_copy_bytes(out_frame->payload, p->body, p->body_len);
         p->hdr_got = 0;
         p->body_len = 0;
         p->body_got = 0;
@@ -329,7 +340,7 @@ static inline size_t brom_build_record(uint16_t cmd_type,
     ub_write_le16(&out_rec[4], cmd_type);
     ub_write_le32(&out_rec[6], value);
     if (payload_len > 0) {
-        memcpy(&out_rec[10], payload, payload_len);
+        ub_copy_bytes(&out_rec[10], payload, payload_len);
     }
 
     uint32_t crc = ub_crc32_ieee(out_rec, body_len);

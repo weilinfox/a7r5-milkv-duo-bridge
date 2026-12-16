@@ -35,7 +35,7 @@ system/
 | `GP4` | Pin 6 | Camera UART TX (`UART2_TX`, or `UART4_TX`) | `/dev/ttyS2` (configurable) | Configured via `duo-pinmux`; connect through 1.8V open-drain / level-shifter circuit |
 | `GP5` | Pin 7 | Camera UART RX (`UART2_RX`, or `UART4_RX`) | `/dev/ttyS2` (configurable) | Configured via `duo-pinmux`; connect through 1.8V level-shifter circuit |
 | `GP6` | Pin 9 | Camera RESET GPIO | `GPIO 375` (`direction=in`) | **Forced to Input / Hi-Z at boot** so camera is never held in reset or driven with 3.3V |
-| `GP7` | Pin 10 | Mode / Trigger Button | `GPIO 374` (active-low input) | **Requires external `10 kΩ` pull-up to `3V3`** (CV1800B/SG2002 reset pad is `[PD]`); HIGH = `readonly`, LOW = `bridge` (set `ENABLE_MODE_BUTTON="0"` on bare Duo without pull-up) |
+| `GP7` | Pin 10 | Mode / Trigger Button | `GPIO 374` (active-low input) | Defaults to `ENABLE_MODE_BUTTON="0"` so a bare Milk-V Duo (CV1800B/SG2002 reset `[PD]`) boots cleanly into `readonly`; set `ENABLE_MODE_BUTTON="1"` on carrier boards with an external `10 kΩ` pull-up to `3V3` (HIGH = `readonly`, LOW = `bridge`) |
 | `GP8` | Pin 11 | 1.8V Level-Shifter `OE` (`MULTI_EN`) | `GPIO 373` (`direction=out`, `0`) | **Forced LOW (Hi-Z isolated) at boot/idle/exit**; driven HIGH only during active UART TX/RX |
 | `GP12` / `GP13` | Pin 16 / 17 | Debug UART0 Console | `/dev/ttyS0` | **STRICTLY UNTOUCHED** (enforced on pin names, `/dev/ttyS0`, and GPIOs `496/497/508/509`) |
 | Onboard Blue LED | Onboard | Status Indicator | `LED_GPIO="auto"` (`440` Duo 64M / `354` Duo 256M) | Auto-detected from `/mnt/system/blink.sh*` or board model; conflicting `blink.sh` disabled automatically |
@@ -138,7 +138,7 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
     └── r5-duo-*.log         # Timestamped orchestrator logs
 ```
 
-> **Payload Policy:** `fastboot.bin` is **never** bundled in this repository. If `/mnt/sd/r5-duo/fastboot.bin` is missing at boot in `readonly` mode, Milk-V Duo immediately flashes **3 blinks + 1.5s pause (`err-payload`)** and records the state in `/mnt/sd/r5-duo/LAST_STATUS.txt`.
+> **Payload & Optional Config Policy:** `fastboot.bin` is **never** bundled in this repository (place it at `/mnt/sd/r5-duo/fastboot.bin` or FAT32 `/boot/r5-duo/fastboot.bin`). If missing at boot in `readonly` mode, Milk-V Duo immediately flashes **3 blinks + 1.5s pause (`err-payload`)** and mirrors `LAST_STATUS.txt` to both `/mnt/sd/r5-duo/LAST_STATUS.txt` and `/boot/r5-duo/LAST_STATUS.txt`. Optional `PAYLOAD_SHA256` (64-hex pin), `UNLOCK_CODE` (32-bit BootROM unlock code such as `0x12345678`), and `ENABLE_MODE_BUTTON="1"` (for carrier boards with external 10 kΩ pull-up on `GP7`) can be set in `/boot/r5-duo/r5-duo.conf` (CRLF-safe for macOS/Windows editing).
 
 ---
 

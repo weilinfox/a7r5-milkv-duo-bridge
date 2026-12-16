@@ -32,6 +32,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -130,9 +131,9 @@ typedef struct {
     /* Linux backend continuous 48000-baud 8O1 carrier worker */
     pthread_mutex_t    tx_lock;
     pthread_t          carrier_thread;
-    bool               carrier_thread_running;
-    volatile bool      carrier_enabled;
-    volatile bool      tx_paused;
+    _Atomic bool       carrier_thread_running;
+    _Atomic bool       carrier_enabled;
+    _Atomic bool       tx_paused;
     uint32_t           active_baud;
     bool               active_odd_parity;
     uint64_t           carrier_last_activity_ms;
@@ -285,7 +286,10 @@ static void hw_cleanup(duo_hw_ctx_t *hw)
     }
     hw->carrier_enabled = false;
     if (hw->carrier_thread_running) {
+        pthread_mutex_lock(&hw->tx_lock);
+        hw->carrier_enabled = false;
         hw->carrier_thread_running = false;
+        pthread_mutex_unlock(&hw->tx_lock);
         pthread_join(hw->carrier_thread, NULL);
     }
     if (hw->kind == BACKEND_RTOS && duo_rtos_mbox_is_available(&hw->mbox)) {
@@ -393,11 +397,11 @@ static int hw_tx_blob(duo_hw_ctx_t *hw, const uint8_t *data, size_t len)
     pthread_mutex_lock(&hw->tx_lock);
     int rc = duo_uart_set_config(&hw->uart, BROM_PREAMBLE_BAUD_RATE, false);
     if (rc == 0) {
+        hw->active_baud = BROM_PREAMBLE_BAUD_RATE;
+        hw->active_odd_parity = false;
         rc = duo_uart_write_all(&hw->uart, preamble, sizeof(preamble));
     }
-    if (rc == 0) {
-        rc = duo_uart_drain(&hw->uart);
-    }
+    /* TCSETSW2 inside duo_uart_set_config drains preamble TX once before switching baud */
     if (rc == 0) {
         rc = duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true);
     }
@@ -409,6 +413,13 @@ static int hw_tx_blob(duo_hw_ctx_t *hw, const uint8_t *data, size_t len)
     if (rc == 0) {
         rc = duo_uart_drain(&hw->uart);
         hw->carrier_last_activity_ms = monotonic_ms();
+    } else if (hw->carrier_enabled &&
+               (hw->active_baud != BROM_BAUD_RATE || !hw->active_odd_parity)) {
+        /* Never leave hardware UART stuck at 20000 8N1 after a partial TX error */
+        if (duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true) == 0) {
+            hw->active_baud = BROM_BAUD_RATE;
+            hw->active_odd_parity = true;
+        }
     }
     pthread_mutex_unlock(&hw->tx_lock);
     hw->tx_paused = false;

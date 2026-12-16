@@ -53,27 +53,32 @@ log_msg() {
     printf '[duo-usb-host] %s\n' "$1"
 }
 
+source_conf_file() {
+    _scf_path="$1"
+    [ -r "$_scf_path" ] || return 0
+    _scf_tmp="/tmp/.r5-duo-usb-conf.$$"
+    if tr -d '\r' < "$_scf_path" > "$_scf_tmp" 2>/dev/null; then
+        # shellcheck disable=SC1090
+        . "$_scf_tmp"
+        rm -f "$_scf_tmp" 2>/dev/null || true
+    else
+        rm -f "$_scf_tmp" 2>/dev/null || true
+        # shellcheck disable=SC1090
+        . "$_scf_path"
+    fi
+}
+
 load_config() {
     if [ -n "$CONFIG_OVERRIDE" ]; then
         if [ ! -r "$CONFIG_OVERRIDE" ]; then
             log_msg "ERROR: config file not readable: ${CONFIG_OVERRIDE}"
             exit 2
         fi
-        # shellcheck disable=SC1090
-        . "$CONFIG_OVERRIDE"
+        source_conf_file "$CONFIG_OVERRIDE"
     else
-        if [ -r /etc/r5-duo.conf ]; then
-            # shellcheck disable=SC1091
-            . /etc/r5-duo.conf
-        fi
-        if [ -r "${SD_DATA_DIR}/r5-duo.conf" ]; then
-            # shellcheck disable=SC1090
-            . "${SD_DATA_DIR}/r5-duo.conf"
-        fi
-        if [ -r "${BOOT_DATA_DIR:-/boot/r5-duo}/r5-duo.conf" ]; then
-            # shellcheck disable=SC1090
-            . "${BOOT_DATA_DIR:-/boot/r5-duo}/r5-duo.conf"
-        fi
+        source_conf_file /etc/r5-duo.conf
+        source_conf_file "${SD_DATA_DIR}/r5-duo.conf"
+        source_conf_file "${BOOT_DATA_DIR:-/boot/r5-duo}/r5-duo.conf"
     fi
 }
 
@@ -164,11 +169,13 @@ switch_to_host() {
         return 0
     fi
 
-    # Wait briefly for S99user's background usb.sh/run_usb.sh boot hook to finish
-    # so it cannot race and flip /proc/cviusb/otg_role back to 'device'.
+    # Wait briefly for S99user's background usb.sh/uhubon.sh/run_usb.sh boot hook
+    # to finish so it cannot race and flip /proc/cviusb/otg_role back to 'device'.
+    # Note: S99user sources `. /mnt/system/usb.sh &` in a forked subshell whose
+    # cmdline remains `/bin/sh /etc/init.d/S99user start` until it spawns uhubon.sh.
     wait_usb=0
     while [ "$wait_usb" -lt 5 ]; do
-        bg_usb="$(ps 2>/dev/null | awk '$0 !~ /duo-usb-host/ && $0 !~ /awk/ && $0 ~ /(^|[ \/])(usb|usb-ncm|usb-rndis|run_usb)\.sh([ ]|$)/ {print $1}' || true)"
+        bg_usb="$(ps 2>/dev/null | awk '$0 !~ /duo-usb-host/ && $0 !~ /awk/ && $0 ~ /(^|[ \/])(S99user|(usb|usb-ncm|usb-rndis|run_usb|uhubon)\.sh)([ ]|$)/ {print $1}' || true)"
         if [ -z "$bg_usb" ]; then
             break
         fi

@@ -150,6 +150,30 @@ if "${SYSTEM_DIR}/bin/duo-led.sh" --dry-run --config "$TMP_BAD_CONF" status >/de
 else
     pass_check "duo-led.sh blocks numeric UART0 GPIO 496"
 fi
+cat "$CONF_FILE" > "$TMP_BAD_CONF"
+printf '\nMULTI_EN_GPIO="496"\n' >> "$TMP_BAD_CONF"
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$TMP_BAD_CONF" --mode readonly --once >/dev/null 2>&1; then
+    fail_check "r5-duo-runner.sh blocks MULTI_EN_GPIO=496"
+else
+    pass_check "r5-duo-runner.sh blocks MULTI_EN_GPIO=496"
+fi
+cat "$CONF_FILE" > "$TMP_BAD_CONF"
+printf '\nUNLOCK_CODE="0x1234 bad"\n' >> "$TMP_BAD_CONF"
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$TMP_BAD_CONF" --mode readonly --once >/dev/null 2>&1; then
+    fail_check "r5-duo-runner.sh rejects malformed UNLOCK_CODE"
+else
+    pass_check "r5-duo-runner.sh rejects malformed UNLOCK_CODE"
+fi
+# Positive safety check: Windows CRLF-formatted r5-duo.conf (FAT32 edit) must source cleanly
+printf 'R5_MODE="readonly"\r\n\r\nENABLE_MODE_BUTTON="0"\r\nUNLOCK_CODE="0x12345678"\r\nPAYLOAD_SHA256="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"\r\n' > "$TMP_BAD_CONF"
+run_test "duo-pinmux-setup.sh accepts CRLF config" \
+    "${SYSTEM_DIR}/bin/duo-pinmux-setup.sh" --dry-run --config "$TMP_BAD_CONF"
+run_test "duo-led.sh accepts CRLF config" \
+    "${SYSTEM_DIR}/bin/duo-led.sh" --dry-run --config "$TMP_BAD_CONF" status
+run_test "duo-usb-host.sh accepts CRLF config" \
+    "${SYSTEM_DIR}/bin/duo-usb-host.sh" --dry-run --config "$TMP_BAD_CONF" status
+run_test "r5-duo-runner.sh accepts CRLF config + uppercase PAYLOAD_SHA256 + hex UNLOCK_CODE" \
+    "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$TMP_BAD_CONF" --mode readonly --backend c --once
 rm -f "$TMP_BAD_CONF"
 
 # Negative safety check: explicit unreadable --config must fail instead of falling back

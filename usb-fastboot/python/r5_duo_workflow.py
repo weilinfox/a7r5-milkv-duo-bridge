@@ -582,6 +582,7 @@ def inspect_logical_image(image_bytes: bytes | memoryview) -> dict[str, Any]:
 
 def inspect_logical_image_file(img_path: Path) -> dict[str, Any]:
     """Memory-mapped FAT12 + BK4 inspection to keep RSS low on 64 MB Milk-V Duo."""
+    require(img_path.stat().st_size >= 512, "FAT12 image truncated")
     with img_path.open("rb") as f:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             return inspect_logical_image(mm)
@@ -655,6 +656,9 @@ def cmd_backup(args: argparse.Namespace) -> int:
         cfg["fastboot_cli_bin"] = args.fastboot_bin
     if args.wait_usb_ms is not None:
         cfg["usb_wait_timeout_ms"] = args.wait_usb_ms
+    if args.unlock_code is not None:
+        cfg["unlock_code"] = args.unlock_code
+        cfg = validate_config(cfg)
 
     cli_bin = cfg["fastboot_cli_bin"]
     require(Path(cli_bin).exists(), f"r5_fastboot_cli not found: {cli_bin}")
@@ -1115,6 +1119,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_bak.add_argument("--payload", help="Override fastboot.bin payload path")
     p_bak.add_argument("--fastboot-bin", help="Override r5_fastboot_cli binary path")
     p_bak.add_argument("--wait-usb-ms", type=int, help="Override USB enumeration wait timeout (ms)")
+    p_bak.add_argument("--unlock-code", help="Optional 32-bit BootROM unlock code (e.g. 0x12345678)")
     p_bak.add_argument("--skip-uart-inject", action="store_true", help="Skip UART boot (camera already in RAM fastboot)")
     p_bak.add_argument("--no-reboot", action="store_true", help="Do not send reboot after backup")
     p_bak.set_defaults(func=cmd_backup)

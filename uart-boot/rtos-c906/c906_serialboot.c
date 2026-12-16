@@ -35,13 +35,17 @@ static inline volatile uint32_t *gpio_reg(uintptr_t base, uintptr_t offset)
 
 static inline void hw_spinlock_acquire(uintptr_t spinlock_base, uint32_t lock_id)
 {
-#if defined(__riscv)
-    if (spinlock_base == 0U) {
+#if defined(__riscv) && !defined(__linux__)
+    if (spinlock_base == 0U || lock_id >= 8U) {
         return;
     }
     volatile uint32_t *reg = (volatile uint32_t *)(spinlock_base + (uintptr_t)lock_id * 4U);
-    while (*reg != 0U) {
-        /* Wait for CV1800B hardware spinlock ownership */
+    /* Cvitek hardware spinlock: write non-zero owner tag and read back to confirm ownership */
+    for (;;) {
+        *reg = CVI_HW_SPINLOCK_C906_TAG;
+        if ((*reg & 0xFFU) == CVI_HW_SPINLOCK_C906_TAG) {
+            break;
+        }
     }
 #else
     (void)spinlock_base;
@@ -51,12 +55,13 @@ static inline void hw_spinlock_acquire(uintptr_t spinlock_base, uint32_t lock_id
 
 static inline void hw_spinlock_release(uintptr_t spinlock_base, uint32_t lock_id)
 {
-#if defined(__riscv)
-    if (spinlock_base == 0U) {
+#if defined(__riscv) && !defined(__linux__)
+    if (spinlock_base == 0U || lock_id >= 8U) {
         return;
     }
     volatile uint32_t *reg = (volatile uint32_t *)(spinlock_base + (uintptr_t)lock_id * 4U);
-    *reg = 0U;
+    /* Cvitek hardware spinlock: writing the owner tag back releases the lock */
+    *reg = CVI_HW_SPINLOCK_C906_TAG;
 #else
     (void)spinlock_base;
     (void)lock_id;
@@ -65,15 +70,38 @@ static inline void hw_spinlock_release(uintptr_t spinlock_base, uint32_t lock_id
 
 static inline void dcache_invalidate_range(uintptr_t addr, size_t len)
 {
-#if defined(__riscv)
-    /* T-Head C906 64-byte cache line invalidation for non-coherent DRAM shmem */
-    uintptr_t p = addr & ~(uintptr_t)63U;
-    uintptr_t end = addr + len;
-    while (p < end) {
-        __asm__ volatile(".long 0x02a5000b" :: "r"(p) : "memory"); /* th.dcache.ipa a0 */
-        p += 64U;
+#if defined(__riscv) && !defined(__linux__)
+    if (len == 0U) {
+        return;
     }
-    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    /* T-Head C906 64-byte cache line invalidation (explicitly bind rs1 = a0) */
+    uintptr_t p = addr & ~(uintptr_t)63U;
+    size_t lines = ((size_t)(addr - p) + len + 63U) / 64U;
+    for (size_t i = 0; i < lines; i++, p += 64U) {
+        register uintptr_t a0 __asm__("a0") = p;
+        __asm__ volatile(".long 0x02a5000b" :: "r"(a0) : "memory"); /* th.dcache.ipa a0 */
+    }
+    __asm__ volatile(".long 0x0190000b\n\tfence iorw, iorw" ::: "memory"); /* th.sync.s */
+#else
+    (void)addr;
+    (void)len;
+#endif
+}
+
+static inline void dcache_clean_range(uintptr_t addr, size_t len)
+{
+#if defined(__riscv) && !defined(__linux__)
+    if (len == 0U) {
+        return;
+    }
+    /* T-Head C906 64-byte cache line clean back to DRAM (explicitly bind rs1 = a0) */
+    uintptr_t p = addr & ~(uintptr_t)63U;
+    size_t lines = ((size_t)(addr - p) + len + 63U) / 64U;
+    for (size_t i = 0; i < lines; i++, p += 64U) {
+        register uintptr_t a0 __asm__("a0") = p;
+        __asm__ volatile(".long 0x0295000b" :: "r"(a0) : "memory"); /* th.dcache.cpa a0 */
+    }
+    __asm__ volatile(".long 0x0190000b\n\tfence iorw, iorw" ::: "memory"); /* th.sync.s */
 #else
     (void)addr;
     (void)len;
@@ -82,7 +110,7 @@ static inline void dcache_invalidate_range(uintptr_t addr, size_t len)
 
 static inline void c906_set_tx_pinmux(c906_serialboot_ctx_t *ctx, bool gpio_mode)
 {
-#if defined(__riscv)
+#if defined(__riscv) && !defined(__linux__)
     if (!ctx || ctx->pinmux_tx_reg == 0U) {
         return;
     }
@@ -167,9 +195,10 @@ void c906_serialboot_init(c906_serialboot_ctx_t *ctx,
     if (!ctx) {
         return;
     }
+    bool is_real_rtcsys = (gpio_base == CVI_RTCSYS_GPIO_BASE);
     ctx->gpio_base        = gpio_base;
-    ctx->pinmux_tx_reg    = (gpio_base != 0U) ? CVI_PINMUX_GP4_REG : 0U;
-    ctx->spinlock_base    = (gpio_base != 0U) ? CVI_HW_SPINLOCK_BASE : 0U;
+    ctx->pinmux_tx_reg    = (is_real_rtcsys && tx_bit == C906_DEFAULT_TX_BIT) ? CVI_PINMUX_GP4_REG : 0U;
+    ctx->spinlock_base    = is_real_rtcsys ? CVI_HW_SPINLOCK_BASE : 0U;
     ctx->tx_bit           = tx_bit;
     ctx->reset_bit        = reset_bit;
     ctx->baud_rate        = BROM_BAUD_RATE;
@@ -282,15 +311,22 @@ void c906_serialboot_carrier_tick(c906_serialboot_ctx_t *ctx)
     if (!ctx || !ctx->initialized || !ctx->carrier_active || ctx->tx_busy || ctx->baud_rate == 0U) {
         return;
     }
+#ifdef FREERTOS_BUILD
+    taskENTER_CRITICAL();
+    if (!ctx->carrier_active || ctx->tx_busy) {
+        taskEXIT_CRITICAL();
+        return;
+    }
+#endif
     /* 4 kHz square wave at 48000 bps: 6 bit-cells HIGH (Hi-Z), 6 bit-cells LOW */
     uint64_t t0 = c906_rdtime();
     gpio_od_set(ctx->gpio_base, ctx->tx_bit, false);
     wait_until_tick(bit_deadline(t0, 6U, ctx->baud_rate));
-    if (ctx->tx_busy || !ctx->carrier_active) {
-        return;
-    }
     gpio_od_set(ctx->gpio_base, ctx->tx_bit, true);
     wait_until_tick(bit_deadline(t0, 12U, ctx->baud_rate));
+#ifdef FREERTOS_BUILD
+    taskEXIT_CRITICAL();
+#endif
 }
 
 void c906_serialboot_emit_preamble(c906_serialboot_ctx_t *ctx)
@@ -298,6 +334,9 @@ void c906_serialboot_emit_preamble(c906_serialboot_ctx_t *ctx)
     if (!ctx || !ctx->initialized || ctx->baud_rate == 0U) {
         return;
     }
+#ifdef FREERTOS_BUILD
+    taskENTER_CRITICAL();
+#endif
     /* 30 cycles of 2 kHz square wave: 12 bit-cells LOW, 12 bit-cells HIGH */
     for (uint32_t cycle = 0; cycle < 30U; cycle++) {
         uint64_t t0 = c906_rdtime();
@@ -306,6 +345,9 @@ void c906_serialboot_emit_preamble(c906_serialboot_ctx_t *ctx)
         gpio_od_set(ctx->gpio_base, ctx->tx_bit, false);
         wait_until_tick(bit_deadline(t0, 24U, ctx->baud_rate));
     }
+#ifdef FREERTOS_BUILD
+    taskEXIT_CRITICAL();
+#endif
 }
 
 void c906_uart_tx_buffer_od(c906_serialboot_ctx_t *ctx, const uint8_t *buf, size_t len)
@@ -433,12 +475,14 @@ int c906_serialboot_handle_cmdqu(c906_serialboot_ctx_t *ctx, duo_mbox_msg_t *msg
             blob->length == 0U ||
             blob->length > BROM_MAX_RECORD_SIZE) {
             blob->status = 1U;
+            dcache_clean_range((uintptr_t)&blob->status, sizeof(blob->status));
             msg->param = 1U;
             return -1;
         }
         uint32_t calc_crc = ub_crc32_ieee((const uint8_t *)blob->data, blob->length);
         if (calc_crc != blob->crc32) {
             blob->status = 2U;
+            dcache_clean_range((uintptr_t)&blob->status, sizeof(blob->status));
             msg->param = 2U;
             return -1;
         }
@@ -453,6 +497,7 @@ int c906_serialboot_handle_cmdqu(c906_serialboot_ctx_t *ctx, duo_mbox_msg_t *msg
         }
         ctx->tx_busy = false;
         blob->status = 0U;
+        dcache_clean_range((uintptr_t)&blob->status, sizeof(blob->status));
         msg->param = 0U;
         return 0;
     }

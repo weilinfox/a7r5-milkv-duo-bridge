@@ -344,6 +344,7 @@ static void test_mock_info_okay_fail_and_upload(void) {
     ASSERT_EQ_INT(fb_execute_command(&s, upload_arg), -1);
 
     unlink(tmpl);
+    fb_session_destroy(&s);
     if (nul != stderr) fclose(nul);
 }
 
@@ -453,6 +454,7 @@ static void test_write_slots_sha256_pinning_and_state_machine(void) {
     unlink(big_tmpl);
 
     unlink(tmpl);
+    fb_session_destroy(&s);
     if (nul != stderr) fclose(nul);
 }
 

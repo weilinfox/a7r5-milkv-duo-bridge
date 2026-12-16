@@ -34,7 +34,7 @@ BACKEND_OVERRIDE=""
 
 # Defaults (overridden by /etc/r5-duo.conf, /mnt/sd/r5-duo/r5-duo.conf, /boot/r5-duo/r5-duo.conf)
 R5_MODE="readonly"
-ENABLE_MODE_BUTTON="1"
+ENABLE_MODE_BUTTON="0"
 BUTTON_HELD_MODE="bridge"
 MANUAL_BUTTON_TRIGGER="1"
 BRIDGE_ENABLE_USB_HOST="0"
@@ -157,6 +157,12 @@ set_led() {
 
 set_multi_en() {
     state="$1"
+    case "$MULTI_EN_GPIO" in
+        ''|*[!0-9]*|496|497|508|509)
+            log_msg "ERROR: Refusing unsafe MULTI_EN_GPIO='${MULTI_EN_GPIO}' (non-numeric or reserved Debug UART0 console GPIO)"
+            return 1
+            ;;
+    esac
     if [ "$DRY_RUN" -eq 1 ]; then
         log_msg "[dry-run] would set MULTI_EN (GPIO ${MULTI_EN_GPIO}) = ${state}"
         return 0
@@ -181,27 +187,32 @@ set_multi_en() {
     fi
 }
 
+source_conf_file() {
+    _scf_path="$1"
+    [ -r "$_scf_path" ] || return 0
+    _scf_tmp="/tmp/.r5-duo-runner-conf.$$"
+    if tr -d '\r' < "$_scf_path" > "$_scf_tmp" 2>/dev/null; then
+        # shellcheck disable=SC1090
+        . "$_scf_tmp"
+        rm -f "$_scf_tmp" 2>/dev/null || true
+    else
+        rm -f "$_scf_tmp" 2>/dev/null || true
+        # shellcheck disable=SC1090
+        . "$_scf_path"
+    fi
+}
+
 load_config() {
     if [ -n "$CONFIG_OVERRIDE" ]; then
         if [ ! -r "$CONFIG_OVERRIDE" ]; then
             printf '[r5-duo-runner] ERROR: config file not readable: %s\n' "$CONFIG_OVERRIDE" >&2
             exit 2
         fi
-        # shellcheck disable=SC1090
-        . "$CONFIG_OVERRIDE"
+        source_conf_file "$CONFIG_OVERRIDE"
     else
-        if [ -r /etc/r5-duo.conf ]; then
-            # shellcheck disable=SC1091
-            . /etc/r5-duo.conf
-        fi
-        if [ -r "${SD_DATA_DIR}/r5-duo.conf" ]; then
-            # shellcheck disable=SC1090
-            . "${SD_DATA_DIR}/r5-duo.conf"
-        fi
-        if [ -r "${BOOT_DATA_DIR}/r5-duo.conf" ]; then
-            # shellcheck disable=SC1090
-            . "${BOOT_DATA_DIR}/r5-duo.conf"
-        fi
+        source_conf_file /etc/r5-duo.conf
+        source_conf_file "${SD_DATA_DIR}/r5-duo.conf"
+        source_conf_file "${BOOT_DATA_DIR}/r5-duo.conf"
     fi
 
     if [ -n "$MODE_OVERRIDE" ]; then
@@ -220,7 +231,23 @@ allocate_unique_backup_dir() {
     fi
     mkdir -p "$base_root" 2>/dev/null || return 1
     slug="$(timestamp_slug)"
-    seq=1
+    max_seq=0
+    for d in "${base_root}"/seq_*; do
+        [ -d "$d" ] || continue
+        bname="$(basename "$d")"
+        snum="${bname#seq_}"
+        snum="${snum%%_*}"
+        case "$snum" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        # Strip leading zeros safely so POSIX arithmetic never interprets octal
+        snum_dec="$(printf '%s' "$snum" | sed 's/^0*//')"
+        [ -n "$snum_dec" ] || snum_dec=0
+        if [ "$snum_dec" -gt "$max_seq" ]; then
+            max_seq="$snum_dec"
+        fi
+    done
+    seq=$((max_seq + 1))
     while [ "$seq" -le 99999 ]; do
         seq_str="$(printf '%04d' "$seq")"
         cand="${base_root}/seq_${seq_str}_${slug}"
@@ -314,7 +341,7 @@ cleanup() {
         BRIDGE_PID=""
     fi
     if [ "$DRY_RUN" -eq 0 ]; then
-        set_multi_en 0
+        set_multi_en 0 || true
     fi
     if [ "$LOCK_HELD" -eq 1 ]; then
         rm -f "$LOCK_FILE" 2>/dev/null || true
@@ -459,7 +486,68 @@ select_backend() {
     esac
 }
 
+validate_unlock_code() {
+    [ -n "$UNLOCK_CODE" ] || return 0
+    case "$UNLOCK_CODE" in
+        0[xX][0-9a-fA-F]*)
+            hex_part="${UNLOCK_CODE#??}"
+            case "$hex_part" in
+                ''|*[!0-9a-fA-F]*)
+                    log_msg "ERROR: Invalid UNLOCK_CODE='${UNLOCK_CODE}' (expected 32-bit hex e.g. 0x12345678 or decimal)"
+                    write_last_status "err_payload" "err-payload" "Invalid UNLOCK_CODE format"
+                    set_led err-payload
+                    return 1
+                    ;;
+            esac
+            if [ "${#hex_part}" -gt 8 ]; then
+                log_msg "ERROR: UNLOCK_CODE='${UNLOCK_CODE}' exceeds 32-bit width"
+                write_last_status "err_payload" "err-payload" "Invalid UNLOCK_CODE width"
+                set_led err-payload
+                return 1
+            fi
+            ;;
+        *[!0-9]*)
+            log_msg "ERROR: Invalid UNLOCK_CODE='${UNLOCK_CODE}' (expected 32-bit hex e.g. 0x12345678 or decimal)"
+            write_last_status "err_payload" "err-payload" "Invalid UNLOCK_CODE format"
+            set_led err-payload
+            return 1
+            ;;
+        *)
+            if [ "${#UNLOCK_CODE}" -gt 10 ]; then
+                log_msg "ERROR: UNLOCK_CODE='${UNLOCK_CODE}' exceeds 32-bit range"
+                write_last_status "err_payload" "err-payload" "Invalid UNLOCK_CODE range"
+                set_led err-payload
+                return 1
+            fi
+            ;;
+    esac
+    return 0
+}
+
 verify_payload_exists() {
+    # Normalize & validate optional PAYLOAD_SHA256 pin before checking files
+    if [ -n "$PAYLOAD_SHA256" ]; then
+        PAYLOAD_SHA256="$(printf '%s' "$PAYLOAD_SHA256" | tr 'A-F' 'a-f')"
+        case "$PAYLOAD_SHA256" in
+            *[!0-9a-f]*)
+                log_msg "ERROR: Invalid PAYLOAD_SHA256='${PAYLOAD_SHA256}' (must be 64 hex chars)"
+                write_last_status "err_payload" "err-payload" "Invalid PAYLOAD_SHA256 format"
+                set_led err-payload
+                return 1
+                ;;
+        esac
+        if [ "${#PAYLOAD_SHA256}" -ne 64 ]; then
+            log_msg "ERROR: Invalid PAYLOAD_SHA256 length (${#PAYLOAD_SHA256}, expected 64 hex chars)"
+            write_last_status "err_payload" "err-payload" "Invalid PAYLOAD_SHA256 length"
+            set_led err-payload
+            return 1
+        fi
+    fi
+
+    if ! validate_unlock_code; then
+        return 1
+    fi
+
     # Automatically fall back to FAT32 /boot/r5-duo/fastboot.bin if primary path is absent
     if [ ! -s "$PAYLOAD_PATH" ] && [ -s "${BOOT_DATA_DIR}/fastboot.bin" ]; then
         PAYLOAD_PATH="${BOOT_DATA_DIR}/fastboot.bin"
@@ -472,9 +560,9 @@ verify_payload_exists() {
         if [ -n "$PAYLOAD_SHA256" ] && [ "$DRY_RUN" -eq 0 ]; then
             actual_sha=""
             if command -v sha256sum >/dev/null 2>&1; then
-                actual_sha="$(sha256sum "$PAYLOAD_PATH" | awk '{print $1}')"
+                actual_sha="$(sha256sum "$PAYLOAD_PATH" | awk '{print $1}' | tr 'A-F' 'a-f')"
             elif command -v openssl >/dev/null 2>&1; then
-                actual_sha="$(openssl dgst -sha256 "$PAYLOAD_PATH" | awk '{print $NF}')"
+                actual_sha="$(openssl dgst -sha256 "$PAYLOAD_PATH" | awk '{print $NF}' | tr 'A-F' 'a-f')"
             fi
             if [ -z "$actual_sha" ] || [ "$actual_sha" != "$PAYLOAD_SHA256" ]; then
                 log_msg "ERROR: fastboot.bin SHA-256 mismatch (expected=${PAYLOAD_SHA256}, actual=${actual_sha})"
@@ -619,17 +707,25 @@ run_readonly_python() {
     wait_ms=$((FASTBOOT_WAIT_SEC * 1000))
     log_msg "Executing readonly backup via Python workflow: ${R5_WORKFLOW_PY}"
 
-    no_reboot_flag=""
-    if [ "$REBOOT_CAMERA_AFTER_BACKUP" != "1" ]; then
-        no_reboot_flag="--no-reboot"
+    set -- backup \
+        --uart-bin "$DUO_UART_BOOT_BIN" \
+        --uart-dev "$UART_DEV" \
+        --payload "$PAYLOAD_PATH" \
+        --fastboot-bin "$R5_FASTBOOT_CLI_BIN" \
+        --out-dir "$out_dir" \
+        --wait-usb-ms "$wait_ms"
+    if [ -n "$UNLOCK_CODE" ]; then
+        set -- "$@" --unlock-code "$UNLOCK_CODE"
     fi
-    skip_uart_flag=""
     if [ "$skip_uart" = "1" ]; then
-        skip_uart_flag="--skip-uart-inject"
+        set -- "$@" --skip-uart-inject
+    fi
+    if [ "$REBOOT_CAMERA_AFTER_BACKUP" != "1" ]; then
+        set -- "$@" --no-reboot
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        log_msg "[dry-run] would run: ${PYTHON_BIN} ${R5_WORKFLOW_PY} backup --uart-bin ${DUO_UART_BOOT_BIN} --uart-dev ${UART_DEV} --payload ${PAYLOAD_PATH} --fastboot-bin ${R5_FASTBOOT_CLI_BIN} --out-dir ${out_dir} --wait-usb-ms ${wait_ms} ${skip_uart_flag} ${no_reboot_flag}"
+        log_msg "[dry-run] would run: ${PYTHON_BIN} ${R5_WORKFLOW_PY} $*"
         return 0
     fi
 
@@ -646,16 +742,7 @@ run_readonly_python() {
     rmdir "$out_dir" 2>/dev/null || true
 
     py_rc=0
-    # shellcheck disable=SC2086
-    "$PYTHON_BIN" "$R5_WORKFLOW_PY" backup \
-        --uart-bin "$DUO_UART_BOOT_BIN" \
-        --uart-dev "$UART_DEV" \
-        --payload "$PAYLOAD_PATH" \
-        --fastboot-bin "$R5_FASTBOOT_CLI_BIN" \
-        --out-dir "$out_dir" \
-        --wait-usb-ms "$wait_ms" \
-        $skip_uart_flag \
-        $no_reboot_flag || py_rc=$?
+    "$PYTHON_BIN" "$R5_WORKFLOW_PY" "$@" || py_rc=$?
     return "$py_rc"
 }
 
@@ -811,18 +898,22 @@ probe_camera_into_fastboot() {
     #   1 = no camera detected yet (safe to stay in slow-blink standby)
     #   3 = payload error / SHA-256 mismatch (fatal -> 3-blink err-payload)
     #   5 = UART/HW fatal error OR camera booted fastboot on UART but USB failed (fatal -> 5-blink err-io)
-    unlock_flag=""
-    if [ -n "$UNLOCK_CODE" ]; then
-        unlock_flag="--unlock-code ${UNLOCK_CODE}"
-    fi
-    sha_flag=""
+    set -- inject \
+        --uart "$UART_DEV" \
+        --reset-gpio "$RESET_GPIO" \
+        --multi-en-gpio "$MULTI_EN_GPIO" \
+        --ready-timeout-ms 2500 \
+        --payload "$PAYLOAD_PATH"
     if [ -n "$PAYLOAD_SHA256" ]; then
-        sha_flag="--expected-sha256 ${PAYLOAD_SHA256}"
+        set -- "$@" --expected-sha256 "$PAYLOAD_SHA256"
+    fi
+    if [ -n "$UNLOCK_CODE" ]; then
+        set -- "$@" --unlock-code "$UNLOCK_CODE"
     fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
         set_multi_en 1
-        log_msg "[dry-run] probe: ${DUO_UART_BOOT_BIN} inject --uart ${UART_DEV} --reset-gpio ${RESET_GPIO} --multi-en-gpio ${MULTI_EN_GPIO} --ready-timeout-ms 2500 --payload ${PAYLOAD_PATH} ${sha_flag} ${unlock_flag} ${DUO_UART_BOOT_EXTRA_ARGS}"
+        log_msg "[dry-run] probe: ${DUO_UART_BOOT_BIN} $* ${DUO_UART_BOOT_EXTRA_ARGS}"
         set_multi_en 0
         log_msg "[dry-run] probe: wait up to ${FASTBOOT_PROBE_SEC}s for ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID} (if absent, stay in slow-blink standby with MULTI_EN=0 and retry every ${CAMERA_RETRY_SEC}s)"
         return 0
@@ -838,25 +929,13 @@ probe_camera_into_fastboot() {
     set_multi_en 1
     inj_rc=0
     # shellcheck disable=SC2086
-    "$DUO_UART_BOOT_BIN" inject \
-        --uart "$UART_DEV" \
-        --reset-gpio "$RESET_GPIO" \
-        --multi-en-gpio "$MULTI_EN_GPIO" \
-        --ready-timeout-ms 2500 \
-        --payload "$PAYLOAD_PATH" \
-        $sha_flag \
-        $unlock_flag \
-        $DUO_UART_BOOT_EXTRA_ARGS > "$probe_log" 2>&1 || inj_rc=$?
+    "$DUO_UART_BOOT_BIN" "$@" $DUO_UART_BOOT_EXTRA_ARGS > "$probe_log" 2>&1 || inj_rc=$?
     set_multi_en 0
 
     if [ "$inj_rc" -eq 3 ]; then
         capture_last_err_line "$probe_log"
         log_msg "ERROR: duo_uart_boot rejected payload (rc=3): ${LAST_DUMP_ERR}"
         return 3
-    elif [ "$inj_rc" -eq 2 ] || [ "$inj_rc" -eq 4 ]; then
-        capture_last_err_line "$probe_log"
-        log_msg "ERROR: duo_uart_boot local config/hardware error (rc=${inj_rc}): ${LAST_DUMP_ERR}"
-        return 5
     elif [ "$inj_rc" -eq 0 ]; then
         # Camera confirmed '[mira] fastboot ready' over UART -> wait full FASTBOOT_WAIT_SEC;
         # do NOT repeatedly hard-reset if USB-C cable is missing/faulty!
@@ -866,6 +945,10 @@ probe_camera_into_fastboot() {
         fi
         LAST_DUMP_ERR="Camera booted fastboot on UART but USB 18d1:4ee0 did not enumerate (check USB-C cable)"
         log_msg "ERROR: ${LAST_DUMP_ERR}"
+        return 5
+    elif [ "$inj_rc" -ne 1 ]; then
+        capture_last_err_line "$probe_log"
+        log_msg "ERROR: duo_uart_boot local/exec/signal failure (rc=${inj_rc}): ${LAST_DUMP_ERR}"
         return 5
     fi
 
