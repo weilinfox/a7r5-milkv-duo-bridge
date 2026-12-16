@@ -45,6 +45,7 @@ All Milk-V Duo 40-pin header GPIOs operate in a **3.3V I/O domain**, whereas the
 
 ### Backend A: Linux `termios2` Hardware UART (`--backend linux`)
 - Uses Linux `TCGETS2` / `TCSETS2` (`BOTHER`, `PARENB | PARODD`) in `linux/uart_termios2.c` to configure `48000 baud 8O1` and `115200 baud 8N1` on stock Milk-V Duo Linux images without kernel patching.
+- **Physical-layer limitation**: Standard hardware UART cannot emit the Sony BootROM's exact 4 kHz square-wave carrier and 30-cycle 2 kHz preamble (12 consecutive LOW bits at 48000 bps). Use Backend B (C906 small-core bit-banging) for exact BootROM physical-layer waveforms on real camera hardware.
 
 ### Backend B: C906 Small-Core Mailbox Real-Time Engine (`--backend rtos`)
 - Uses the Milk-V Duo's second core (**RISC-V C906 @ 700 MHz**) via a clean-room 8-byte mailbox ABI descriptor (`duo_mbox_msg_t`) over `/dev/cvi-rtos-cmdqu`.

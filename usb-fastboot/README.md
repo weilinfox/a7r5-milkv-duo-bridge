@@ -10,8 +10,8 @@ Minimal Buildroot Linux images on Milk-V Duo frequently omit `libusb-1.0` and Op
 |---|---|---|
 | Zero-dependency USB backend | `c/usb_usbfs.c` | Scans `/sys/bus/usb/devices/` for a unique `18d1:4ee0`, opens `/dev/bus/usb/<bus>/<dev>`, calls `USBDEVFS_SETCONFIGURATION`, parses raw USB descriptors for interface `255/66/3` + Bulk IN/OUT endpoints, claims the interface, and performs chunked `USBDEVFS_BULK` (`<= 16 KiB` kernel limit) ioctls directly via `<linux/usbdevice_fs.h>`. |
 | Optional `libusb-1.0` backend | `c/usb_libusb.c` | Drop-in alternative implementing `c/usb_transport.h` when `libusb-1.0` is available. |
-| Standalone SHA-256 | `c/sha256.h`, `c/sha256.c` | FIPS 180-4 SHA-256 with zero OpenSSL/external library dependencies. |
-| Fastboot protocol & safety layer | `c/fastboot_proto.h`, `c/fastboot_proto.c` | Strict command allowlist (`MODE_READONLY` default vs `MODE_WRITE_SLOTS`), SHA-256 pinned sparse staging (`<= 512 KiB`), single-use `download:` -> `flash:nflasha2` state machine, `O_EXCL` `0600` dump protection, and `oem darwin` watchdog quiescent checker. |
+| Standalone SHA-256 & SHA-512 | `c/sha256.h`, `c/sha256.c`, `c/sha512.h`, `c/sha512.c` | FIPS 180-4 SHA-256 + SHA-512 with zero OpenSSL/external library dependencies. |
+| Fastboot protocol & safety layer | `c/fastboot_proto.h`, `c/fastboot_proto.c` | Strict command allowlist (`MODE_READONLY` default vs `MODE_WRITE_SLOTS`), `statvfs()` free-space pre-check (`total + 16 MiB` margin), atomic `.part.<pid>` staging with unconditional **SHA-256 + SHA-512** wire-vs-cold-disk-readback verification, no-overwrite commit on final `OKAY`, SHA-256 pinned sparse download guard (`<= 512 KiB`), single-use `download:` -> `flash:nflasha2` state machine, and `oem darwin` watchdog quiescent checker. |
 | CLI binary | `c/r5_fastboot_cli.c` | Unbuffered command-line interface exposing `--configure-only`, `--wait-ms`, `--timeout-ms`, `--check-darwin`, and explicit write-slot opt-in flags. |
 | Workflow orchestrator | `python/r5_duo_workflow.py` | Python 3 standard-library-only orchestrator (`backup`, `inspect`, `selfcheck`) with zero third-party dependencies. |
 | Host unit tests | `tests/test_fastboot_proto.c` | Runs on macOS or Linux host with a mock USB transport (`-Wall -Wextra -Werror`). |
@@ -22,7 +22,11 @@ Minimal Buildroot Linux images on Milk-V Duo frequently omit `libusb-1.0` and Op
 All commands are validated against a strict allowlist before USB is opened:
 - **Allowed**: `getvar:*`, `oem help`, `oem partition`, `oem cetus`, `oem cetus dumpbrom`, `oem cetus dumpnor`, `oem cetus dumpnor:*`, `oem darwin`, `oem dumpbrom`, `oem partition dump nflasha*`, `upload:<path>`, `reboot`.
 - **Rejected**: `download:*`, `flash:*`, `erase:*`, `oem poke*`, `oem peek*`, `oem wdt*`, `boot`, `continue`, and any control-character input.
-- Every `upload:<path>` opens its output with `O_CREAT | O_EXCL` (`0600`) and calls `fsync()` before reporting `SAVED` on final `OKAY`, so existing backups are never overwritten.
+- Every `upload:<path>` enforces:
+  1. **No overwrite**: refuses immediately if `<path>` already exists;
+  2. **Exact free-space guard**: checks `statvfs()` on the parent directory against `DATA` `total + 16 MiB` safety margin before writing a single byte;
+  3. **Atomic `.part` + unconditional dual-hash cold readback**: streams USB data into `<path>.part.<pid>` (`0600`) while computing wire **SHA-256 + SHA-512**, runs `fsync()` + `posix_fadvise(POSIX_FADV_DONTNEED)` to drop page cache, reads the `.part` file back from storage to compute disk **SHA-256 + SHA-512**, and verifies both digests match byte-for-byte;
+  4. **Commit only on final `OKAY`**: atomically commits `.part` -> `<path>` (`link` + `unlink`, with FAT fallback) and `fsync`s the parent directory only after the device replies `OKAY`, emitting `VERIFIED_DUAL_HASH path=... bytes=... sha256=... sha512=... readback=ok`. Any mid-transfer failure, post-`DATA` `FAIL`, space exhaustion, or readback mismatch immediately `unlink()`s `.part`.
 
 ### `MODE_WRITE_SLOTS` (Explicit Opt-In Only)
 Requires **both** `--allow-write-slots` **and** `--expected-sha256 <64hex>` (non-zero lowercase SHA-256):
