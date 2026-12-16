@@ -13,11 +13,13 @@ vendor SDK binaries.
 
 ## 1. sony-a7r5-custom-firmware (`tools/r5-slots`)
 
+- Upstream: https://github.com/Hearts-Ace/sony-a7r5-custom-firmware
+
 Portions of `usb-fastboot/python/r5_duo_workflow.py` (BK4 container parsing,
 FAT12 reader, logical slot inspection, and Darwin watchdog checks) and
 `usb-fastboot/c/fastboot_proto.c` / `usb-fastboot/c/r5_fastboot_cli.c`
 (Fastboot command allowlist and staged transfer state machine) are derived from
-`sony-a7r5-custom-firmware`.
+`Hearts-Ace/sony-a7r5-custom-firmware`.
 
 ```text
 The MIT License (MIT)
@@ -47,9 +49,12 @@ SOFTWARE.
 
 ## 2. ILCE-7M4-RE (`scripts/push_payload.py` & `"uart_boot 1"` wire format)
 
+- Upstream: https://github.com/DavidBuchanan314/ILCE-7M4-RE
+
 The `"uart_boot 1"` 3-byte framed wire protocol (`CMD_PING`..`CMD_UART`,
 `EVT_ACK`..`EVT_UART`) and serial-boot record framing specification in
-`uart-boot/` follow the open protocol documented by `ILCE-7M4-RE`.
+`uart-boot/` follow the open protocol documented by
+`DavidBuchanan314/ILCE-7M4-RE`.
 
 ```text
 MIT License
@@ -78,6 +83,8 @@ SOFTWARE.
 ---
 
 ## 3. Sony-PMCA-RE (BK4 Backup Container Reference)
+
+- Upstream: https://github.com/ma1co/Sony-PMCA-RE
 
 The BK4 backup container structure parsed in
 `usb-fastboot/python/r5_duo_workflow.py` references the format documented by

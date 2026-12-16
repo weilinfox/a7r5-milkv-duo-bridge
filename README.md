@@ -128,8 +128,14 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 本项目仅提供面向 **Milk-V Duo** 的开源串口与 USB Fastboot 通信、只读备份及校验工具。连接相机 1.8V Multi 接口或操作相机存储存在硬件损坏与保修失效风险，使用前请务必确认外部 1.8V 电平隔离电路与引脚连线，任何操作风险均由使用者自行承担。
 
+## 致谢与上游参考（Credits & Upstream）
+
+- [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)：Sony CXD90057 BootROM 串口引导协议与 `"uart_boot 1"` 帧规范（MIT）
+- [Hearts-Ace/sony-a7r5-custom-firmware](https://github.com/Hearts-Ace/sony-a7r5-custom-firmware)：A7R V Fastboot 命令白名单、看门狗检查与 `r5-slots` 工作流参考（MIT）
+- [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE)：Sony BK4 备份容器格式参考（MIT）
+
 ## 许可证（License）
 
 - 本仓库原创源码与脚本依据根目录 [LICENSE](LICENSE) 采用 **MIT License** 开源。
-- 部分派生与协议参考模块的原始版权声明及许可全文保留于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 上述派生与协议参考模块的原始版权声明及许可全文保留于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 本仓库不包含也不重新授权任何相机厂商固件、BootROM 转储、RAM 载荷（`fastboot.bin`）或加密密钥。
