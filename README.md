@@ -83,7 +83,7 @@ make check
 该命令依次完成：
 1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
 2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
-3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 47 项 `--dry-run` 集成测试。
+3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 51 项 `--dry-run` 集成测试。
 
 ### 2. 为 Milk-V Duo 交叉编译静态 RISC-V 二进制
 - **Linux（Milk-V 官方工具链）**：
@@ -116,11 +116,13 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 | 闪烁模式 | 含义 |
 |---|---|
-| **慢闪（1 Hz）** | 已就绪 / 手动待机模式（`manual`） |
-| **快闪（5 Hz）** | 正在执行 BootROM 注入或 Fastboot 分区备份 |
-| **双闪 + 停顿** | 串口桥接模式（`bridge`，开机时按下/拉低 `GP7` 进入） |
-| **常亮** | 只读备份与 SHA-256 校验全部完成，已安全重启相机，可断电拔线 |
-| **三连快闪 + 停顿** | 发生错误（如缺少 `fastboot.bin`、USB 枚举超时或校验失败），请查看 `/mnt/sd/r5-duo/logs/` |
+| **慢闪（1 Hz）** | 待机就绪：等待插入相机 Multi + USB-C（`GP8=0` 隔离态，随时可插线） |
+| **快闪（5 Hz）** | 已识别相机，正在备份并执行传输/冷重读双哈希校验（请勿拔线） |
+| **常亮** | 只读备份与 SHA-256 + SHA-512 双哈希冷重读校验全部通过，相机已安全重启，可断电拔线 |
+| **2 闪 + 停顿** | Debug / 桥接模式（开机时 `SW1` 按下，USB 保持 RNDIS SSH） |
+| **3 闪 + 停顿** | 缺少 `fastboot.bin`（`err-payload`） |
+| **4 闪 + 停顿** | SD 卡空间不足（自动扩容后仍不够，绝不自动删旧备份，`err-space`） |
+| **5 闪 + 停顿** | 相机传输失败或 SD 卡冷重读双哈希校验不匹配（`err-io`） |
 
 ---
 

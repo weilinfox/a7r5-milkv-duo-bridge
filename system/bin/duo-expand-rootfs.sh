@@ -1,33 +1,38 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # ==============================================================================
-# Milk-V Duo Online RootFS Partition Expander (duo-expand-rootfs.sh)
+# Milk-V Duo Automatic Online RootFS Expander (duo-expand-rootfs.sh)
 # ==============================================================================
-# Expands the Milk-V Duo SD card root partition (/dev/mmcblk0p2 by default) to
-# occupy remaining unallocated space on /dev/mmcblk0 using built-in `parted`,
-# `partprobe`, and `resize2fs`.
+# Safely expands the Milk-V Duo SD card root partition (/dev/mmcblk0p2 by
+# default) to occupy remaining unallocated space on /dev/mmcblk0 using the
+# image's built-in `parted`, `partprobe`, and `resize2fs`.
 #
-# Intended for manual one-time invocation over SSH/console — never called
-# automatically during camera backup runs to avoid modifying partition tables
-# under unattended power loss.
+# Designed to run automatically on boot before storage checks:
+#   - Verifies the target partition is the LAST partition on the disk
+#   - No-ops in milliseconds once unallocated space is below threshold (128 MiB
+#     in --auto mode, 32 MiB in manual mode)
+#   - Never deletes user files or touches other partitions
 #
 # Usage:
-#   duo-expand-rootfs.sh [--dry-run] [--status] [--disk /dev/mmcblk0] [--part 2]
+#   duo-expand-rootfs.sh [--auto] [--dry-run] [--status] [--disk DEV] [--part N]
 # ==============================================================================
 
 set -eu
 
 DRY_RUN=0
 STATUS_ONLY=0
+AUTO_MODE=0
 DISK="/dev/mmcblk0"
 PART_NUM="2"
-MIN_GAP_SECTORS=65536  # 32 MiB in 512-byte sectors
+MIN_GAP_SECTORS=65536       # 32 MiB in manual mode
+AUTO_MIN_GAP_SECTORS=262144 # 128 MiB in --auto mode
 
 usage() {
     cat <<'EOF'
 Usage: duo-expand-rootfs.sh [OPTIONS]
 
 Options:
+  --auto         Automatic boot-time mode (only expands when >= 128 MiB unallocated)
   --disk DEV     Target SD card block device (default: /dev/mmcblk0)
   --part N       Partition number to expand (default: 2)
   --status       Print current disk/partition geometry and unallocated space only
@@ -42,6 +47,10 @@ log_msg() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --auto)
+            AUTO_MODE=1
+            shift
+            ;;
         --dry-run)
             DRY_RUN=1
             shift
@@ -91,15 +100,20 @@ case "$DISK_BASE" in
         ;;
 esac
 
+THRESHOLD="$MIN_GAP_SECTORS"
+if [ "$AUTO_MODE" -eq 1 ]; then
+    THRESHOLD="$AUTO_MIN_GAP_SECTORS"
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
-    log_msg "[dry-run] Target disk=${DISK}, partition=${PART_DEV} (part ${PART_NUM})"
+    log_msg "[dry-run] Target disk=${DISK}, partition=${PART_DEV} (auto=${AUTO_MODE}, threshold=$((THRESHOLD / 2048)) MiB)"
     if [ "$STATUS_ONLY" -eq 1 ]; then
         log_msg "[dry-run] Would inspect /sys/block/${DISK_BASE}/size and /sys/block/${DISK_BASE}/${PART_BASE}/{start,size}"
     else
+        log_msg "[dry-run] Would verify ${PART_DEV} is the last partition on ${DISK}"
         log_msg "[dry-run] Would run: parted -s ${DISK} resizepart ${PART_NUM} 100%"
         log_msg "[dry-run] Would run: partprobe ${DISK}"
         log_msg "[dry-run] Would run: resize2fs ${PART_DEV}"
-        log_msg "[dry-run] Would run: df -h /"
     fi
     exit 0
 fi
@@ -110,6 +124,9 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if [ ! -b "$DISK" ] || [ ! -b "$PART_DEV" ]; then
+    if [ "$AUTO_MODE" -eq 1 ]; then
+        return 0 2>/dev/null || exit 0
+    fi
     log_msg "ERROR: block device not found (disk=${DISK}, part=${PART_DEV})"
     exit 1
 fi
@@ -118,6 +135,9 @@ SYS_DISK="/sys/block/${DISK_BASE}"
 SYS_PART="${SYS_DISK}/${PART_BASE}"
 
 if [ ! -r "${SYS_DISK}/size" ] || [ ! -r "${SYS_PART}/start" ] || [ ! -r "${SYS_PART}/size" ]; then
+    if [ "$AUTO_MODE" -eq 1 ]; then
+        exit 0
+    fi
     log_msg "ERROR: sysfs geometry missing under ${SYS_DISK}"
     exit 1
 fi
@@ -132,33 +152,42 @@ DISK_MIB=$((DISK_SECTORS / 2048))
 PART_MIB=$((PART_SECTORS / 2048))
 FREE_MIB=$((FREE_SECTORS / 2048))
 
-log_msg "Disk ${DISK}: ${DISK_MIB} MiB (${DISK_SECTORS} sectors)"
-log_msg "Partition ${PART_DEV}: ${PART_MIB} MiB (start=${PART_START}, sectors=${PART_SECTORS})"
-log_msg "Unallocated space after ${PART_DEV}: ${FREE_MIB} MiB (${FREE_SECTORS} sectors)"
+# Safety check: ensure no other partition begins after PART_START
+for pdir in "${SYS_DISK}/${DISK_BASE}"*; do
+    [ -d "$pdir" ] || continue
+    [ -r "${pdir}/start" ] || continue
+    pname="$(basename "$pdir")"
+    [ "$pname" = "$PART_BASE" ] && continue
+    other_start="$(cat "${pdir}/start")"
+    if [ "$other_start" -gt "$PART_START" ]; then
+        log_msg "Skip expand: ${PART_DEV} is not the last partition (${pname} starts at sector ${other_start})"
+        exit 0
+    fi
+done
 
 if [ "$STATUS_ONLY" -eq 1 ]; then
+    log_msg "Disk ${DISK}: ${DISK_MIB} MiB (${DISK_SECTORS} sectors)"
+    log_msg "Partition ${PART_DEV}: ${PART_MIB} MiB (start=${PART_START}, sectors=${PART_SECTORS})"
+    log_msg "Unallocated space after ${PART_DEV}: ${FREE_MIB} MiB (${FREE_SECTORS} sectors)"
     df -h / 2>/dev/null || true
     exit 0
 fi
 
-if [ "$FREE_SECTORS" -lt "$MIN_GAP_SECTORS" ]; then
-    log_msg "Partition ${PART_DEV} already spans available disk space (< 32 MiB unallocated). Nothing to do."
-    df -h / 2>/dev/null || true
+if [ "$FREE_SECTORS" -lt "$THRESHOLD" ]; then
+    if [ "$AUTO_MODE" -eq 0 ]; then
+        log_msg "Partition ${PART_DEV} already spans available disk space (${FREE_MIB} MiB unallocated)."
+        df -h / 2>/dev/null || true
+    fi
     exit 0
 fi
 
-if ! command -v parted >/dev/null 2>&1; then
-    log_msg "ERROR: 'parted' not found in PATH"
-    exit 1
-fi
-if ! command -v resize2fs >/dev/null 2>&1; then
-    log_msg "ERROR: 'resize2fs' not found in PATH"
+if ! command -v parted >/dev/null 2>&1 || ! command -v resize2fs >/dev/null 2>&1; then
+    log_msg "WARN: parted or resize2fs not installed; cannot auto-expand ${PART_DEV}"
     exit 1
 fi
 
-log_msg "Expanding ${PART_DEV} to 100% of ${DISK}..."
+log_msg "Detected ${FREE_MIB} MiB unallocated on ${DISK}; expanding ${PART_DEV} online..."
 if ! parted -s "$DISK" resizepart "$PART_NUM" 100%; then
-    log_msg "parted -s returned non-zero (mounted partition prompt); retrying with non-interactive confirmation..."
     printf 'Yes\n' | parted ---pretend-input-tty "$DISK" resizepart "$PART_NUM" 100%
 fi
 
@@ -166,9 +195,7 @@ if command -v partprobe >/dev/null 2>&1; then
     partprobe "$DISK" 2>/dev/null || true
 fi
 
-log_msg "Resizing ext4 filesystem on ${PART_DEV} online..."
 resize2fs "$PART_DEV"
 sync
-
-log_msg "Online rootfs expansion complete:"
-df -h /
+log_msg "Online rootfs expansion complete (${DISK_MIB} MiB disk):"
+df -h / 2>/dev/null || true

@@ -10,13 +10,15 @@
 #   duo-led.sh [--dry-run] [--config FILE] <pattern>
 #
 # Patterns:
-#   off     : LED permanently OFF
-#   on      : LED solid ON (backup & verification succeeded)
-#   slow    : Slow blink ~1 Hz (ready / idle / manual wait)
-#   fast    : Fast blink ~5 Hz (BootROM injection / Fastboot dump active)
-#   double  : Double blink heartbeat (bridge mode active)
-#   error   : Triple quick blink + 1s pause error pattern (check logs!)
-#   status  : Print current LED daemon / GPIO state
+#   off         : LED permanently OFF
+#   on          : LED solid ON (backup & dual-hash verification succeeded)
+#   slow        : Slow blink ~1 Hz (standby / waiting for camera)
+#   fast        : Fast blink ~5 Hz (camera detected, backup & verify active)
+#   double      : Double blink + pause (debug / bridge mode active)
+#   err-payload : 3 blinks + 1.5s pause (missing or invalid fastboot.bin; alias: error)
+#   err-space   : 4 blinks + 1.5s pause (SD card full even after auto-expand)
+#   err-io      : 5 blinks + 1.5s pause (USB / transfer / dual-hash readback failure)
+#   status      : Print current LED daemon / GPIO state
 # ==============================================================================
 
 set -eu
@@ -34,16 +36,18 @@ SD_DATA_DIR="/mnt/sd/r5-duo"
 
 usage() {
     cat <<'EOF'
-Usage: duo-led.sh [--dry-run] [--config FILE] <off|on|slow|fast|double|error|status>
+Usage: duo-led.sh [--dry-run] [--config FILE] <off|on|slow|fast|double|err-payload|err-space|err-io|error|status>
 
 Status patterns:
-  off     LED off (stops background blinker)
-  on      Solid ON (backup & verification SUCCEEDED)
-  slow    Slow blink 1 Hz (ready / idle / manual wait)
-  fast    Fast blink 5 Hz (injecting BootROM / dumping Fastboot backup)
-  double  Double blink (bridge mode active)
-  error   Triple quick blink + 1s pause (error; inspect logs)
-  status  Show LED GPIO and blinker process status
+  off          LED off (stops background blinker)
+  on           Solid ON (backup & dual-hash verification SUCCEEDED; safe to unplug)
+  slow         Slow blink 1 Hz (standby / waiting for camera)
+  fast         Fast blink 5 Hz (camera active: dumping & verifying)
+  double       2 blinks + pause (debug / bridge mode)
+  err-payload  3 blinks + 1.5s pause (missing fastboot.bin; alias: error)
+  err-space    4 blinks + 1.5s pause (SD card full)
+  err-io       5 blinks + 1.5s pause (camera transfer / dual-hash readback failure)
+  status       Show LED GPIO and blinker process status
 EOF
 }
 
@@ -186,21 +190,30 @@ blink_worker() {
                 msleep 0.1
                 ;;
             double)
-                # Double blink heartbeat (bridge mode)
-                led_raw_set 1
-                msleep 0.12
-                led_raw_set 0
-                msleep 0.12
-                led_raw_set 1
-                msleep 0.12
-                led_raw_set 0
-                msleep 0.84
+                # 2 blinks + 1.2s pause (debug / bridge mode)
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 1.20
                 ;;
-            error)
-                # Triple quick blink + 1.0s pause (clearly distinct from double/slow/fast)
-                led_raw_set 1; msleep 0.10; led_raw_set 0; msleep 0.10
-                led_raw_set 1; msleep 0.10; led_raw_set 0; msleep 0.10
-                led_raw_set 1; msleep 0.10; led_raw_set 0; msleep 1.00
+            err-payload|error)
+                # 3 blinks + 1.5s pause (missing/invalid fastboot.bin)
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 1.50
+                ;;
+            err-space)
+                # 4 blinks + 1.5s pause (SD card full)
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 1.50
+                ;;
+            err-io)
+                # 5 blinks + 1.5s pause (transfer / dual-hash readback failure)
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 0.12
+                led_raw_set 1; msleep 0.12; led_raw_set 0; msleep 1.50
                 ;;
             *)
                 exit 1
@@ -266,7 +279,7 @@ while [ "$#" -gt 0 ]; do
             usage
             exit 0
             ;;
-        off|on|slow|fast|double|error|status)
+        off|on|slow|fast|double|err-payload|err-space|err-io|error|status)
             PATTERN="$1"
             shift
             ;;
@@ -316,7 +329,7 @@ case "$PATTERN" in
             log_msg "pattern=on gpio=${LED_GPIO}"
         fi
         ;;
-    slow|fast|double|error)
+    slow|fast|double|err-payload|err-space|err-io|error)
         stop_default_blink_sh
         stop_existing_blinker
         gpio_init || true

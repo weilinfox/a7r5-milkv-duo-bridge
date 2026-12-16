@@ -56,11 +56,13 @@ Milk-V Duo's factory Buildroot image sources `/mnt/system/blink.sh` from `/etc/i
 
 | Pattern (`duo-led.sh`) | Visual Signal | Meaning |
 |---|---|---|
-| `slow` | Slow blink (1 Hz) | Ready / Initializing / Manual wait mode |
-| `fast` | Fast blink (5 Hz) | Injecting BootROM payload or dumping Fastboot backup |
-| `double` | Double blink + pause | UART Bridge mode active (`uart_boot 1`) |
-| `on` | **Solid ON** | **Read-only backup & SHA-256 verification SUCCEEDED** (safe to power off / unplug) |
-| `error` | Triple quick blink + 1s pause | Error (missing `fastboot.bin`, USB Host/Fastboot timeout, readback error — inspect logs) |
+| `slow` | Slow blink (1 Hz) | Standby / Waiting for camera (`GP8=0` isolated; safe to plug Multi + USB-C anytime) |
+| `fast` | Fast blink (5 Hz) | Camera detected — dumping & dual-hash verifying (do not unplug) |
+| `on` | **Solid ON** | **Backup & SHA-256 + SHA-512 cold-readback verification SUCCEEDED** (safe to unplug) |
+| `double` | 2 blinks + 1.2s pause | Debug / UART Bridge mode (`SW1` held LOW at boot) |
+| `err-payload` (`error`) | 3 blinks + 1.5s pause | Missing/invalid `/mnt/sd/r5-duo/fastboot.bin` |
+| `err-space` | 4 blinks + 1.5s pause | SD card full (even after automatic first-boot expansion; old backups never deleted) |
+| `err-io` | 5 blinks + 1.5s pause | Camera transfer error or SD card readback dual-hash mismatch |
 | `off` | LED OFF | Service stopped |
 
 ---

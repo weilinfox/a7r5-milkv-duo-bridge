@@ -47,6 +47,8 @@ MULTI_EN_GPIO="373"
 
 FASTBOOT_USB_VID="18d1"
 FASTBOOT_USB_PID="4ee0"
+FASTBOOT_PROBE_SEC="6"
+CAMERA_RETRY_SEC="4"
 FASTBOOT_WAIT_SEC="30"
 POLL_INTERVAL_SEC="1"
 
@@ -67,6 +69,7 @@ LOCK_FILE="/var/run/r5-duo/runner.lock"
 REBOOT_CAMERA_AFTER_BACKUP="1"
 DUMP_BOOTROM="1"
 DUMP_PARTITION="nflasha2"
+AUTO_EXPAND_ROOTFS="1"
 MIN_FREE_KB="65536"
 FREE_MARGIN_KB="16384"
 BRIDGE_LISTEN_TCP="192.168.42.1:4800"
@@ -317,14 +320,15 @@ check_fastboot_usb_present() {
 }
 
 wait_for_fastboot_usb() {
+    wait_limit="${1:-$FASTBOOT_WAIT_SEC}"
     if [ "$DRY_RUN" -eq 1 ]; then
-        log_msg "[dry-run] would wait up to ${FASTBOOT_WAIT_SEC}s for USB Fastboot ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID}"
+        log_msg "[dry-run] would wait up to ${wait_limit}s for USB Fastboot ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID}"
         return 0
     fi
 
     elapsed=0
-    log_msg "Waiting up to ${FASTBOOT_WAIT_SEC}s for camera USB Fastboot (${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID})..."
-    while [ "$elapsed" -lt "$FASTBOOT_WAIT_SEC" ]; do
+    log_msg "Waiting up to ${wait_limit}s for camera USB Fastboot (${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID})..."
+    while [ "$elapsed" -lt "$wait_limit" ]; do
         if check_fastboot_usb_present; then
             log_msg "Camera Fastboot USB device ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID} enumerated!"
             return 0
@@ -333,8 +337,35 @@ wait_for_fastboot_usb() {
         elapsed=$((elapsed + POLL_INTERVAL_SEC))
     done
 
-    log_msg "ERROR: Timed out waiting for camera Fastboot USB device (${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID})."
     return 1
+}
+
+write_last_status() {
+    st_code="$1"
+    st_led="$2"
+    st_msg="$3"
+    st_dir="${4:-}"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        return 0
+    fi
+    mkdir -p "$SD_DATA_DIR" 2>/dev/null || return 0
+    avail_kb="$(get_avail_kb "$SD_DATA_DIR" 2>/dev/null || printf '0')"
+    avail_mib=0
+    case "$avail_kb" in
+        ''|*[!0-9]*) ;;
+        *) avail_mib=$((avail_kb / 1024)) ;;
+    esac
+    st_tmp="${SD_DATA_DIR}/LAST_STATUS.txt.tmp"
+    {
+        printf 'TIMESTAMP=%s\n' "$(timestamp_utc)"
+        printf 'STATE=%s\n' "$st_code"
+        printf 'LED=%s\n' "$st_led"
+        printf 'FREE_MIB=%s\n' "$avail_mib"
+        printf 'DETAIL=%s\n' "$st_msg"
+        if [ -n "$st_dir" ]; then
+            printf 'BACKUP_DIR=%s\n' "$st_dir"
+        fi
+    } > "$st_tmp" 2>/dev/null && mv "$st_tmp" "${SD_DATA_DIR}/LAST_STATUS.txt" 2>/dev/null || rm -f "$st_tmp" 2>/dev/null || true
 }
 
 select_backend() {
@@ -372,30 +403,15 @@ verify_payload_exists() {
     fi
 
     log_msg "ERROR: Missing user-supplied camera payload: ${PAYLOAD_PATH}"
-    log_msg "ACTION REQUIRED: Copy your own fastboot.bin onto the TF card at ${PAYLOAD_PATH} and reboot Milk-V Duo."
-    log_msg "NOTE: fastboot.bin is never bundled with this repository."
-    set_led error
+    log_msg "NOTE: Copy fastboot.bin onto ${PAYLOAD_PATH}; LED=err-payload (3 blinks)."
+    write_last_status "err_payload" "err-payload" "Missing ${PAYLOAD_PATH}"
+    set_led err-payload
     return 1
 }
 
 get_avail_kb() {
     target_dir="$1"
     df -Pk "$target_dir" 2>/dev/null | awk 'NR==2 { print $4 }'
-}
-
-hint_unallocated_sd_space() {
-    if [ -r /sys/block/mmcblk0/size ] && \
-       [ -r /sys/block/mmcblk0/mmcblk0p2/start ] && \
-       [ -r /sys/block/mmcblk0/mmcblk0p2/size ]; then
-        disk_sec="$(cat /sys/block/mmcblk0/size 2>/dev/null || printf '0')"
-        p2_start="$(cat /sys/block/mmcblk0/mmcblk0p2/start 2>/dev/null || printf '0')"
-        p2_size="$(cat /sys/block/mmcblk0/mmcblk0p2/size 2>/dev/null || printf '0')"
-        gap_sec=$((disk_sec - p2_start - p2_size))
-        if [ "$gap_sec" -ge 131072 ]; then
-            gap_mib=$((gap_sec / 2048))
-            log_msg "HINT: ${gap_mib} MiB of unallocated space detected on /dev/mmcblk0; run /opt/r5-duo/bin/duo-expand-rootfs.sh via SSH to expand /."
-        fi
-    fi
 }
 
 check_storage_free_kb() {
@@ -420,8 +436,7 @@ check_storage_free_kb() {
     need_mib=$(((need_kb + 1023) / 1024))
     if [ "$avail_kb" -lt "$need_kb" ]; then
         log_msg "ERROR: Insufficient storage space in ${target_dir} (${label}): available=${avail_mib} MiB (${avail_kb} KiB), required>=${need_mib} MiB (${need_kb} KiB)."
-        log_msg "POLICY: Existing backups are NEVER auto-deleted. Export/clean old files or expand rootfs."
-        hint_unallocated_sd_space
+        log_msg "POLICY: Existing backups are NEVER auto-deleted."
         return 1
     fi
 
@@ -549,16 +564,15 @@ run_readonly_python() {
     return "$py_rc"
 }
 
-run_readonly_pure_c() {
+run_readonly_pure_c_dump() {
+    # Stage B: Camera Fastboot 18d1:4ee0 is already enumerated on USB1.
+    # Return codes: 0 = verified success, 4 = out of space (err-space), 5 = I/O or hash failure (err-io)
     out_dir="$1"
     wait_ms=$((FASTBOOT_WAIT_SEC * 1000))
-    log_msg "Executing readonly backup via pure-C/POSIX fallback (${DUO_UART_BOOT_BIN} + ${R5_FASTBOOT_CLI_BIN})"
+    log_msg "Camera Fastboot active -> starting read-only dump & dual-hash verification in ${out_dir}"
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        set_multi_en 1
-        log_msg "[dry-run] step 1: ${DUO_UART_BOOT_BIN} inject --uart ${UART_DEV} --reset-gpio ${RESET_GPIO} --multi-en-gpio ${MULTI_EN_GPIO} --payload ${PAYLOAD_PATH} ${DUO_UART_BOOT_EXTRA_ARGS}"
-        set_multi_en 0
-        log_msg "[dry-run] step 2: wait for USB ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID} in /sys/bus/usb/devices/ and run ${R5_FASTBOOT_CLI_BIN} --wait-ms ${wait_ms} --check-darwin"
+        log_msg "[dry-run] step 2: ${R5_FASTBOOT_CLI_BIN} --wait-ms ${wait_ms} --check-darwin > ${out_dir}/darwin.txt"
         log_msg "[dry-run] step 3: ${R5_FASTBOOT_CLI_BIN} \"oem partition\" > ${out_dir}/partitions.txt (and check exact partition size vs free space)"
         if [ "$DUMP_BOOTROM" = "1" ]; then
             log_msg "[dry-run] step 4: ${R5_FASTBOOT_CLI_BIN} \"oem dumpbrom\" \"upload:${out_dir}/bootrom.bin\" (atomic .part + wire/disk dual-hash SHA-256+SHA-512)"
@@ -571,45 +585,27 @@ run_readonly_pure_c() {
         return 0
     fi
 
-    if [ ! -x "$DUO_UART_BOOT_BIN" ]; then
-        log_msg "ERROR: duo_uart_boot binary not found or not executable: ${DUO_UART_BOOT_BIN}"
-        return 1
-    fi
-    if [ ! -x "$R5_FASTBOOT_CLI_BIN" ]; then
-        log_msg "ERROR: r5_fastboot_cli binary not found or not executable: ${R5_FASTBOOT_CLI_BIN}"
-        return 1
-    fi
+    mkdir -p "$out_dir" || return 4
 
-    mkdir -p "$out_dir" || return 1
-
-    # Step 1: BootROM UART RAM injection (enable 1.8V level-shifter only during injection)
-    # Note: Explicit `|| return` checks are required on every step because callers
-    # invoke this function inside `if ! run_readonly_pure_c`, which disables `set -e`.
-    log_msg "Step 1/6: Enabling MULTI_EN and injecting ${PAYLOAD_PATH} into camera RAM via ${UART_DEV}..."
-    set_multi_en 1
-    inj_rc=0
+    # Step 2: Confirm quiescent darwin WDT
+    log_msg "Step 2/6: Checking camera darwin watchdog state..."
     # shellcheck disable=SC2086
-    "$DUO_UART_BOOT_BIN" inject \
-        --uart "$UART_DEV" \
-        --reset-gpio "$RESET_GPIO" \
-        --multi-en-gpio "$MULTI_EN_GPIO" \
-        --payload "$PAYLOAD_PATH" \
-        $DUO_UART_BOOT_EXTRA_ARGS || inj_rc=$?
-    set_multi_en 0
-    if [ "$inj_rc" -ne 0 ]; then
-        return "$inj_rc"
+    if ! "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS --wait-ms "$wait_ms" --check-darwin > "${out_dir}/darwin.txt"; then
+        if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+            "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+        fi
+        return 5
     fi
-
-    # Step 2: Confirm Fastboot USB enumeration (18d1:4ee0) and quiescent WDT
-    log_msg "Step 2/6: Verifying camera USB Fastboot enumeration and darwin state..."
-    wait_for_fastboot_usb || return 1
-    # shellcheck disable=SC2086
-    "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS --wait-ms "$wait_ms" --check-darwin > "${out_dir}/darwin.txt" || return 1
 
     # Step 3: Dump partition table and verify exact storage budget before dumping
     log_msg "Step 3/6: Dumping camera partition table -> ${out_dir}/partitions.txt"
     # shellcheck disable=SC2086
-    "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition" > "${out_dir}/partitions.txt" || return 1
+    if ! "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition" > "${out_dir}/partitions.txt"; then
+        if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+            "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+        fi
+        return 5
+    fi
 
     need_kb="$FREE_MARGIN_KB"
     if [ "$DUMP_BOOTROM" = "1" ]; then
@@ -627,27 +623,32 @@ run_readonly_pure_c() {
             # shellcheck disable=SC2086
             "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
         fi
-        return 1
+        return 4
     fi
 
     sha256_tmp="${out_dir}/SHA256SUMS.txt.tmp"
     sha512_tmp="${out_dir}/SHA512SUMS.txt.tmp"
-    : > "$sha256_tmp" || return 1
-    : > "$sha512_tmp" || return 1
+    : > "$sha256_tmp" || return 4
+    : > "$sha512_tmp" || return 4
 
-    append_text_file_dual_hash "$out_dir" "darwin.txt" "$sha256_tmp" "$sha512_tmp" || return 1
-    append_text_file_dual_hash "$out_dir" "partitions.txt" "$sha256_tmp" "$sha512_tmp" || return 1
+    append_text_file_dual_hash "$out_dir" "darwin.txt" "$sha256_tmp" "$sha512_tmp" || return 5
+    append_text_file_dual_hash "$out_dir" "partitions.txt" "$sha256_tmp" "$sha512_tmp" || return 5
 
     # Step 4: Dump BootROM (atomic .part + wire-vs-disk SHA-256 & SHA-512 readback inside r5_fastboot_cli)
     if [ "$DUMP_BOOTROM" = "1" ]; then
         log_msg "Step 4/6: Dumping camera BootROM -> ${out_dir}/bootrom.bin"
         # shellcheck disable=SC2086
-        "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem dumpbrom" "upload:${out_dir}/bootrom.bin" > "${out_dir}/dump_bootrom.log" || return 1
+        if ! "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem dumpbrom" "upload:${out_dir}/bootrom.bin" > "${out_dir}/dump_bootrom.log"; then
+            if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+                "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+            fi
+            return 5
+        fi
         if [ ! -s "${out_dir}/bootrom.bin" ]; then
             log_msg "ERROR: BootROM dump ${out_dir}/bootrom.bin is missing or empty!"
-            return 1
+            return 5
         fi
-        append_verified_dual_hash_from_log "${out_dir}/dump_bootrom.log" "bootrom.bin" "$sha256_tmp" "$sha512_tmp" || return 1
+        append_verified_dual_hash_from_log "${out_dir}/dump_bootrom.log" "bootrom.bin" "$sha256_tmp" "$sha512_tmp" || return 5
     else
         log_msg "Step 4/6: Skipping BootROM dump (DUMP_BOOTROM=${DUMP_BOOTROM})"
     fi
@@ -655,18 +656,23 @@ run_readonly_pure_c() {
     # Step 5: Dump primary partition (atomic .part + wire-vs-disk SHA-256 & SHA-512 readback inside r5_fastboot_cli)
     log_msg "Step 5/6: Dumping partition ${DUMP_PARTITION} -> ${out_dir}/${DUMP_PARTITION}.bin"
     # shellcheck disable=SC2086
-    "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition dump ${DUMP_PARTITION}" "upload:${out_dir}/${DUMP_PARTITION}.bin" > "${out_dir}/dump_${DUMP_PARTITION}.log" || return 1
+    if ! "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition dump ${DUMP_PARTITION}" "upload:${out_dir}/${DUMP_PARTITION}.bin" > "${out_dir}/dump_${DUMP_PARTITION}.log"; then
+        if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+            "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+        fi
+        return 5
+    fi
 
     if [ ! -s "${out_dir}/${DUMP_PARTITION}.bin" ]; then
         log_msg "ERROR: Partition dump ${out_dir}/${DUMP_PARTITION}.bin is missing or empty!"
-        return 1
+        return 5
     fi
-    append_verified_dual_hash_from_log "${out_dir}/dump_${DUMP_PARTITION}.log" "${DUMP_PARTITION}.bin" "$sha256_tmp" "$sha512_tmp" || return 1
+    append_verified_dual_hash_from_log "${out_dir}/dump_${DUMP_PARTITION}.log" "${DUMP_PARTITION}.bin" "$sha256_tmp" "$sha512_tmp" || return 5
 
     # Step 6: Commit verified dual-hash manifests atomically
     log_msg "Step 6/6: Finalizing dual-hash manifests -> ${out_dir}/SHA256SUMS.txt & SHA512SUMS.txt"
-    mv "$sha256_tmp" "${out_dir}/SHA256SUMS.txt" || return 1
-    mv "$sha512_tmp" "${out_dir}/SHA512SUMS.txt" || return 1
+    mv "$sha256_tmp" "${out_dir}/SHA256SUMS.txt" || return 5
+    mv "$sha512_tmp" "${out_dir}/SHA512SUMS.txt" || return 5
 
     if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
         log_msg "Rebooting camera cleanly via Fastboot..."
@@ -676,71 +682,145 @@ run_readonly_pure_c() {
 
     sync 2>/dev/null || true
     log_msg "Read-only backup & dual-hash (SHA-256 + SHA-512) readback verification SUCCEEDED in ${out_dir}"
+    return 0
+}
+
+probe_camera_into_fastboot() {
+    # Stage A: Try once to bring a connected camera into Fastboot (18d1:4ee0).
+    # Returns 0 if 18d1:4ee0 is present, 1 if no camera responded yet.
+    if [ "$DRY_RUN" -eq 1 ]; then
+        set_multi_en 1
+        log_msg "[dry-run] probe: ${DUO_UART_BOOT_BIN} inject --uart ${UART_DEV} --reset-gpio ${RESET_GPIO} --multi-en-gpio ${MULTI_EN_GPIO} --payload ${PAYLOAD_PATH} ${DUO_UART_BOOT_EXTRA_ARGS}"
+        set_multi_en 0
+        log_msg "[dry-run] probe: wait up to ${FASTBOOT_PROBE_SEC}s for ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID} (if absent, stay in slow-blink standby with MULTI_EN=0 and retry every ${CAMERA_RETRY_SEC}s)"
+        return 0
+    fi
+
+    if check_fastboot_usb_present; then
+        log_msg "Camera Fastboot USB device ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID} already present!"
+        return 0
+    fi
+
+    set_multi_en 1
+    # shellcheck disable=SC2086
+    "$DUO_UART_BOOT_BIN" inject \
+        --uart "$UART_DEV" \
+        --reset-gpio "$RESET_GPIO" \
+        --multi-en-gpio "$MULTI_EN_GPIO" \
+        --ready-timeout-ms 2500 \
+        --payload "$PAYLOAD_PATH" \
+        $DUO_UART_BOOT_EXTRA_ARGS >/dev/null 2>&1 || true
+    set_multi_en 0
+
+    if wait_for_fastboot_usb "$FASTBOOT_PROBE_SEC"; then
+        return 0
+    fi
+    return 1
 }
 
 run_readonly_mode() {
     log_msg "=== Starting SAFE READ-ONLY BACKUP mode (no camera eMMC writes) ==="
     set_led slow
 
-    # 1. Verify user-supplied fastboot.bin before switching USB or touching camera
+    # 1. Local pre-flight: payload exists (3 blinks if missing)
     if ! verify_payload_exists; then
         return 1
     fi
 
-    # 1b. Pre-flight storage check before switching USB or touching camera
+    backend="$(select_backend)"
+    log_msg "Selected execution backend: ${backend} (configured R5_BACKEND=${R5_BACKEND})"
+
+    # 1b. Local pre-flight: required binaries and UART device exist (5 blinks if broken image)
+    if [ "$DRY_RUN" -eq 0 ]; then
+        if [ ! -x "$DUO_UART_BOOT_BIN" ] || [ ! -x "$R5_FASTBOOT_CLI_BIN" ] || [ ! -c "$UART_DEV" ]; then
+            log_msg "ERROR: Missing runtime binary or UART device (uart_boot=${DUO_UART_BOOT_BIN}, fastboot=${R5_FASTBOOT_CLI_BIN}, uart=${UART_DEV})"
+            write_last_status "err_io" "err-io" "Missing runtime binary or UART device"
+            set_led err-io
+            return 1
+        fi
+    fi
+
+    # 1c. Local pre-flight: storage space check (4 blinks if full, after boot auto-expand)
     if [ "$DRY_RUN" -eq 0 ]; then
         if ! mkdir -p "$BACKUP_ROOT" 2>/dev/null; then
-            log_msg "ERROR: Cannot create backup root ${BACKUP_ROOT} (check mount / free space)"
-            set_led error
+            log_msg "ERROR: Cannot create backup root ${BACKUP_ROOT}"
+            write_last_status "err_space" "err-space" "Cannot create ${BACKUP_ROOT}"
+            set_led err-space
             return 1
         fi
     fi
     if ! check_storage_free_kb "$BACKUP_ROOT" "$MIN_FREE_KB" "pre-flight floor"; then
-        set_led error
+        write_last_status "err_space" "err-space" "Free space below ${MIN_FREE_KB} KiB pre-flight floor"
+        set_led err-space
         return 1
     fi
 
-    # 2. Switch Milk-V Duo USB to Host mode
+    # 2. Switch Milk-V Duo USB to Host mode (5 blinks if USB host broken)
     usb_bin="$(find_helper duo-usb-host.sh)"
     if ! run_helper "$usb_bin" host; then
         log_msg "ERROR: Failed to switch Milk-V Duo to USB Host mode."
-        set_led error
+        write_last_status "err_io" "err-io" "Failed to switch USB to Host mode"
+        set_led err-io
         return 1
     fi
 
-    # 3. Prepare timestamped backup directory
-    out_dir="${BACKUP_ROOT}/$(timestamp_slug)"
-    if [ "$DRY_RUN" -eq 0 ]; then
-        if ! mkdir -p "$out_dir" 2>/dev/null; then
-            log_msg "ERROR: Cannot create backup directory ${out_dir} (check TF card mount / free space)"
-            set_led error
-            return 1
-        fi
-    else
-        log_msg "[dry-run] backup output directory would be: ${out_dir}"
-    fi
-
-    # 4. Run injection + read-only dump (fast LED blink while active)
-    set_led fast
-    backend="$(select_backend)"
-    log_msg "Selected execution backend: ${backend} (configured R5_BACKEND=${R5_BACKEND})"
-
+    # 3. Camera discovery / standby loop:
+    #    Supports BOTH plug-camera-first AND power-Duo-first-then-plug-camera!
+    #    No camera connected yet is STANDBY (slow 1 Hz blink, GP8=0 isolated), NOT an error.
     if [ "$backend" = "python" ]; then
+        out_dir="${BACKUP_ROOT}/$(timestamp_slug)"
+        set_led fast
         if ! run_readonly_python "$out_dir"; then
             log_msg "ERROR: Python readonly backup workflow failed!"
-            set_led error
+            write_last_status "err_io" "err-io" "Python workflow failed" "$out_dir"
+            set_led err-io
             return 1
         fi
-    else
-        if ! run_readonly_pure_c "$out_dir"; then
-            log_msg "ERROR: Pure-C readonly backup workflow failed!"
-            set_led error
-            return 1
-        fi
+        set_led on
+        write_last_status "ok" "on" "Backup & dual-hash verification succeeded" "$out_dir"
+        return 0
     fi
 
-    # 5. Solid ON LED indicates complete, verified read-only backup
+    attempt=0
+    while :; do
+        attempt=$((attempt + 1))
+        if probe_camera_into_fastboot; then
+            break
+        fi
+
+        if [ "$attempt" -eq 1 ]; then
+            log_msg "No camera detected yet; entering standby (LED slow 1 Hz, GP8=0 isolated). Plug Multi + USB-C into camera anytime."
+            write_last_status "standby" "slow" "Waiting for camera (plug Multi + USB-C anytime)"
+        fi
+        if [ "$ONCE_MODE" -eq 1 ]; then
+            log_msg "One-shot mode: no camera detected; staying isolated (GP8=0)."
+            return 1
+        fi
+        sleep "$CAMERA_RETRY_SEC"
+    done
+
+    # 4. Camera enumerated -> active backup & dual-hash cold readback (LED fast 5 Hz)
+    out_dir="${BACKUP_ROOT}/$(timestamp_slug)"
+    set_led fast
+    dump_rc=0
+    run_readonly_pure_c_dump "$out_dir" || dump_rc=$?
+
+    if [ "$dump_rc" -eq 4 ]; then
+        log_msg "ERROR: Insufficient storage space for camera backup (LED=err-space, 4 blinks)"
+        write_last_status "err_space" "err-space" "Insufficient space for ${DUMP_PARTITION}" "$out_dir"
+        set_led err-space
+        return 1
+    elif [ "$dump_rc" -ne 0 ]; then
+        log_msg "ERROR: Camera dump or dual-hash readback verification failed (rc=${dump_rc}, LED=err-io, 5 blinks)"
+        write_last_status "err_io" "err-io" "Camera transfer or dual-hash readback failed (rc=${dump_rc})" "$out_dir"
+        set_led err-io
+        return 1
+    fi
+
+    # 5. Solid ON LED -> verified complete, GP8=0 isolated, stop (never loop-reset camera!)
+    set_multi_en 0
     set_led on
+    write_last_status "ok" "on" "Backup & dual-hash (SHA-256+SHA-512) readback verified" "$out_dir"
     log_msg "=== Backup complete! LED is SOLID ON — safe to power off or unplug ==="
     return 0
 }
@@ -889,12 +969,24 @@ acquire_lock
 
 log_msg "Milk-V Duo Sony A7R V bridge runner starting (configured mode='${R5_MODE}', backend='${R5_BACKEND}')"
 
-# Step 1: Always configure pinmux first (guarantees GP6 RESET is Hi-Z input & GP12/GP13 untouched)
+# Step 1: Always configure pinmux first (guarantees GP8 OE LOW, GP6 RESET Hi-Z & GP12/GP13 untouched)
 pinmux_bin="$(find_helper duo-pinmux-setup.sh)"
 if ! run_helper "$pinmux_bin"; then
     log_msg "ERROR: Pinmux setup failed!"
-    set_led error
+    set_led err-io
     exit 1
+fi
+
+# Step 1b: Self-healing first-boot rootfs expansion (zero SSH needed on fresh SD cards)
+if [ "$AUTO_EXPAND_ROOTFS" = "1" ]; then
+    expand_bin="$(find_helper duo-expand-rootfs.sh)"
+    if [ -x "$expand_bin" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            "$expand_bin" --dry-run --auto || true
+        else
+            "$expand_bin" --auto || log_msg "WARN: auto rootfs expansion skipped or returned non-zero"
+        fi
+    fi
 fi
 
 # Step 2: Check GP7 (Pin 10) boot mode override button (unless --mode was explicitly given)

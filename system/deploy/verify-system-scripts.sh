@@ -153,7 +153,7 @@ for act in host device status; do
 done
 
 # 6. Dry-run checks: duo-led.sh
-for pat in off on slow fast double error status; do
+for pat in off on slow fast double err-payload err-space err-io error status; do
     run_test "duo-led.sh --dry-run ${pat}" \
         "${SYSTEM_DIR}/bin/duo-led.sh" --dry-run --config "$CONF_FILE" "$pat"
 done
@@ -161,6 +161,8 @@ done
 # 6b. Dry-run checks: duo-expand-rootfs.sh
 run_test "duo-expand-rootfs.sh --dry-run" \
     "${SYSTEM_DIR}/bin/duo-expand-rootfs.sh" --dry-run
+run_test "duo-expand-rootfs.sh --dry-run --auto" \
+    "${SYSTEM_DIR}/bin/duo-expand-rootfs.sh" --dry-run --auto
 run_test "duo-expand-rootfs.sh --dry-run --status" \
     "${SYSTEM_DIR}/bin/duo-expand-rootfs.sh" --dry-run --status
 
