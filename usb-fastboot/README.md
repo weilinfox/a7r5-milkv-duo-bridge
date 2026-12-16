@@ -1,0 +1,90 @@
+# USB Fastboot & Workflow Layer for Milk-V Duo (CV1800B / Duo 256M)
+
+Linux USB Fastboot transport, safety-hardened protocol CLI, and Python 3 workflow orchestrator for communicating with a RAM-booted Sony A7R V (`VID=0x18d1, PID=0x4ee0, Class=255, SubClass=66, Protocol=3`) from a **Milk-V Duo (CV1800B / Duo 256M)** running Buildroot Linux (musl libc).
+
+## Architecture & Zero-Dependency Design
+
+Minimal Buildroot Linux images on Milk-V Duo frequently omit `libusb-1.0` and OpenSSL. This subsystem avoids all third-party runtime dependencies:
+
+| Component | Path | Purpose |
+|---|---|---|
+| Zero-dependency USB backend | `c/usb_usbfs.c` | Scans `/sys/bus/usb/devices/` for a unique `18d1:4ee0`, opens `/dev/bus/usb/<bus>/<dev>`, calls `USBDEVFS_SETCONFIGURATION`, parses raw USB descriptors for interface `255/66/3` + Bulk IN/OUT endpoints, claims the interface, and performs chunked `USBDEVFS_BULK` (`<= 16 KiB` kernel limit) ioctls directly via `<linux/usbdevice_fs.h>`. |
+| Optional `libusb-1.0` backend | `c/usb_libusb.c` | Drop-in alternative implementing `c/usb_transport.h` when `libusb-1.0` is available. |
+| Standalone SHA-256 | `c/sha256.h`, `c/sha256.c` | FIPS 180-4 SHA-256 with zero OpenSSL/external library dependencies. |
+| Fastboot protocol & safety layer | `c/fastboot_proto.h`, `c/fastboot_proto.c` | Strict command allowlist (`MODE_READONLY` default vs `MODE_WRITE_SLOTS`), SHA-256 pinned sparse staging (`<= 512 KiB`), single-use `download:` -> `flash:nflasha2` state machine, `O_EXCL` `0600` dump protection, and `oem darwin` watchdog quiescent checker. |
+| CLI binary | `c/r5_fastboot_cli.c` | Unbuffered command-line interface exposing `--configure-only`, `--wait-ms`, `--timeout-ms`, `--check-darwin`, and explicit write-slot opt-in flags. |
+| Workflow orchestrator | `python/r5_duo_workflow.py` | Python 3 standard-library-only orchestrator (`backup`, `inspect`, `selfcheck`) with zero third-party dependencies. |
+| Host unit tests | `tests/test_fastboot_proto.c` | Runs on macOS or Linux host with a mock USB transport (`-Wall -Wextra -Werror`). |
+
+## Safety Modes
+
+### `MODE_READONLY` (Default)
+All commands are validated against a strict allowlist before USB is opened:
+- **Allowed**: `getvar:*`, `oem help`, `oem partition`, `oem cetus`, `oem cetus dumpbrom`, `oem cetus dumpnor`, `oem cetus dumpnor:*`, `oem darwin`, `oem dumpbrom`, `oem partition dump nflasha*`, `upload:<path>`, `reboot`.
+- **Rejected**: `download:*`, `flash:*`, `erase:*`, `oem poke*`, `oem peek*`, `oem wdt*`, `boot`, `continue`, and any control-character input.
+- Every `upload:<path>` opens its output with `O_CREAT | O_EXCL` (`0600`) and calls `fsync()` before reporting `SAVED` on final `OKAY`, so existing backups are never overwritten.
+
+### `MODE_WRITE_SLOTS` (Explicit Opt-In Only)
+Requires **both** `--allow-write-slots` **and** `--expected-sha256 <64hex>` (non-zero lowercase SHA-256):
+- Permits `download:<path>` and `flash:nflasha2` (never any other partition such as `nflasha6` or `nflasha`).
+- Enforces `0 < size <= 524288` bytes (512 KiB sparse image limit) and exact SHA-256 match **before** sending any USB bytes.
+- Requires a completed `DATA` + `OKAY` transfer in the same process immediately prior to `flash:nflasha2`; approval is single-use and cleared by any intervening command.
+
+### `oem darwin` Watchdog Quiescent Check
+Matches the verified quiescent state rules:
+- `INFOcounters @200026fc:` must be `ff ff ff ff` (disabled) or stable `00 00 00 00` across repeated samples (single `00 00 00 00` is provisional).
+- `INFOreloads  @2000003c:` bytes must each be in `{0x00, 0x0a}` (`{0, 10}`).
+- Any active counter, unrecognized reload byte, missing line, or duplicate line fails closed.
+
+## Building
+
+### 1. Host Unit Tests (macOS or Linux)
+```bash
+make -C c test
+```
+
+### 2. Static Cross-Compilation for Milk-V Duo (CV1800B / Duo 256M)
+Compiles a standalone static RISC-V binary with zero shared library dependencies using `usb_usbfs.c`:
+```bash
+CROSS_COMPILE=riscv64-unknown-linux-musl- STATIC=1 make -C c linux
+```
+
+### 3. Native Linux Build
+```bash
+# Zero-dependency usbdevfs backend (default)
+make -C c linux
+
+# Optional libusb-1.0 backend (dynamically linked for LGPL-2.1 compliance)
+make -C c linux-libusb
+```
+
+## Usage on Milk-V Duo
+
+Ensure the Milk-V Duo USB port is switched to USB Host mode (OTG host role enabled on CV1800B) and `/dev/bus/usb` is accessible (root or appropriate `udev`/`mdev` rules).
+
+### Direct Fastboot CLI (`r5_fastboot_cli`)
+```bash
+# Wait up to 15 s for 18d1:4ee0 and select USB configuration 1
+./r5_fastboot_cli --configure-only --wait-ms 15000
+
+# Read-only probe + watchdog quiescent verification
+./r5_fastboot_cli --check-darwin -- getvar:max-download-size "oem partition"
+
+# Dump nflasha2 logical image and reboot cleanly
+./r5_fastboot_cli -- "oem partition dump nflasha2" "upload:/mnt/sd/nflasha2.logical.img" reboot
+```
+
+### Python Orchestrator (`python/r5_duo_workflow.py`)
+```bash
+# 1. Offline self-test (allowlist, watchdog parser, config schema, FAT12+BK4 6-slot parser)
+python3 python/r5_duo_workflow.py selfcheck
+
+# 2. Safe default read-only backup (UART inject -> USB wait -> dumps -> manifest -> reboot)
+cp python/config.example.json /opt/r5-duo/python/config.json
+python3 python/r5_duo_workflow.py backup --config /opt/r5-duo/python/config.json
+
+# 3. Offline inspection of nflasha2.logical.img (FAT12 + BK4 banks + all 6 FL2/FL3 slots)
+python3 python/r5_duo_workflow.py inspect /mnt/sd/r5-duo/backups/<run>/nflasha2.logical.img
+```
+
+The `inspect` subcommand reports BK4 bank integrity (`0x0` and `0xef000`) and all six FL2/FL3 LOOK slot property IDs (`02cf0b69`, `02cf0b6f`, `02cf0b93`, `02cf0b95`, `02cf0b97`, `02cf0b99`) for both `/backup.bin` and `/backup.bak`.

@@ -1,0 +1,186 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ==============================================================================
+# Milk-V Duo System Scripts Verification Suite (verify-system-scripts.sh)
+# ==============================================================================
+# Validates:
+#   1. POSIX /bin/sh syntax (`sh -n`) on every shell script & config file
+#   2. Executable permissions on all scripts in bin/, init/, and deploy/
+#   3. Absence of common non-POSIX bashisms (BusyBox ash compatibility)
+#   4. Safety guard: duo-pinmux-setup.sh rejects modifying GP12/GP13 (UART0)
+#   5. --dry-run execution of duo-pinmux-setup.sh, duo-usb-host.sh,
+#      duo-led.sh, r5-duo-runner.sh, and install-to-duo.sh
+# ==============================================================================
+
+set -eu
+
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+SYSTEM_DIR="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd)"
+CONF_FILE="${SYSTEM_DIR}/init/r5-duo.conf"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass_check() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    printf '[PASS] %s\n' "$1"
+}
+
+fail_check() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    printf '[FAIL] %s\n' "$1" >&2
+}
+
+run_test() {
+    label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then
+        pass_check "$label"
+    else
+        fail_check "$label"
+    fi
+}
+
+printf '=== Milk-V Duo System Scripts Verification ===\n'
+printf 'System directory: %s\n\n' "$SYSTEM_DIR"
+
+# 1. POSIX sh -n syntax checks on all shell files
+ALL_SCRIPTS="
+${SYSTEM_DIR}/init/r5-duo.conf
+${SYSTEM_DIR}/init/auto.sh
+${SYSTEM_DIR}/init/S99r5-duo-bridge
+${SYSTEM_DIR}/bin/duo-pinmux-setup.sh
+${SYSTEM_DIR}/bin/duo-usb-host.sh
+${SYSTEM_DIR}/bin/duo-led.sh
+${SYSTEM_DIR}/bin/r5-duo-runner.sh
+${SYSTEM_DIR}/deploy/install-to-duo.sh
+${SYSTEM_DIR}/deploy/verify-system-scripts.sh
+"
+
+for f in $ALL_SCRIPTS; do
+    rel="${f#${SYSTEM_DIR}/}"
+    if [ ! -f "$f" ]; then
+        fail_check "file exists: ${rel}"
+        continue
+    fi
+    if sh -n "$f" 2>/dev/null; then
+        pass_check "sh -n syntax: ${rel}"
+    else
+        fail_check "sh -n syntax: ${rel}"
+    fi
+done
+
+# 2. Executable permission checks
+EXEC_SCRIPTS="
+${SYSTEM_DIR}/init/auto.sh
+${SYSTEM_DIR}/init/S99r5-duo-bridge
+${SYSTEM_DIR}/bin/duo-pinmux-setup.sh
+${SYSTEM_DIR}/bin/duo-usb-host.sh
+${SYSTEM_DIR}/bin/duo-led.sh
+${SYSTEM_DIR}/bin/r5-duo-runner.sh
+${SYSTEM_DIR}/deploy/install-to-duo.sh
+${SYSTEM_DIR}/deploy/verify-system-scripts.sh
+"
+
+for f in $EXEC_SCRIPTS; do
+    rel="${f#${SYSTEM_DIR}/}"
+    if [ -x "$f" ]; then
+        pass_check "executable bit: ${rel}"
+    else
+        fail_check "executable bit: ${rel}"
+    fi
+done
+
+# 3. Check for common non-POSIX bashisms (BusyBox ash safety)
+BASHISM_OK=1
+BASHISM_RE='^[[:space:]]*[^#].*([[:space:]][[]\[[[:space:]]|[<]<<|^[[:space:]]*function[[:space:]]+[A-Za-z_])'
+for f in $ALL_SCRIPTS; do
+    if grep -nE "$BASHISM_RE" "$f" >/dev/null 2>&1; then
+        fail_check "no bashisms: ${f#${SYSTEM_DIR}/}"
+        BASHISM_OK=0
+    fi
+done
+if [ "$BASHISM_OK" -eq 1 ]; then
+    pass_check "BusyBox ash POSIX check (no double-bracket / here-string / function bashisms)"
+fi
+
+# 4. Dry-run checks: duo-pinmux-setup.sh
+run_test "duo-pinmux-setup.sh --dry-run" \
+    "${SYSTEM_DIR}/bin/duo-pinmux-setup.sh" --dry-run --config "$CONF_FILE"
+run_test "duo-pinmux-setup.sh --dry-run --status" \
+    "${SYSTEM_DIR}/bin/duo-pinmux-setup.sh" --dry-run --status --config "$CONF_FILE"
+
+# Negative safety check: ensure GP12 / UART0_TX (UART0 console) is strictly rejected
+TMP_BAD_CONF="$(mktemp /tmp/r5-duo-badconf.XXXXXX)"
+trap 'rm -f "$TMP_BAD_CONF"' EXIT INT TERM
+cat "$CONF_FILE" > "$TMP_BAD_CONF"
+printf '\nUART_TX_PIN="GP12"\n' >> "$TMP_BAD_CONF"
+if "${SYSTEM_DIR}/bin/duo-pinmux-setup.sh" --dry-run --config "$TMP_BAD_CONF" >/dev/null 2>&1; then
+    fail_check "duo-pinmux-setup.sh blocks GP12 UART0 modification"
+else
+    pass_check "duo-pinmux-setup.sh blocks GP12 UART0 modification"
+fi
+cat "$CONF_FILE" > "$TMP_BAD_CONF"
+printf '\nUART_TX_FUNC="UART0_TX"\n' >> "$TMP_BAD_CONF"
+if "${SYSTEM_DIR}/bin/duo-pinmux-setup.sh" --dry-run --config "$TMP_BAD_CONF" >/dev/null 2>&1; then
+    fail_check "duo-pinmux-setup.sh blocks UART0_TX func override"
+else
+    pass_check "duo-pinmux-setup.sh blocks UART0_TX func override"
+fi
+rm -f "$TMP_BAD_CONF"
+
+# Negative safety check: explicit unreadable --config must fail instead of falling back
+for s in duo-pinmux-setup.sh duo-led.sh duo-usb-host.sh r5-duo-runner.sh; do
+    extra=""
+    case "$s" in
+        duo-led.sh) extra="status" ;;
+        duo-usb-host.sh) extra="status" ;;
+    esac
+    # shellcheck disable=SC2086
+    if "${SYSTEM_DIR}/bin/${s}" --dry-run --config /tmp/r5-duo-no-such-file.conf $extra >/dev/null 2>&1; then
+        fail_check "${s} rejects unreadable --config"
+    else
+        pass_check "${s} rejects unreadable --config"
+    fi
+done
+
+# 5. Dry-run checks: duo-usb-host.sh
+for act in host device status; do
+    run_test "duo-usb-host.sh --dry-run ${act}" \
+        "${SYSTEM_DIR}/bin/duo-usb-host.sh" --dry-run --config "$CONF_FILE" "$act"
+done
+
+# 6. Dry-run checks: duo-led.sh
+for pat in off on slow fast double error status; do
+    run_test "duo-led.sh --dry-run ${pat}" \
+        "${SYSTEM_DIR}/bin/duo-led.sh" --dry-run --config "$CONF_FILE" "$pat"
+done
+
+# 7. Dry-run checks: r5-duo-runner.sh (all safe modes & both backends)
+run_test "r5-duo-runner.sh --dry-run --mode readonly --backend c --once" \
+    "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode readonly --backend c --once
+run_test "r5-duo-runner.sh --dry-run --mode readonly --backend python --once" \
+    "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode readonly --backend python --once
+run_test "r5-duo-runner.sh --dry-run --mode bridge --once" \
+    "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode bridge --once
+run_test "r5-duo-runner.sh --dry-run --mode manual --once" \
+    "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode manual --once
+
+# Negative safety check: ensure any unsafe/flash mode is rejected
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode flash --once >/dev/null 2>&1; then
+    fail_check "r5-duo-runner.sh rejects unsafe 'flash' mode"
+else
+    pass_check "r5-duo-runner.sh rejects unsafe 'flash' mode"
+fi
+
+# 8. Dry-run checks: install-to-duo.sh (SSH & local rootfs modes)
+run_test "install-to-duo.sh --dry-run (SSH mode)" \
+    "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run
+run_test "install-to-duo.sh --dry-run --rootfs-dir /tmp/duo-rootfs --boot-dir /tmp/duo-boot" \
+    "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --rootfs-dir /tmp/duo-rootfs --boot-dir /tmp/duo-boot
+
+printf '\n=== Summary: %d passed, %d failed ===\n' "$PASS_COUNT" "$FAIL_COUNT"
+if [ "$FAIL_COUNT" -ne 0 ]; then
+    exit 1
+fi
+exit 0

@@ -1,0 +1,196 @@
+# Milk-V Duo System Integration & Autostart Guide
+
+This directory contains the Buildroot + BusyBox POSIX `/bin/sh` system scripts, SysVinit service, `/mnt/system/auto.sh` hook, configuration template, and deployment tools for running the standalone **Sony A7R V bridge** on **Milk-V Duo (CV1800B / Duo 256M)**.
+
+> **Safety First:** The default boot mode is strictly **`readonly`** (Read-Only Backup & Verify). Autostart **never** writes to or flashes camera eMMC on boot.
+
+---
+
+## 1. Directory Layout
+
+```text
+system/
+├── README.md                        # This guide
+├── init/
+│   ├── r5-duo.conf                  # Main config template (/etc/r5-duo.conf)
+│   ├── auto.sh                      # Official Milk-V Duo /mnt/system/auto.sh hook
+│   └── S99r5-duo-bridge             # BusyBox SysVinit service (start|stop|restart|status)
+├── bin/
+│   ├── duo-pinmux-setup.sh          # GP8 OE LOW + GP6 Hi-Z RESET + GP7 button + GP4/GP5 UART
+│   ├── duo-usb-host.sh              # USB Host <-> USB Device (RNDIS SSH) mode switcher
+│   ├── duo-led.sh                   # Onboard Blue LED (GPIO 440 / XGPIOC24) status patterns
+│   └── r5-duo-runner.sh             # Main orchestrator (Python + pure-C/POSIX fallback)
+└── deploy/
+    ├── install-to-duo.sh            # Deploy via SSH (192.168.42.1) or local --rootfs-dir
+    └── verify-system-scripts.sh     # Syntax (sh -n), POSIX, and --dry-run verification suite
+```
+
+---
+
+## 2. Milk-V Duo Pinmux & GPIO Contract
+
+| Milk-V Duo Pin | Header Pin | Function | Linux Device / Sysfs | Safety / Notes |
+|---|---|---|---|---|
+| `GP4` | Pin 6 | Camera UART TX (`UART2_TX`, or `UART4_TX`) | `/dev/ttyS2` (configurable) | Configured via `duo-pinmux`; connect through 1.8V open-drain / level-shifter circuit |
+| `GP5` | Pin 7 | Camera UART RX (`UART2_RX`, or `UART4_RX`) | `/dev/ttyS2` (configurable) | Configured via `duo-pinmux`; connect through 1.8V level-shifter circuit |
+| `GP6` | Pin 9 | Camera RESET GPIO | `GPIO 375` (`direction=in`) | **Forced to Input / Hi-Z at boot** so camera is never held in reset or driven with 3.3V |
+| `GP7` | Pin 10 | Mode / Trigger Button | `GPIO 374` (active-low input) | Open (HIGH) at boot = `readonly`; held LOW at boot = `bridge` recovery/wait mode |
+| `GP8` | Pin 11 | 1.8V Level-Shifter `OE` (`MULTI_EN`) | `GPIO 373` (`direction=out`, `0`) | **Forced LOW (Hi-Z isolated) at boot/idle/exit**; driven HIGH only during active UART TX/RX |
+| `GP12` / `GP13` | Pin 16 / 17 | Debug UART0 Console | `/dev/ttyS0` | **STRICTLY UNTOUCHED** (enforced by guard in `duo-pinmux-setup.sh`) |
+| Onboard Blue LED | Onboard | Status Indicator (`XGPIOC24`) | `GPIO 440` | Conflicting `/mnt/system/blink.sh` is stopped and disabled automatically |
+
+If your Milk-V Duo image maps `GP4`/`GP5` to `UART4` instead of `UART2`, set the following in `/mnt/sd/r5-duo/r5-duo.conf`:
+
+```sh
+UART_TX_FUNC="UART4_TX"
+UART_RX_FUNC="UART4_RX"
+UART_DEV="/dev/ttyS4"
+```
+
+---
+
+## 3. LED Status Code Table (`GPIO 440` / `XGPIOC24`)
+
+Milk-V Duo's factory Buildroot image sources `/mnt/system/blink.sh` from `/etc/init.d/S99user` (`. /mnt/system/blink.sh &`), which also toggles GPIO 440. `install-to-duo.sh` and `/mnt/system/auto.sh` rename `/mnt/system/blink.sh` to `/mnt/system/blink.sh.disabled` so `S99user` skips it cleanly.
+
+| Pattern (`duo-led.sh`) | Visual Signal | Meaning |
+|---|---|---|
+| `slow` | Slow blink (1 Hz) | Ready / Initializing / Manual wait mode |
+| `fast` | Fast blink (5 Hz) | Injecting BootROM payload or dumping Fastboot backup |
+| `double` | Double blink + pause | UART Bridge mode active (`uart_boot 1`) |
+| `on` | **Solid ON** | **Read-only backup & SHA-256 verification SUCCEEDED** (safe to power off / unplug) |
+| `error` | Triple quick blink + 1s pause | Error (missing `fastboot.bin`, USB Host/Fastboot timeout, readback error — inspect logs) |
+| `off` | LED OFF | Service stopped |
+
+---
+
+## 4. Operating Modes & Pure-C Fallback
+
+Configured via `R5_MODE` in `/etc/r5-duo.conf` or overridden on the TF card at `/mnt/sd/r5-duo/r5-duo.conf`:
+
+1. **`readonly` (Default — Safe Read-Only Backup & Verify)**
+   - Configures pinmux (`GP6` RESET Hi-Z, `GP4`/`GP5` UART) and verifies `/mnt/sd/r5-duo/fastboot.bin` exists.
+   - Switches Milk-V Duo USB to **Host** mode.
+   - Injects `fastboot.bin` into camera RAM, confirms USB Fastboot (`18d1:4ee0`), dumps `nflasha2` + partition table + BootROM (`oem dumpbrom`) + `SHA256SUMS.txt` into `/mnt/sd/r5-duo/backups/<timestamp>/`.
+   - Reboots the camera cleanly and switches the Blue LED to **Solid ON**.
+2. **`bridge` (UART Bridge / Recovery Mode)**
+   - Configures pinmux and launches `duo_uart_boot` in bridge mode (`uart_boot 1`).
+   - Leaves Milk-V Duo USB untouched by default (`BRIDGE_ENABLE_USB_HOST="0"`), preserving RNDIS SSH access at `192.168.42.1`.
+   - Can be entered at boot without editing config by **holding `GP7` (Pin 10) LOW** while powering on Milk-V Duo.
+3. **`manual` (Manual / Trigger-on-Demand Mode)**
+   - Configures pinmux and USB Host, then idles with a slow 1 Hz blink.
+   - Trigger a single safe backup either via SSH (`r5-duo-runner.sh --once --mode readonly`) or by pressing `GP7` LOW (`MANUAL_BUTTON_TRIGGER="1"`).
+
+### Pure-C Default Backend (Zero Python Overhead)
+
+`R5_BACKEND="c"` is the default in `/etc/r5-duo.conf` so Milk-V Duo runs the fast, zero-dependency static binaries `/opt/r5-duo/bin/duo_uart_boot` and `/opt/r5-duo/bin/r5_fastboot_cli` directly.
+- Set `R5_BACKEND="auto"` to use `python3` + `/opt/r5-duo/python/r5_duo_workflow.py` when present and fall back to pure C otherwise.
+- Set `R5_BACKEND="python"` to require the Python workflow explicitly.
+
+---
+
+## 5. USB Host vs. RNDIS SSH Mode Switching
+
+Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **Device** mode (RNDIS/NCM USB Ethernet at `192.168.42.1`) for SSH development. Because Milk-V Duo has a single USB OTG controller, switching to **Host** mode to talk to the camera's USB-C Fastboot interface (`18d1:4ee0`) disconnects RNDIS SSH over USB.
+
+`duo-usb-host.sh` manages both directions cleanly:
+
+```sh
+# Inspect current OTG role, configfs gadgets, USB devices, and usb0 IP
+/opt/r5-duo/bin/duo-usb-host.sh status
+
+# Switch to USB Host mode (uses /etc/uhubon.sh host if present, or tears down
+# /sys/kernel/config/usb_gadget and writes 'host' to /proc/cviusb/otg_role)
+/opt/r5-duo/bin/duo-usb-host.sh host
+
+# Switch back to USB Device (RNDIS SSH at 192.168.42.1) from UART0 console
+/opt/r5-duo/bin/duo-usb-host.sh device
+```
+
+**Important Hardware Note for Milk-V Duo USB Host:**
+- Provide 5V VBUS power to the USB-A Host port (for example via the Milk-V Duo IOB expansion board or an external 5V VBUS supply) when connecting the camera USB-C cable.
+- If you ever lock yourself out of RNDIS SSH while Milk-V Duo is in `readonly` / USB Host mode, either:
+  1. Connect to the **Debug UART0 console** (`GP12`/`GP13`, 115200 8N1) and run `/opt/r5-duo/bin/duo-usb-host.sh device`, **or**
+  2. Hold **`GP7` (Pin 10) LOW** during boot to enter `bridge` mode (which keeps RNDIS SSH enabled at `192.168.42.1`), **or**
+  3. Edit `/mnt/sd/r5-duo/r5-duo.conf` on a computer to set `R5_MODE="bridge"`.
+
+---
+
+## 6. TF Card Data Layout
+
+```text
+/mnt/sd/r5-duo/
+├── r5-duo.conf              # Optional user override config (editable on PC)
+├── fastboot.bin             # User-supplied Sony A7R V RAM payload (NEVER bundled)
+├── backups/
+│   └── 20261207-150000/     # Timestamped read-only backup folder
+│       ├── darwin.txt
+│       ├── partitions.txt
+│       ├── bootrom.bin
+│       ├── nflasha2.bin
+│       └── SHA256SUMS.txt
+└── logs/
+    ├── latest.log           # Symlink to most recent run log
+    └── r5-duo-*.log         # Timestamped orchestrator logs
+```
+
+> **Payload Policy:** `fastboot.bin` is **never** bundled in this repository. If `/mnt/sd/r5-duo/fastboot.bin` is missing at boot in `readonly` mode, Milk-V Duo flashes the **triple-blink (`error`)** LED pattern and logs clear instructions to `/mnt/sd/r5-duo/logs/`.
+
+---
+
+## 7. Deployment to Milk-V Duo
+
+### Option A — Deploy Over RNDIS SSH (Default `root@192.168.42.1`)
+
+Connect Milk-V Duo to your computer over USB (RNDIS SSH active), then run:
+
+```sh
+# Preview deployment without modifying Milk-V Duo
+./system/deploy/install-to-duo.sh --dry-run
+
+# Deploy scripts, compiled binaries, config, SysVinit service, and /mnt/system/auto.sh
+./system/deploy/install-to-duo.sh --host root@192.168.42.1
+```
+
+### Option B — Deploy Directly to a Mounted Milk-V Duo SD Card
+
+If your Milk-V Duo TF card rootfs (and optional FAT boot/data partition) is mounted locally:
+
+```sh
+./system/deploy/install-to-duo.sh \
+    --rootfs-dir /mnt/duo-rootfs \
+    --boot-dir /mnt/duo-boot
+```
+
+### Managing the Service on Milk-V Duo
+
+`install-to-duo.sh` installs the SysVinit service at `/etc/init.d/S99z-r5-duo-bridge` (so it starts **after** Milk-V Duo's `/etc/init.d/S99user`) along with the idempotent `/mnt/system/auto.sh` hook.
+
+```sh
+/etc/init.d/S99z-r5-duo-bridge status
+/etc/init.d/S99z-r5-duo-bridge stop
+/etc/init.d/S99z-r5-duo-bridge start
+/etc/init.d/S99z-r5-duo-bridge restart
+```
+
+---
+
+## 8. Host Verification Suite
+
+Run the syntax, BusyBox POSIX compliance, safety-guard, and `--dry-run` verification suite on your workstation before deploying:
+
+```sh
+./system/deploy/verify-system-scripts.sh
+```
+
+---
+
+## 9. Troubleshooting
+
+| Symptom | Likely Cause | Resolution |
+|---|---|---|
+| LED blinks triple-flash (`error`) right after boot | Missing `/mnt/sd/r5-duo/fastboot.bin` | Place your own `fastboot.bin` at `/mnt/sd/r5-duo/fastboot.bin` and check `/mnt/sd/r5-duo/logs/latest.log`. |
+| LED flickers erratically / ignores patterns | Default `/mnt/system/blink.sh` still sourced by `S99user` | Rename it: `mv /mnt/system/blink.sh /mnt/system/blink.sh.disabled` and reboot (note: `chmod -x` does not stop `. /mnt/system/blink.sh`). |
+| USB Host switch times out (`No usb* in /sys/bus/usb/devices/`) | Missing 5V VBUS or OTG role blocked | Verify USB-A Host / IOB 5V power and check `/proc/cviusb/otg_role` and `/etc/uhubon.sh`. |
+| Camera Fastboot `18d1:4ee0` not detected after injection | Wiring / 1.8V level-shifter / UART device mismatch | Inspect `/mnt/sd/r5-duo/logs/latest.log`; confirm `GP4`/`GP5` pinmux (`duo-pinmux-setup.sh --status`) and whether your board uses `UART2` (`/dev/ttyS2`) or `UART4` (`/dev/ttyS4`). |
+| Cannot SSH to `192.168.42.1` after installing | Milk-V Duo booted into `readonly` and switched USB to Host | Hold `GP7` (Pin 10) LOW while booting to enter `bridge` mode (keeps RNDIS SSH), or use UART0 console (`GP12`/`GP13`) and run `duo-usb-host.sh device`. |

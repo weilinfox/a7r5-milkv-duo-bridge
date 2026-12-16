@@ -1,0 +1,135 @@
+# Milk-V Duo — Sony A7R V 脱机引导与备份套件（`milkv-duo-r5-bridge`）
+
+本独立项目专为 **Milk-V Duo（CV1800B / Duo 256M）** 设计，利用板载 **40-pin 排针 + 板载 Type-C（USB Host）+ 板载 MicroSD 卡槽 + 蓝色状态 LED + 双核异构 RISC-V（Linux 大核 + C906 实时小核）**，实现针对 **Sony A7R V（ILCE-7RM5）** 的 BootROM 底层串口 RAM 注入与高速 USB Fastboot 脱机只读备份、校验及开机自启动。
+
+> **安全原则**
+> 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
+> 2. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
+> 3. **载荷自备**：本仓库不包含原厂固件、BootROM 或相机侧 `fastboot.bin`（用户需自行放入 `/mnt/sd/r5-duo/fastboot.bin`，程序启动前会校验其 SHA-256）。
+
+---
+
+## 目录结构
+
+```text
+milkv-duo-r5-bridge/
+├── Makefile                        # 一键全模块主机自检（make check）与 RISC-V 交叉编译（make build-duo）
+├── README.md                       # 本总览文档
+├── uart-boot/                      # BootROM 48000 baud 串口 RAM 注入软件
+│   ├── README.md                   # 协议、Linux termios2 后端与 C906 小核后端说明
+│   ├── protocol.h                  # uart_boot 1 帧协议 + BootROM 记录打包 + CV1800B Mailbox 定义
+│   ├── linux/                      # Milk-V Duo Linux 侧 C 源码（duo_uart_boot）
+│   ├── rtos-c906/                  # Milk-V Duo C906 实时小核（700 MHz）精确时序模块
+│   └── tests/test_uart_protocol.c  # 199 项断言主机单元测试
+├── usb-fastboot/                   # Linux USB Fastboot 主机工具与脱机工作流
+│   ├── README.md                   # 零依赖 usbdevfs / libusb-1.0 与安全模式说明
+│   ├── c/                          # r5_fastboot_cli（零外部依赖 Linux usbdevfs + 内置 SHA-256）
+│   ├── python/                     # r5_duo_workflow.py（可选 Python 工作流，默认使用纯 C 后端）
+│   └── tests/test_fastboot_proto.c # Fastboot 协议、白名单与看门狗主机单元测试
+└── system/                         # Milk-V Duo Buildroot 系统配置、USB Host 与开机自启动
+    ├── README.md                   # 系统部署、LED 状态码、TF 卡目录布局与排障手册
+    ├── bin/                        # duo-pinmux-setup.sh / duo-usb-host.sh / duo-led.sh / r5-duo-runner.sh
+    ├── init/                       # r5-duo.conf / auto.sh (/mnt/system/auto.sh) / S99r5-duo-bridge
+    └── deploy/                     # install-to-duo.sh（单次 SSH 部署）与 verify-system-scripts.sh
+```
+
+---
+
+## 整体硬件与软件架构
+
+```text
+                    +-------------------------------------------+
+                    |           External Regulated 5V           |
+                    +---------------------+---------------------+
+                                          | (feeds both VSYS Pin39 & VBUS Pin40)
+                                          v
++-------------------------------------------------------------------------------+
+|                     Milk-V Duo (CV1800B / Duo 256M)                           |
+|                                                                               |
+|  [MicroSD Slot]       /mnt/sd/r5-duo/fastboot.bin & backups/ & r5-duo.conf   |
+|  [Blue LED GPIO 440]  状态灯：慢闪待机 / 快闪工作中 / 双闪桥接 / 常亮成功 / 三闪报错 |
+|  [GP12/GP13 UART0]    保留为 Milk-V Duo Linux 调试串口（不接相机）              |
+|                                                                               |
+|  +---------------------------+      +--------------------------------------+  |
+|  | GP4 (Pin6) UART2/4_TX     |      | USB Host Mode                        |  |
+|  | GP5 (Pin7) UART2/4_RX     |      |  r5_fastboot_cli (Linux usbdevfs)    |  |
+|  | GP6 (Pin9) RESET (GPIO375)|      |  (default pure-C backend)            |  |
+|  | GP7 (Pin10) Mode (GPIO374)|      +------------------+-------------------+  |
+|  | GP8 (Pin11) OE   (GPIO373)|                         |                      |
+|  +-------------+-------------+                         |                      |
++----------------|---------------------------------------|----------------------+
+                 | 3.3V Logic                            | USB-C OTG + A-to-C
+                 v                                       | (Fastboot 18d1:4ee0)
+    +-------------------------+                          |
+    | 1.8V Open-Drain / Level |  (Plan A: BAT54S+MOSFET  |
+    |   Isolation Circuit     |   or Plan B: TXS0104E)   |
+    +------------+------------+                          |
+                 | 1.8V Open-Drain (RX/TX/RESET/GND)     |
+                 v                                       v
++-------------------------------------------------------------------------------+
+|                         Sony A7R V (ILCE-7RM5)                                |
+|  [MULTI 15-Pin Port] BootROM 48000 baud RAM Entry    [USB-C Port] Fastboot    |
++-------------------------------------------------------------------------------+
+```
+
+---
+
+## 快速上手
+
+### 1. 本机运行全套离线验证（不连接相机）
+```sh
+make check
+```
+该命令依次完成：
+1. 编译并运行 `uart-boot` 主机单元测试（199 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
+2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
+3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 43 项 `--dry-run` 集成测试。
+
+### 2. 为 Milk-V Duo 交叉编译静态 RISC-V 二进制
+- **Linux（Milk-V 官方工具链）**：
+  ```sh
+  make build-duo CROSS_COMPILE=riscv64-unknown-linux-musl- STATIC=1
+  ```
+- **macOS / Linux（使用 `zig cc`）**：
+  ```sh
+  make -C uart-boot/linux clean all CC="zig cc -target riscv64-linux-musl" LDFLAGS="-pthread -static -s"
+  make -C usb-fastboot/c clean linux CC="zig cc -target riscv64-linux-musl" LDFLAGS="-static -s"
+  ```
+编译产物零外部动态库依赖（直接使用 Linux 内核 `usbdevfs` 与内置 SHA-256）：
+- `uart-boot/linux/duo_uart_boot`
+- `usb-fastboot/c/r5_fastboot_cli`
+
+### 3. 一键部署到 Milk-V Duo
+通过默认 USB-NCM / RNDIS SSH（`192.168.42.1`）或直接写入挂载的 TF 卡目录：
+```sh
+# 方式 A：通过单次 SSH 部署到运行中的 Milk-V Duo
+sh system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries
+
+# 方式 B：离线写入本地挂载的 Milk-V Duo rootfs / boot 分区
+sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path/to/boot --require-binaries
+```
+随后将自备的 `fastboot.bin` 放入 Milk-V Duo TF 卡的 `/mnt/sd/r5-duo/fastboot.bin`，完成硬件安全检查后再连接相机上电。
+
+---
+
+## LED 状态灯一览（板载蓝色 LED `GPIO 440`）
+
+| 闪烁模式 | 含义 |
+|---|---|
+| **慢闪（1 Hz）** | 已就绪 / 手动待机模式（`manual`） |
+| **快闪（5 Hz）** | 正在执行 BootROM 注入或 Fastboot 分区备份 |
+| **双闪 + 停顿** | 串口桥接模式（`bridge`，开机时按下/拉低 `GP7` 进入） |
+| **常亮** | 只读备份与 SHA-256 校验全部完成，已安全重启相机，可断电拔线 |
+| **三连快闪 + 停顿** | 发生错误（如缺少 `fastboot.bin`、USB 枚举超时或校验失败），请查看 `/mnt/sd/r5-duo/logs/` |
+
+---
+
+## 免责声明（Disclaimer）
+
+本项目仅提供面向 **Milk-V Duo** 的开源串口与 USB Fastboot 通信、只读备份及校验工具。连接相机 1.8V Multi 接口或操作相机存储存在硬件损坏与保修失效风险，使用前请务必确认外部 1.8V 电平隔离电路与引脚连线，任何操作风险均由使用者自行承担。
+
+## 许可证（License）
+
+- 本仓库原创源码与脚本依据根目录 [LICENSE](LICENSE) 采用 **MIT License** 开源。
+- 部分派生与协议参考模块的原始版权声明及许可全文保留于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 本仓库不包含也不重新授权任何相机厂商固件、BootROM 转储、RAM 载荷（`fastboot.bin`）或加密密钥。

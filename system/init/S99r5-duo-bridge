@@ -1,0 +1,178 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ==============================================================================
+# /etc/init.d/S99z-r5-duo-bridge — BusyBox SysVinit service for Milk-V Duo
+# ==============================================================================
+# Manages the Milk-V Duo Sony A7R V bridge runner daemon cleanly with PID file
+# tracking and safe LED / MULTI_EN shutdown.
+#
+# Usage:
+#   /etc/init.d/S99z-r5-duo-bridge {start|stop|restart|status}
+# ==============================================================================
+
+NAME="r5-duo-bridge"
+RUNNER="/opt/r5-duo/bin/r5-duo-runner.sh"
+LED_CTL="/opt/r5-duo/bin/duo-led.sh"
+RUN_DIR="/var/run/r5-duo"
+PID_FILE="${RUN_DIR}/service.pid"
+LOCK_FILE="${RUN_DIR}/runner.lock"
+START_LOCK_DIR="${RUN_DIR}/start.lock"
+DAEMON_LOG="/var/log/r5-duo-service.log"
+SD_DATA_DIR="/mnt/sd/r5-duo"
+MULTI_EN_GPIO="373"
+
+if [ -r /etc/r5-duo.conf ]; then
+    # shellcheck disable=SC1091
+    . /etc/r5-duo.conf
+fi
+if [ -r "${SD_DATA_DIR}/r5-duo.conf" ]; then
+    # shellcheck disable=SC1090
+    . "${SD_DATA_DIR}/r5-duo.conf"
+fi
+
+is_running() {
+    if [ -f "$PID_FILE" ]; then
+        pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+do_start() {
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+
+    # Atomic guard so rcS and /mnt/system/auto.sh can never race inside do_start
+    if ! mkdir "$START_LOCK_DIR" 2>/dev/null; then
+        printf '%s start already in progress\n' "$NAME"
+        return 0
+    fi
+    trap 'rmdir "$START_LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+
+    if is_running; then
+        pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+        printf '%s is already running (pid %s)\n' "$NAME" "$pid"
+        rmdir "$START_LOCK_DIR" 2>/dev/null || true
+        return 0
+    fi
+
+    if [ ! -x "$RUNNER" ]; then
+        printf 'ERROR: %s not found or not executable\n' "$RUNNER" >&2
+        rmdir "$START_LOCK_DIR" 2>/dev/null || true
+        return 1
+    fi
+
+    # Stop standalone default Milk-V Duo blink.sh if active (never kill sh -c / parent)
+    blink_pids="$(ps 2>/dev/null | awk '$0 !~ /sh -c/ && $0 ~ /(^|[ \/])blink\.sh([ ]|$)/ {print $1}' || true)"
+    if [ -n "$blink_pids" ]; then
+        for bp in $blink_pids; do
+            if [ "$bp" != "$$" ] && [ "$bp" != "${PPID:-0}" ]; then
+                kill "$bp" 2>/dev/null || true
+            fi
+        done
+    fi
+
+    # At early boot, let S99user's background duo-init.sh and usb.sh settle first
+    if [ -r /proc/uptime ]; then
+        up_sec="$(cut -d. -f1 /proc/uptime 2>/dev/null || printf '99')"
+        case "$up_sec" in
+            ''|*[!0-9]*) up_sec=99 ;;
+        esac
+        if [ "$up_sec" -lt 15 ]; then
+            sleep 2
+        fi
+    fi
+
+    printf 'Starting %s...\n' "$NAME"
+    "$RUNNER" --daemon </dev/null >>"$DAEMON_LOG" 2>&1 &
+    svc_pid="$!"
+    printf '%s\n' "$svc_pid" > "$PID_FILE"
+    rmdir "$START_LOCK_DIR" 2>/dev/null || true
+    trap - EXIT INT TERM
+    printf '%s started (pid %s)\n' "$NAME" "$svc_pid"
+    return 0
+}
+
+do_stop() {
+    printf 'Stopping %s...\n' "$NAME"
+
+    if [ -f "$PID_FILE" ]; then
+        pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 5 ]; do
+                if ! kill -0 "$pid" 2>/dev/null; then
+                    break
+                fi
+                sleep 1
+                i=$((i + 1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -9 "$pid" 2>/dev/null || true
+                killall duo_uart_boot 2>/dev/null || true
+            fi
+        fi
+        rm -f "$PID_FILE"
+    fi
+
+    # Clean up stale runner lockfile if process is gone
+    if [ -f "$LOCK_FILE" ]; then
+        lpid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+        if [ -z "$lpid" ] || ! kill -0 "$lpid" 2>/dev/null; then
+            rm -f "$LOCK_FILE"
+        fi
+    fi
+
+    # Ensure 1.8V Multi level-shifter OE (GP8 / MULTI_EN_GPIO) is isolated on stop
+    if [ -w "/sys/class/gpio/gpio${MULTI_EN_GPIO}/value" ]; then
+        printf '0' > "/sys/class/gpio/gpio${MULTI_EN_GPIO}/value" 2>/dev/null || true
+    fi
+
+    # Turn LED off cleanly so background blinker does not stay orphaned
+    if [ -x "$LED_CTL" ]; then
+        "$LED_CTL" off >/dev/null 2>&1 || true
+    fi
+
+    printf '%s stopped.\n' "$NAME"
+    return 0
+}
+
+do_status() {
+    if is_running; then
+        pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+        printf '%s is running (pid %s)\n' "$NAME" "$pid"
+        if [ -x "$LED_CTL" ]; then
+            "$LED_CTL" status || true
+        fi
+        return 0
+    fi
+
+    printf '%s is stopped\n' "$NAME"
+    if [ -x "$LED_CTL" ]; then
+        "$LED_CTL" status || true
+    fi
+    return 3
+}
+
+case "${1:-}" in
+    start)
+        do_start
+        ;;
+    stop)
+        do_stop
+        ;;
+    restart)
+        do_stop
+        sleep 1
+        do_start
+        ;;
+    status)
+        do_status
+        ;;
+    *)
+        printf 'Usage: %s {start|stop|restart|status}\n' "$0" >&2
+        exit 2
+        ;;
+esac

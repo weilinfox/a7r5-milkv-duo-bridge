@@ -1,0 +1,107 @@
+# Milk-V Duo BootROM UART Bridge (`uart-boot`)
+
+Standalone BootROM serial-boot injector and `"uart_boot 1"` 3-byte framed bridge server built specifically for **Milk-V Duo (CV1800B)** and **Milk-V Duo 256M (SG2002)** to boot a user-supplied Sony A7R V RAM payload over the camera's 1.8V Multi-port UART.
+
+> **Proprietary Payload Policy:** This repository does **not** distribute any Sony firmware, BootROM dumps, or RAM `fastboot.bin` binaries. Supply your own `--payload /path/to/fastboot.bin` and optionally pin its integrity digest with `--expected-sha256 <64hex>`.
+
+---
+
+## 1. Milk-V Duo Shared Hardware Contract & 1.8V Open-Drain Safety
+
+All Milk-V Duo 40-pin header GPIOs operate in a **3.3V I/O domain**, whereas the Sony A7R V Multi-port serial interface operates in a **1.8V I/O domain**. **Never wire Milk-V Duo pins directly to the camera without external 1.8V level isolation** (such as a dual-supply 1.8V↔3.3V translator or discrete N-MOSFET / Schottky open-drain isolator).
+
+| Milk-V Duo Pin | Physical Pin | CV1800B / SG2002 Signal | Linux `sysfs` GPIO | Function & Direction |
+| :--- | :---: | :--- | :---: | :--- |
+| **GP4** | Pin 6 | `PWR_GPIO[19]` (`UART2_TX` / `UART4_TX`) | `371` | UART TX (`/dev/ttyS2` default) → 1.8V isolation → Camera Multi RX |
+| **GP5** | Pin 7 | `PWR_GPIO[20]` (`UART2_RX` / `UART4_RX`) | `372` | UART RX ← 1.8V isolation ← Camera Multi TX |
+| **GP6** | Pin 9 | `PWR_GPIO[23]` | `375` | `RESET` — **strictly software open-drain** (low = `out`/`0`, release = `in` Hi-Z) |
+| **GP7** | Pin 10 | `PWR_GPIO[22]` | `374` | Mode / Trigger button input (active-low) |
+| **GP8** | Pin 11 | `PWR_GPIO[21]` | `373` | `MULTI_EN` — 1.8V level-shifter `OE` (**default LOW = Hi-Z isolated**, active HIGH only while communicating) |
+| **GP12 / GP13** | Pin 16 / 17 | `UART0_TX` / `UART0_RX` | — | **Reserved for Milk-V Duo Linux debug console — rejected & never touched** |
+
+### Open-Drain & Isolation Invariants
+- **Linux sysfs (`linux/gpio_ctrl.c`)**:
+  - `duo_reset_assert_low()` writes `"low"` (or `"out"` + `"0"`), and `duo_reset_release_hiz()` writes `"in"` (Hi-Z). It **never** writes `"1"` or `"high"`.
+  - `duo_multi_en_init()` forces `GP8` (`GPIO 373`) LOW before enabling, and `duo_multi_en_deinit()` always returns it LOW on exit or signal termination.
+  - UART0 console GPIO numbers (`496`, `497`, `508`, `509`) are rejected at runtime.
+- **C906 MMIO (`rtos-c906/c906_serialboot.c`)**: Clears the pin bit in `SWPORTA_DR` (`0x05021000 + 0x000`) to `0` at all times, toggling only `SWPORTA_DDR` (`0x05021000 + 0x004`) between `1` (drive LOW) and `0` (Hi-Z input).
+
+---
+
+## 2. Sony CXD90057 BootROM Serial-Boot Protocol (48000 Baud `8O1`)
+
+1. **Optional Integrity Check**: Compute SHA-256 of user-supplied `--payload` and verify against `--expected-sha256` if provided.
+2. **Enable Isolation Shifter + Reset / Carrier Entry**:
+   - Assert `MULTI_EN` (`GP8 = 1`) for the duration of the session.
+   - Pulse `RESET` (`GP6`) low then release to Hi-Z, and start the `48000 baud` **`8O1` (odd parity)** carrier window (`--carrier-before-reset` supported).
+3. **Wait `TRANSMIT_START`** (`500 ms` default) for BootROM serial-boot detection.
+4. **Stream BootROM Records (`<IHI` + IEEE CRC-32)**:
+   - Emits `END_MARKER (0x0123)`, chunked `MEM_WRITE (0x0001)` records targeting eSRAM (`0xFE020000` default), `SET_ENTRY (0xFFFF)`, optional `SET_UNLOCK (0x0000)` if `--unlock-code` is supplied, and closing `END_MARKER (0x0123)`, spaced by `RECORD_GAP` (`15 ms` default).
+5. **Switch to Fastboot Console (`115200 baud 8N1`)**: Stop carrier, switch UART to `115200 8N1`, and monitor camera Multi TX for `[mira] fastboot ready` (optionally logging to `--log-out`), then drop `MULTI_EN` back to `0` on exit.
+
+---
+
+## 3. Execution Backends on Milk-V Duo
+
+### Backend A: Linux `termios2` Hardware UART (`--backend linux`)
+- Uses Linux `TCGETS2` / `TCSETS2` (`BOTHER`, `PARENB | PARODD`) in `linux/uart_termios2.c` to configure `48000 baud 8O1` and `115200 baud 8N1` on stock Milk-V Duo Linux images without kernel patching.
+
+### Backend B: C906 Small-Core Mailbox Real-Time Engine (`--backend rtos`)
+- Uses the Milk-V Duo's second core (**RISC-V C906 @ 700 MHz**) via a clean-room 8-byte mailbox ABI descriptor (`duo_mbox_msg_t`) over `/dev/cvi-rtos-cmdqu`.
+- Generates cycle-accurate 4 kHz carrier, 2 kHz preamble, and 11-bit `8O1` 48000-baud bit-banged TX (`20.833 us/bit`) using 25 MHz `rdtime` with zero Linux scheduler jitter.
+- Pass `--fallback-linux` to automatically fall back to `--backend linux` if `/dev/cvi-rtos-cmdqu` is unavailable.
+
+---
+
+## 4. Building & Testing
+
+### Host Build & Unit Tests (macOS / Linux)
+```sh
+make -C linux CC=clang test
+```
+
+### Cross-Compile Static Binary for Milk-V Duo (`riscv64-linux-musl`)
+```sh
+# Using zig cc (macOS or Linux):
+make -C linux clean all CC="zig cc -target riscv64-linux-musl" LDFLAGS="-pthread -static -s"
+
+# Or using Milk-V official Linux toolchain:
+make -C linux clean all CROSS_COMPILE=riscv64-unknown-linux-musl- STATIC=1
+```
+
+### Build C906 Small-Core Module (Milk-V Duo SDK)
+```sh
+make -C rtos-c906 host-check
+```
+
+---
+
+## 5. CLI Usage (`duo_uart_boot`)
+
+### Standalone Offline Injection (`inject`)
+```sh
+./duo_uart_boot inject \
+  --uart /dev/ttyS2 \
+  --reset-gpio 375 \
+  --multi-en-gpio 373 \
+  --payload /mnt/sd/r5-duo/fastboot.bin \
+  --backend linux \
+  --log-out /mnt/sd/r5-duo/logs/uart.log
+```
+
+### `"uart_boot 1"` 3-Byte Framed Bridge Server (`bridge`)
+Implements the 3-byte header `[type(1B), len_le16(2B)]` `"uart_boot 1"` wire protocol (`CMD_PING=0x01`, `CMD_RESET=0x02`, `CMD_CARRIER=0x03`, `CMD_BLOB=0x04`, `CMD_BAUD=0x05`, `CMD_UART=0x06`, `EVT_ACK=0x81`, `EVT_ERR=0x82`, `EVT_UART=0x83`) over TCP or serial/PTY:
+```sh
+# Listen on Milk-V Duo USB Ethernet interface (default: 192.168.42.1:4800)
+./duo_uart_boot bridge \
+  --listen-tcp 192.168.42.1:4800 \
+  --uart /dev/ttyS2 \
+  --reset-gpio 375 \
+  --multi-en-gpio 373 \
+  --backend linux
+```
+
+### Built-in Self-Check (`selfcheck`)
+```sh
+./duo_uart_boot selfcheck
+```

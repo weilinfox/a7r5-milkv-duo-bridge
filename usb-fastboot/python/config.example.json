@@ -1,0 +1,15 @@
+{
+  "uart_boot_bin": "/opt/r5-duo/bin/duo_uart_boot",
+  "uart_device": "/dev/ttyS2",
+  "reset_gpio": 375,
+  "multi_en_gpio": 373,
+  "uart_backend": "linux",
+  "fastboot_payload": "/mnt/sd/r5-duo/fastboot.bin",
+  "fastboot_payload_sha256": "",
+  "fastboot_cli_bin": "/opt/r5-duo/bin/r5_fastboot_cli",
+  "usb_wait_timeout_ms": 15000,
+  "usb_transfer_timeout_ms": 5000,
+  "backup_root": "/mnt/sd/r5-duo/backups",
+  "watchdog_samples": 1,
+  "watchdog_interval_sec": 5
+}

@@ -1,0 +1,33 @@
+# OS / Editor
+.DS_Store
+._*
+*.swp
+*~
+*.dSYM/
+
+# C build artifacts
+*.o
+*.a
+*.d
+build/
+uart-boot/linux/duo_uart_boot
+uart-boot/tests/test_uart_protocol
+usb-fastboot/c/r5_fastboot_cli
+usb-fastboot/c/test_fastboot_proto
+usb-fastboot/tests/test_fastboot_proto
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# User-supplied camera payloads, dumps, runtime configs, and logs (never commit)
+*.bin
+*.img
+*.DAT
+*.zip
+config.json
+backup_manifest.json
+SHA256SUMS.txt
+backups/
+*.log
