@@ -615,27 +615,32 @@ static void test_upload_dual_hash_space_guard_and_cleanup(void) {
     ASSERT_EQ_INT(lstat(out_path, &st), 0);
     ASSERT_EQ_INT(st.st_size, 3);
 
-    /* 2. Refuses to overwrite existing file without corrupting it */
+    /* 2. Refuses to overwrite existing file BEFORE sending any USB bytes (no Bulk IN wedge) */
     mock_init(&m, &t);
     mock_push_str(&m, "DATA00000003");
     mock_push_bytes(&m, (const uint8_t *)"xyz", 3U);
     mock_push_str(&m, "OKAY");
+    fb_session_destroy(&s);
     fb_session_init(&s, &t, FB_MODE_READONLY);
     s.log_out = nul;
     s.err_out = nul;
     ASSERT_EQ_INT(fb_execute_command(&s, cmd), -1);
+    ASSERT_EQ_INT(m.tx_calls, 0);
     unlink(out_path);
 
-    /* 3. Refuses upload when free space < total + min_free_margin */
+    /* 3. Refuses upload when free space < total + min_free_margin & sets FB_ERR_NO_SPACE */
     mock_init(&m, &t);
     mock_push_str(&m, "DATA00000003");
     mock_push_bytes(&m, payload, 3U);
     mock_push_str(&m, "OKAY");
+    fb_session_destroy(&s);
     fb_session_init(&s, &t, FB_MODE_READONLY);
     s.log_out = nul;
     s.err_out = nul;
     s.min_free_margin = UINT64_MAX - 1024ULL;
     ASSERT_EQ_INT(fb_execute_command(&s, cmd), -1);
+    ASSERT_EQ_INT(s.last_error, FB_ERR_NO_SPACE);
+    ASSERT_EQ_INT(m.tx_calls, 0);
     ASSERT_EQ_INT(lstat(out_path, &st), -1);
     ASSERT_EQ_INT(lstat(part_path, &st), -1);
 
@@ -644,12 +649,14 @@ static void test_upload_dual_hash_space_guard_and_cleanup(void) {
     mock_push_str(&m, "DATA00000003");
     mock_push_bytes(&m, payload, 3U);
     mock_push_str(&m, "FAILread error");
+    fb_session_destroy(&s);
     fb_session_init(&s, &t, FB_MODE_READONLY);
     s.log_out = nul;
     s.err_out = nul;
     ASSERT_EQ_INT(fb_execute_command(&s, cmd), -1);
     ASSERT_EQ_INT(lstat(out_path, &st), -1);
     ASSERT_EQ_INT(lstat(part_path, &st), -1);
+    fb_session_destroy(&s);
 
     if (nul != stderr) fclose(nul);
 }

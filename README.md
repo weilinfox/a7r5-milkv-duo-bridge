@@ -5,7 +5,7 @@
 > **安全原则**
 > 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
 > 2. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
-> 3. **载荷自备**：本仓库不包含原厂固件、BootROM 或相机侧 `fastboot.bin`（用户需自行放入 `/mnt/sd/r5-duo/fastboot.bin`，程序启动前会校验其 SHA-256）。
+> 3. **载荷自备**：本仓库不包含原厂固件、BootROM 或相机侧 `fastboot.bin`（用户需自行放入 `/mnt/sd/r5-duo/fastboot.bin` 或 FAT32 `/boot/r5-duo/fastboot.bin`；若在配置中设置了 `PAYLOAD_SHA256`，启动前会先强制校验其 SHA-256）。
 
 ---
 
@@ -29,7 +29,7 @@ milkv-duo-r5-bridge/
 └── system/                         # Milk-V Duo Buildroot 系统配置、USB Host 与开机自启动
     ├── README.md                   # 系统部署、LED 状态码、TF 卡目录布局与排障手册
     ├── bin/                        # duo-pinmux-setup.sh / duo-usb-host.sh / duo-led.sh / duo-expand-rootfs.sh / r5-duo-runner.sh
-    ├── init/                       # r5-duo.conf / auto.sh (/mnt/system/auto.sh) / S99r5-duo-bridge
+    ├── init/                       # r5-duo.conf / auto.sh (/mnt/system/auto.sh) / S99z-r5-duo-bridge
     └── deploy/                     # install-to-duo.sh（单次 SSH 部署）与 verify-system-scripts.sh
 ```
 
@@ -47,7 +47,7 @@ milkv-duo-r5-bridge/
 |                     Milk-V Duo (CV1800B / Duo 256M)                           |
 |                                                                               |
 |  [MicroSD Slot]       /mnt/sd/r5-duo/fastboot.bin & backups/ & r5-duo.conf   |
-|  [Blue LED GPIO 440]  状态灯：慢闪待机 / 快闪工作中 / 双闪桥接 / 常亮成功 / 三闪报错 |
+|  [Blue LED Auto: 440/354] 慢闪待机 / 快闪备份 / 常亮成功 / 2闪Debug / 3-5闪错误码 |
 |  [GP12/GP13 UART0]    保留为 Milk-V Duo Linux 调试串口（不接相机）              |
 |                                                                               |
 |  +---------------------------+      +--------------------------------------+  |
@@ -83,7 +83,7 @@ make check
 该命令依次完成：
 1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
 2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
-3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 51 项 `--dry-run` 集成测试。
+3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 54 项 `--dry-run` 及安全负向测试。
 
 ### 2. 为 Milk-V Duo 交叉编译静态 RISC-V 二进制
 - **Linux（Milk-V 官方工具链）**：
@@ -123,7 +123,7 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 ---
 
-## LED 状态灯一览（板载蓝色 LED `GPIO 440`）
+## LED 状态灯一览（板载蓝色 LED，`LED_GPIO="auto"`：Duo 64M 为 `440`，Duo 256M 为 `354`）
 
 | 闪烁模式 | 含义 |
 |---|---|

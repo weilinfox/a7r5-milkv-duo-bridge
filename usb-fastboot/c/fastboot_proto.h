@@ -6,6 +6,7 @@
 #include "sha512.h"
 #include "usb_transport.h"
 
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,7 +16,13 @@
 #define FB_UPLOAD_MIN_FREE_MARGIN  (16ULL * 1024ULL * 1024ULL) /* 16 MiB free-space safety margin */
 #define FB_MAX_REPLIES             256
 #define FB_CHUNK_SIZE              65536U
+#define FB_STATUS_READ_SIZE        512U          /* >= USB 2.0 HS wMaxPacketSize to avoid -EOVERFLOW */
 #define FB_PROGRESS_INTERVAL       (64UL * 1024UL * 1024UL)
+
+#define FB_ERR_NONE                0
+#define FB_ERR_GENERIC            -1
+#define FB_ERR_NO_SPACE           -2
+#define FB_ERR_ABORTED            -3
 
 typedef enum {
     FB_MODE_READONLY = 0,
@@ -49,16 +56,26 @@ typedef struct {
     char            *reply_capture;
     size_t           reply_capture_cap;
     size_t           reply_capture_len;
-    uint8_t          staged[FB_MAX_STAGED_SIZE];
-    size_t           staged_size;
-    uint64_t         min_free_margin;
-    unsigned long    last_upload_bytes;
-    char             last_upload_sha256[SHA256_HEX_LEN];
-    char             last_upload_sha512[SHA512_HEX_LEN];
+    uint8_t               *staged;
+    size_t                 staged_size;
+    uint8_t               *io_buf;
+    size_t                 io_buf_cap;
+    volatile sig_atomic_t *abort_flag;
+    int                    last_error;
+    uint64_t               min_free_margin;
+    unsigned long          last_upload_bytes;
+    char                   last_upload_sha256[SHA256_HEX_LEN];
+    char                   last_upload_sha512[SHA512_HEX_LEN];
 } fb_session_t;
 
 /* Initialize a Fastboot session (defaults to FB_MODE_READONLY). */
 void fb_session_init(fb_session_t *s, usb_transport_t *usb, fb_mode_t mode);
+
+/* Release heap buffers owned by a Fastboot session. */
+void fb_session_destroy(fb_session_t *s);
+
+/* Attach an optional signal-set abort flag to interrupt uploads and clean up .part files. */
+void fb_session_set_abort_flag(fb_session_t *s, volatile sig_atomic_t *flag);
 
 /* Attach an optional buffer to capture REPLY lines for inspection (e.g. oem darwin). */
 void fb_session_set_capture(fb_session_t *s, char *buf, size_t cap);

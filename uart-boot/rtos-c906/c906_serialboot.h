@@ -48,18 +48,30 @@
 #define C906_DEFAULT_RESET_BIT       23U /* GP6 (Pin 9, PWR_GPIO[23]) */
 #define C906_DEFAULT_BUTTON_BIT      22U /* GP7 (Pin 10, PWR_GPIO[22]) */
 
+/* CV1800B / SG2002 Pinmux & Hardware Spinlock Addresses */
+#define CVI_PINMUX_GP4_REG           0x03001090UL /* FMUX_GPIO_FUNCSEL_PWR_SD1_D2 */
+#define CVI_PINMUX_GP4_FUNC_UART2_TX 2U
+#define CVI_PINMUX_GP4_FUNC_GPIO     3U
+#define CVI_HW_SPINLOCK_BASE         0x01900000UL
+#define CVI_HW_SPINLOCK_GPIO_ID      0U
+
 /* CV1800B / SG2002 RISC-V C906 rdtime clock frequency (25 MHz = 25 ticks/us) */
 #define C906_RDTIME_FREQ_HZ          25000000ULL
 
 typedef struct {
-    uintptr_t gpio_base;
-    uint32_t  tx_bit;
-    uint32_t  reset_bit;
-    uint32_t  baud_rate;
-    bool      carrier_active;
-    bool      reset_active;
-    bool      tx_busy;
-    bool      initialized;
+    uintptr_t     gpio_base;
+    uintptr_t     pinmux_tx_reg;
+    uintptr_t     spinlock_base;
+    uint32_t      tx_bit;
+    uint32_t      reset_bit;
+    uint32_t      baud_rate;
+    volatile bool carrier_active;
+    volatile bool reset_active;
+    volatile bool tx_busy;
+    bool          initialized;
+    uint16_t      rec_expected_len;
+    uint16_t      rec_len;
+    uint8_t       rec_buf[BROM_MAX_RECORD_SIZE];
 } c906_serialboot_ctx_t;
 
 /* Initialize context and force TX + RESET into safe open-drain Hi-Z state. */

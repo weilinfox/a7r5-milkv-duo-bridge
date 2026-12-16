@@ -70,6 +70,10 @@ load_config() {
             # shellcheck disable=SC1090
             . "${SD_DATA_DIR}/r5-duo.conf"
         fi
+        if [ -r "${BOOT_DATA_DIR:-/boot/r5-duo}/r5-duo.conf" ]; then
+            # shellcheck disable=SC1090
+            . "${BOOT_DATA_DIR:-/boot/r5-duo}/r5-duo.conf"
+        fi
     fi
 }
 
@@ -150,6 +154,7 @@ switch_to_host() {
     log_msg "Switching Milk-V Duo USB subsystem to HOST mode..."
 
     if [ "$DRY_RUN" -eq 1 ]; then
+        log_msg "[dry-run] would wait for any in-flight boot usb.sh/run_usb.sh process to finish"
         if [ -x "$UHUBON_SCRIPT" ]; then
             log_msg "[dry-run] detected ${UHUBON_SCRIPT}; would run: ${UHUBON_SCRIPT} host"
         else
@@ -158,6 +163,18 @@ switch_to_host() {
         log_msg "[dry-run] would verify USB Host root hub in ${USB_DEVICES_DIR}/usb* (timeout ${USB_HOST_WAIT_SEC}s)"
         return 0
     fi
+
+    # Wait briefly for S99user's background usb.sh/run_usb.sh boot hook to finish
+    # so it cannot race and flip /proc/cviusb/otg_role back to 'device'.
+    wait_usb=0
+    while [ "$wait_usb" -lt 5 ]; do
+        bg_usb="$(ps 2>/dev/null | awk '$0 !~ /duo-usb-host/ && $0 !~ /awk/ && $0 ~ /(^|[ \/])(usb|usb-ncm|usb-rndis|run_usb)\.sh([ ]|$)/ {print $1}' || true)"
+        if [ -z "$bg_usb" ]; then
+            break
+        fi
+        sleep 1
+        wait_usb=$((wait_usb + 1))
+    done
 
     used_uhubon=0
     if [ -x "$UHUBON_SCRIPT" ]; then

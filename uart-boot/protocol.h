@@ -45,6 +45,9 @@ extern "C" {
 #define DUO_DEFAULT_LED_GPIO           440   /* Milk-V Duo onboard LED (XGPIOC24) */
 
 #define BROM_BAUD_RATE                 48000U
+#define BROM_PREAMBLE_BAUD_RATE        20000U /* 20000 8N1 0xF0 = 250 us LOW / 250 us HIGH (exact 2 kHz) */
+#define BROM_PREAMBLE_BYTES            30U
+#define BROM_PREAMBLE_BYTE             0xF0U
 #define FASTBOOT_LOG_BAUD_RATE         115200U
 
 #define BROM_DEFAULT_RESET_MS          10U
@@ -439,6 +442,10 @@ static inline size_t brom_script_iter_next(brom_script_iter_t *it,
         if (it->offset < it->payload_len) {
             size_t rem = it->payload_len - it->offset;
             uint16_t n = (rem > it->chunk_size) ? it->chunk_size : (uint16_t)rem;
+            if (it->offset > (size_t)(0xFFFFFFFFU - it->base_addr)) {
+                it->stage = BROM_ITER_DONE;
+                return 0;
+            }
             uint32_t addr = it->base_addr + (uint32_t)it->offset;
             size_t rec_len = brom_build_record(BROM_SER_MEM_WRITE,
                                                addr,
@@ -511,12 +518,15 @@ typedef char duo_mbox_msg_size_check[(sizeof(duo_mbox_msg_t) == 8) ? 1 : -1];
 
 typedef enum {
     DUO_SB_CMD_PING          = 0x20, /* Returns DUO_SB_MAGIC_ACK in param */
-    DUO_SB_CMD_RESET_PULSE   = 0x21, /* param: pulse width in microseconds (0->10) */
+    DUO_SB_CMD_RESET_PULSE   = 0x21, /* param: pulse width in milliseconds (0 -> BROM_DEFAULT_RESET_MS) */
     DUO_SB_CMD_CARRIER_SET   = 0x22, /* param: bit0=enable, bits[31:16]=baud/100 */
-    DUO_SB_CMD_TX_INLINE     = 0x23, /* param: bits[31:24]=len(1..3), bits[23:0]=bytes */
+    DUO_SB_CMD_TX_INLINE     = 0x23, /* param: bits[31:24]=len(1..3), bits[23:0]=bytes (raw) */
     DUO_SB_CMD_TX_SHMEM      = 0x24, /* param: physical addr of duo_sb_shmem_blob_t */
     DUO_SB_CMD_SET_BAUD      = 0x25, /* param: target baud rate (48000 / 115200 / 0) */
-    DUO_SB_CMD_GET_STATUS    = 0x26  /* Returns status bitmask in param */
+    DUO_SB_CMD_GET_STATUS    = 0x26, /* Returns status bitmask in param */
+    DUO_SB_CMD_RECORD_BEGIN  = 0x27, /* param: total record length (1..BROM_MAX_RECORD_SIZE) */
+    DUO_SB_CMD_RECORD_DATA   = 0x28, /* param: bits[31:24]=len(1..3), bits[23:0]=bytes */
+    DUO_SB_CMD_RECORD_COMMIT = 0x29  /* param: 0 -> emit 2 kHz preamble + staged record atomically */
 } duo_sb_mailbox_cmd_t;
 
 #define DUO_SB_MAGIC_ACK               0x44554F31U /* "DUO1" */

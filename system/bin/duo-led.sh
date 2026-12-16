@@ -27,12 +27,13 @@ DRY_RUN=0
 CONFIG_OVERRIDE=""
 PATTERN=""
 
-# Defaults (may be overridden by /etc/r5-duo.conf and /mnt/sd/r5-duo/r5-duo.conf)
-LED_GPIO="440"
+# Defaults (may be overridden by /etc/r5-duo.conf, /mnt/sd/r5-duo/r5-duo.conf, /boot/r5-duo/r5-duo.conf)
+LED_GPIO="auto"
 LED_ACTIVE_LOW="0"
 RUN_DIR="/var/run/r5-duo"
 LED_PID_FILE="/var/run/r5-duo/led.pid"
 SD_DATA_DIR="/mnt/sd/r5-duo"
+BOOT_DATA_DIR="/boot/r5-duo"
 
 usage() {
     cat <<'EOF'
@@ -72,7 +73,49 @@ load_config() {
             # shellcheck disable=SC1090
             . "${SD_DATA_DIR}/r5-duo.conf"
         fi
+        if [ -r "${BOOT_DATA_DIR}/r5-duo.conf" ]; then
+            # shellcheck disable=SC1090
+            . "${BOOT_DATA_DIR}/r5-duo.conf"
+        fi
     fi
+}
+
+resolve_led_gpio() {
+    if [ "$LED_GPIO" = "auto" ] || [ -z "$LED_GPIO" ]; then
+        detected=""
+        for bf in /mnt/system/blink.sh /mnt/system/blink.sh.disabled; do
+            if [ -r "$bf" ]; then
+                detected="$(sed -n 's/^[[:space:]]*LED_\(PIN\|GPIO\)=\([0-9][0-9]*\).*/\2/p' "$bf" 2>/dev/null | head -n 1 || true)"
+                [ -n "$detected" ] && break
+            fi
+        done
+        if [ -z "$detected" ] && [ -r /proc/device-tree/model ]; then
+            if tr -d '\0' < /proc/device-tree/model 2>/dev/null | grep -qi '256m'; then
+                detected="354"
+            fi
+        fi
+        if [ -z "$detected" ] && [ -r /proc/meminfo ]; then
+            mem_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || printf '0')"
+            case "$mem_kb" in
+                ''|*[!0-9]*) mem_kb=0 ;;
+            esac
+            if [ "$mem_kb" -gt 65536 ]; then
+                detected="354"
+            fi
+        fi
+        LED_GPIO="${detected:-440}"
+    fi
+
+    case "$LED_GPIO" in
+        ''|*[!0-9]*)
+            log_msg "ERROR: Invalid LED_GPIO='${LED_GPIO}'"
+            exit 1
+            ;;
+        496|497|508|509)
+            log_msg "ERROR: Refusing to use LED_GPIO=${LED_GPIO} (reserved for Debug UART0 console!)"
+            exit 1
+            ;;
+    esac
 }
 
 # Stop Milk-V Duo's built-in /mnt/system/blink.sh if it is running and fighting
@@ -102,7 +145,19 @@ stop_existing_blinker() {
 
     if [ -f "$LED_PID_FILE" ]; then
         old_pid="$(cat "$LED_PID_FILE" 2>/dev/null || true)"
-        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+        pid_ok=0
+        case "$old_pid" in
+            ''|*[!0-9]*) pid_ok=0 ;;
+            *)
+                if kill -0 "$old_pid" 2>/dev/null; then
+                    if [ ! -r "/proc/${old_pid}/cmdline" ] || \
+                       tr '\0' ' ' < "/proc/${old_pid}/cmdline" 2>/dev/null | grep -q 'duo-led'; then
+                        pid_ok=1
+                    fi
+                fi
+                ;;
+        esac
+        if [ "$pid_ok" -eq 1 ]; then
             kill "$old_pid" 2>/dev/null || true
             # Give worker a brief moment to exit cleanly
             sleep 0.1 2>/dev/null || sleep 1
@@ -297,6 +352,7 @@ if [ -z "$PATTERN" ]; then
 fi
 
 load_config
+resolve_led_gpio
 
 case "$PATTERN" in
     status)

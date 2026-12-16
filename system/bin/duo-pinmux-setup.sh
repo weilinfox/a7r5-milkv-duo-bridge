@@ -35,6 +35,7 @@ MULTI_EN_PIN="GP8"
 MULTI_EN_GPIO="373"
 DUO_PINMUX_BIN="/usr/bin/duo-pinmux"
 SD_DATA_DIR="/mnt/sd/r5-duo"
+BOOT_DATA_DIR="/boot/r5-duo"
 
 usage() {
     cat <<'EOF'
@@ -69,16 +70,46 @@ load_config() {
             # shellcheck disable=SC1090
             . "${SD_DATA_DIR}/r5-duo.conf"
         fi
+        if [ -r "${BOOT_DATA_DIR}/r5-duo.conf" ]; then
+            # shellcheck disable=SC1090
+            . "${BOOT_DATA_DIR}/r5-duo.conf"
+        fi
     fi
 }
 
-# Safety guard: NEVER touch GP12 or GP13 (Milk-V Duo UART0 debug console).
+# Safety guard: NEVER touch GP12/GP13 (UART0 debug console), /dev/ttyS0, or UART0 GPIOs.
 assert_not_debug_uart() {
     pin_label="$1"
     pin_name="$2"
     case "$pin_name" in
         GP12|GP13|UART0_TX|UART0_RX)
             log_msg "ERROR: Refusing to modify ${pin_label}='${pin_name}' (GP12/GP13 are reserved for Debug UART0 console!)"
+            exit 1
+            ;;
+    esac
+}
+
+assert_not_debug_uart_dev() {
+    dev_path="$1"
+    dev_base="$(basename "$dev_path" 2>/dev/null || printf '%s' "$dev_path")"
+    case "$dev_base" in
+        ttyS0|console)
+            log_msg "ERROR: Refusing to use UART_DEV='${dev_path}' (reserved for Debug UART0 console!)"
+            exit 1
+            ;;
+    esac
+}
+
+assert_not_debug_gpio_num() {
+    gpio_label="$1"
+    gpio_num="$2"
+    case "$gpio_num" in
+        ''|*[!0-9]*)
+            log_msg "ERROR: Invalid numeric GPIO ${gpio_label}='${gpio_num}'"
+            exit 1
+            ;;
+        496|497|508|509)
+            log_msg "ERROR: Refusing to export ${gpio_label}=${gpio_num} (reserved for Debug UART0 console!)"
             exit 1
             ;;
     esac
@@ -252,6 +283,10 @@ assert_not_debug_uart "UART_RX_FUNC" "$UART_RX_FUNC"
 assert_not_debug_uart "RESET_PIN" "$RESET_PIN"
 assert_not_debug_uart "MODE_BUTTON_PIN" "$MODE_BUTTON_PIN"
 assert_not_debug_uart "MULTI_EN_PIN" "$MULTI_EN_PIN"
+assert_not_debug_uart_dev "$UART_DEV"
+assert_not_debug_gpio_num "RESET_GPIO" "$RESET_GPIO"
+assert_not_debug_gpio_num "MODE_BUTTON_GPIO" "$MODE_BUTTON_GPIO"
+assert_not_debug_gpio_num "MULTI_EN_GPIO" "$MULTI_EN_GPIO"
 
 if [ "$STATUS_ONLY" -eq 1 ]; then
     show_status

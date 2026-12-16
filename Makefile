@@ -26,12 +26,12 @@ check: test-uart test-fastboot test-system
 
 test-uart:
 	@echo "=== [1/3] Building & testing uart-boot (host + C906 syntax check) ==="
-	$(MAKE) -C uart-boot/linux CC=$(HOST_CC) clean test
+	$(MAKE) -C uart-boot/linux CC=$(HOST_CC) test
 	$(MAKE) -C uart-boot/rtos-c906 CC=$(HOST_CC) host-check
 
 test-fastboot:
 	@echo "=== [2/3] Building & testing usb-fastboot (C unit tests + Python selfcheck) ==="
-	$(MAKE) -C usb-fastboot/c CC=$(HOST_CC) clean test
+	$(MAKE) -C usb-fastboot/c HOST_CC=$(HOST_CC) test
 	python3 usb-fastboot/python/r5_duo_workflow.py selfcheck
 
 test-system:

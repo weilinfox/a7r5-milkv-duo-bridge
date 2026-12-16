@@ -21,6 +21,7 @@ LDFLAGS       += -static
 endif
 
 TARGET        := duo_uart_boot
+HOST_TARGET   := duo_uart_boot.host
 SRCS          := duo_uart_boot.c uart_termios2.c gpio_ctrl.c rtos_mailbox.c sha256.c
 OBJS          := $(SRCS:.c=.o)
 
@@ -34,18 +35,21 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
+$(HOST_TARGET): $(SRCS) ../protocol.h
+	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LDFLAGS)
+
 %.o: %.c ../protocol.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-selfcheck: $(TARGET)
-	./$(TARGET) selfcheck
+selfcheck: $(HOST_TARGET)
+	./$(HOST_TARGET) selfcheck
 
 $(TEST_TARGET): $(TEST_SRCS) ../protocol.h
 	$(CC) $(CFLAGS) -I. -o $@ $(TEST_SRCS) $(LDFLAGS)
 
-test: $(TEST_TARGET) $(TARGET)
+test: $(TEST_TARGET) $(HOST_TARGET)
 	$(TEST_TARGET)
-	./$(TARGET) selfcheck
+	./$(HOST_TARGET) selfcheck
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TEST_TARGET)
+	rm -f $(OBJS) $(TARGET) $(HOST_TARGET) $(TEST_TARGET)

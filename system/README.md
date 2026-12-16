@@ -14,12 +14,12 @@ system/
 ├── init/
 │   ├── r5-duo.conf                  # Main config template (/etc/r5-duo.conf)
 │   ├── auto.sh                      # Official Milk-V Duo /mnt/system/auto.sh hook
-│   └── S99r5-duo-bridge             # BusyBox SysVinit service (start|stop|restart|status)
+│   └── S99z-r5-duo-bridge           # BusyBox SysVinit service (start|stop|restart|status)
 ├── bin/
 │   ├── duo-pinmux-setup.sh          # GP8 OE LOW + GP6 Hi-Z RESET + GP7 button + GP4/GP5 UART
 │   ├── duo-usb-host.sh              # USB Host <-> USB Device (RNDIS SSH) mode switcher
-│   ├── duo-led.sh                   # Onboard Blue LED (GPIO 440 / XGPIOC24) status patterns
-│   ├── duo-expand-rootfs.sh         # Manual online SD rootfs expander (parted + resize2fs)
+│   ├── duo-led.sh                   # Onboard Blue LED (auto GPIO 440/354) countable status patterns
+│   ├── duo-expand-rootfs.sh         # Automatic boot-time online SD rootfs expander (parted + resize2fs)
 │   └── r5-duo-runner.sh             # Main orchestrator (Python + pure-C/POSIX fallback)
 └── deploy/
     ├── install-to-duo.sh            # Deploy via SSH (192.168.42.1) or local --rootfs-dir
@@ -35,10 +35,10 @@ system/
 | `GP4` | Pin 6 | Camera UART TX (`UART2_TX`, or `UART4_TX`) | `/dev/ttyS2` (configurable) | Configured via `duo-pinmux`; connect through 1.8V open-drain / level-shifter circuit |
 | `GP5` | Pin 7 | Camera UART RX (`UART2_RX`, or `UART4_RX`) | `/dev/ttyS2` (configurable) | Configured via `duo-pinmux`; connect through 1.8V level-shifter circuit |
 | `GP6` | Pin 9 | Camera RESET GPIO | `GPIO 375` (`direction=in`) | **Forced to Input / Hi-Z at boot** so camera is never held in reset or driven with 3.3V |
-| `GP7` | Pin 10 | Mode / Trigger Button | `GPIO 374` (active-low input) | Open (HIGH) at boot = `readonly`; held LOW at boot = `bridge` recovery/wait mode |
+| `GP7` | Pin 10 | Mode / Trigger Button | `GPIO 374` (active-low input) | **Requires external `10 kΩ` pull-up to `3V3`** (CV1800B/SG2002 reset pad is `[PD]`); HIGH = `readonly`, LOW = `bridge` (set `ENABLE_MODE_BUTTON="0"` on bare Duo without pull-up) |
 | `GP8` | Pin 11 | 1.8V Level-Shifter `OE` (`MULTI_EN`) | `GPIO 373` (`direction=out`, `0`) | **Forced LOW (Hi-Z isolated) at boot/idle/exit**; driven HIGH only during active UART TX/RX |
-| `GP12` / `GP13` | Pin 16 / 17 | Debug UART0 Console | `/dev/ttyS0` | **STRICTLY UNTOUCHED** (enforced by guard in `duo-pinmux-setup.sh`) |
-| Onboard Blue LED | Onboard | Status Indicator (`XGPIOC24`) | `GPIO 440` | Conflicting `/mnt/system/blink.sh` is stopped and disabled automatically |
+| `GP12` / `GP13` | Pin 16 / 17 | Debug UART0 Console | `/dev/ttyS0` | **STRICTLY UNTOUCHED** (enforced on pin names, `/dev/ttyS0`, and GPIOs `496/497/508/509`) |
+| Onboard Blue LED | Onboard | Status Indicator | `LED_GPIO="auto"` (`440` Duo 64M / `354` Duo 256M) | Auto-detected from `/mnt/system/blink.sh*` or board model; conflicting `blink.sh` disabled automatically |
 
 If your Milk-V Duo image maps `GP4`/`GP5` to `UART4` instead of `UART2`, set the following in `/mnt/sd/r5-duo/r5-duo.conf`:
 

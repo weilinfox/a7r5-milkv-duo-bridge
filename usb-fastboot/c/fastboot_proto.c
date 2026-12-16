@@ -72,6 +72,29 @@ void fb_session_init(fb_session_t *s, usb_transport_t *usb, fb_mode_t mode) {
     s->log_out = stdout;
     s->err_out = stderr;
     s->min_free_margin = FB_UPLOAD_MIN_FREE_MARGIN;
+    s->last_error = FB_ERR_NONE;
+}
+
+void fb_session_destroy(fb_session_t *s) {
+    if (s == NULL) {
+        return;
+    }
+    free(s->staged);
+    s->staged = NULL;
+    s->staged_size = 0U;
+    free(s->io_buf);
+    s->io_buf = NULL;
+    s->io_buf_cap = 0U;
+}
+
+void fb_session_set_abort_flag(fb_session_t *s, volatile sig_atomic_t *flag) {
+    if (s != NULL) {
+        s->abort_flag = flag;
+    }
+}
+
+static int session_aborted(const fb_session_t *s) {
+    return (s != NULL && s->abort_flag != NULL && *(s->abort_flag) != 0);
 }
 
 void fb_session_set_capture(fb_session_t *s, char *buf, size_t cap) {
@@ -296,6 +319,14 @@ static int load_and_verify_staged(fb_session_t *s, const char *path) {
         return -1;
     }
 
+    if (s->staged == NULL) {
+        s->staged = (uint8_t *)malloc(FB_MAX_STAGED_SIZE);
+        if (s->staged == NULL) {
+            fprintf(err, "Out of memory allocating staged sparse buffer\n");
+            return -1;
+        }
+    }
+
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         fprintf(err, "download input %s: %s\n", path, strerror(errno));
@@ -387,15 +418,29 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
     }
     FILE *out = s->log_out ? s->log_out : stdout;
     FILE *err = s->err_out ? s->err_out : stderr;
+    s->last_error = FB_ERR_NONE;
+
+    if (s->io_buf == NULL) {
+        s->io_buf = (uint8_t *)malloc(FB_CHUNK_SIZE + 1U);
+        if (s->io_buf == NULL) {
+            fprintf(err, "Out of memory allocating USB I/O buffer\n");
+            s->last_error = FB_ERR_GENERIC;
+            return -1;
+        }
+        s->io_buf_cap = FB_CHUNK_SIZE + 1U;
+    }
+    uint8_t *io_buf = s->io_buf;
 
     if (!fb_command_allowed(s->mode, arg)) {
         fprintf(err, "Rejected command: %s\n", arg);
+        s->last_error = FB_ERR_GENERIC;
         return -1;
     }
 
     if (strcmp(arg, "flash:nflasha2") == 0) {
         if (s->mode != FB_MODE_WRITE_SLOTS || !s->has_expected_sha256 || !s->download_approved) {
             fprintf(err, "No approved download in this process\n");
+            s->last_error = FB_ERR_GENERIC;
             return -1;
         }
     }
@@ -408,12 +453,50 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
     int is_upload   = (strncmp(arg, "upload:", 7) == 0);
     int pending_download_data = is_download;
 
+    char part_path[4096];
+    char parent_dir[4096];
+    part_path[0] = '\0';
+    parent_dir[0] = '\0';
+
     if (is_download) {
         if (load_and_verify_staged(s, arg + 9) != 0) {
+            s->last_error = FB_ERR_GENERIC;
             return -1;
         }
         snprintf(download_cmd, sizeof(download_cmd), "download:%08lx",
                  (unsigned long)s->staged_size);
+    }
+
+    /* Pre-validate upload destination & baseline free space BEFORE sending "upload" over USB
+     * so invalid paths or existing files never wedge the camera's Bulk IN DATA stage. */
+    if (is_upload) {
+        const char *dest = arg + 7;
+        struct stat existing_st;
+        if (lstat(dest, &existing_st) == 0) {
+            fprintf(err, "output %s: %s\n", dest, strerror(EEXIST));
+            s->last_error = FB_ERR_GENERIC;
+            return -1;
+        }
+        if (extract_parent_dir(dest, parent_dir, sizeof(parent_dir)) != 0) {
+            fprintf(err, "Invalid output path: %s\n", dest);
+            s->last_error = FB_ERR_GENERIC;
+            return -1;
+        }
+        if (access(parent_dir, W_OK) != 0) {
+            fprintf(err, "Output directory %s not writable: %s\n", parent_dir, strerror(errno));
+            s->last_error = FB_ERR_GENERIC;
+            return -1;
+        }
+        if (check_upload_free_space(parent_dir, 0UL, s->min_free_margin, err) != 0) {
+            s->last_error = FB_ERR_NO_SPACE;
+            return -1;
+        }
+        int pn = snprintf(part_path, sizeof(part_path), "%s.part.%ld", dest, (long)getpid());
+        if (pn < 0 || (size_t)pn >= sizeof(part_path)) {
+            fprintf(err, "Output path too long: %s\n", dest);
+            s->last_error = FB_ERR_GENERIC;
+            return -1;
+        }
     }
 
     const char *wire_cmd = is_download ? download_cmd : (is_upload ? "upload" : arg);
@@ -425,30 +508,35 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
                                        s->timeout_ms, &written);
     if (wrc != USB_OK || written != strlen(wire_cmd)) {
         fprintf(err, "USB write command failed: %s\n", usb_transport_strerror(wrc));
+        s->last_error = FB_ERR_GENERIC;
         return -1;
     }
 
     unsigned long saved_bytes = 0;
     const char *saved_path = NULL;
     int has_pending_part = 0;
-    char part_path[4096];
-    char parent_dir[4096];
     char verified_sha256[SHA256_HEX_LEN];
     char verified_sha512[SHA512_HEX_LEN];
-    part_path[0] = '\0';
-    parent_dir[0] = '\0';
     verified_sha256[0] = '\0';
     verified_sha512[0] = '\0';
-    static uint8_t io_buf[FB_CHUNK_SIZE + 1U];
 
     for (int replies = 0; replies < FB_MAX_REPLIES; replies++) {
+        if (session_aborted(s)) {
+            fprintf(err, "Aborted by signal\n");
+            if (has_pending_part) {
+                (void)unlink(part_path);
+            }
+            s->last_error = FB_ERR_ABORTED;
+            return -1;
+        }
         size_t n = 0;
-        int rrc = usb_transport_bulk_read(s->usb, io_buf, 64U, s->timeout_ms, &n);
+        int rrc = usb_transport_bulk_read(s->usb, io_buf, FB_STATUS_READ_SIZE, s->timeout_ms, &n);
         if (rrc != USB_OK) {
             fprintf(err, "USB read reply failed: %s\n", usb_transport_strerror(rrc));
             if (has_pending_part) {
                 (void)unlink(part_path);
             }
+            s->last_error = FB_ERR_GENERIC;
             return -1;
         }
         if (n < 4U) {
@@ -530,30 +618,20 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
             if (parse_data_length(io_buf, n, &total) != 0 ||
                 total == 0UL || total > FB_MAX_UPLOAD_SIZE) {
                 fprintf(err, "Invalid upload DATA length\n");
+                s->last_error = FB_ERR_GENERIC;
                 return -1;
             }
             const char *dest = arg + 7;
-            struct stat existing_st;
-            if (lstat(dest, &existing_st) == 0) {
-                fprintf(err, "output %s: %s\n", dest, strerror(EEXIST));
-                return -1;
-            }
-            if (extract_parent_dir(dest, parent_dir, sizeof(parent_dir)) != 0) {
-                fprintf(err, "Invalid output path: %s\n", dest);
-                return -1;
-            }
             if (check_upload_free_space(parent_dir, total, s->min_free_margin, err) != 0) {
-                return -1;
-            }
-            int pn = snprintf(part_path, sizeof(part_path), "%s.part.%ld", dest, (long)getpid());
-            if (pn < 0 || (size_t)pn >= sizeof(part_path)) {
-                fprintf(err, "Output path too long: %s\n", dest);
+                s->last_error = FB_ERR_NO_SPACE;
                 return -1;
             }
 
             int fd = open(part_path, O_RDWR | O_CREAT | O_EXCL, 0600);
             if (fd < 0) {
-                fprintf(err, "output %s: %s\n", part_path, strerror(errno));
+                int oerr = errno;
+                fprintf(err, "output %s: %s\n", part_path, strerror(oerr));
+                s->last_error = (oerr == ENOSPC) ? FB_ERR_NO_SPACE : FB_ERR_GENERIC;
                 return -1;
             }
 
@@ -565,6 +643,13 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
             unsigned long done = 0;
             unsigned long next_progress = FB_PROGRESS_INTERVAL;
             while (done < total) {
+                if (session_aborted(s)) {
+                    fprintf(err, "Upload aborted by signal for %s\n", dest);
+                    (void)close(fd);
+                    (void)unlink(part_path);
+                    s->last_error = FB_ERR_ABORTED;
+                    return -1;
+                }
                 size_t want = (size_t)(total - done);
                 if (want > FB_CHUNK_SIZE) {
                     want = FB_CHUNK_SIZE;
@@ -575,14 +660,17 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
                     fprintf(err, "Upload bulk read failed: %s\n", usb_transport_strerror(urc));
                     (void)close(fd);
                     (void)unlink(part_path);
+                    s->last_error = FB_ERR_GENERIC;
                     return -1;
                 }
                 sha256_update(&wire256, io_buf, got);
                 sha512_update(&wire512, io_buf, got);
                 if (write_all_fd(fd, io_buf, got) != 0) {
-                    fprintf(err, "Write failed for %s: %s\n", part_path, strerror(errno));
+                    int werr = errno;
+                    fprintf(err, "Write failed for %s: %s\n", part_path, strerror(werr));
                     (void)close(fd);
                     (void)unlink(part_path);
+                    s->last_error = (werr == ENOSPC) ? FB_ERR_NO_SPACE : FB_ERR_GENERIC;
                     return -1;
                 }
                 done += (unsigned long)got;
@@ -599,9 +687,11 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
             sha512_final(&wire512, wire_dig512);
 
             if (fsync(fd) != 0) {
-                fprintf(err, "fsync failed for %s: %s\n", part_path, strerror(errno));
+                int ferr = errno;
+                fprintf(err, "fsync failed for %s: %s\n", part_path, strerror(ferr));
                 (void)close(fd);
                 (void)unlink(part_path);
+                s->last_error = (ferr == ENOSPC) ? FB_ERR_NO_SPACE : FB_ERR_GENERIC;
                 return -1;
             }
 #ifdef POSIX_FADV_DONTNEED

@@ -88,6 +88,9 @@ static void sha256_transform(sha256_ctx_t *ctx, const uint8_t block[64])
 
 void sha256_init(sha256_ctx_t *ctx)
 {
+    if (!ctx) {
+        return;
+    }
     ctx->state[0] = 0x6a09e667U;
     ctx->state[1] = 0xbb67ae85U;
     ctx->state[2] = 0x3c6ef372U;
@@ -134,6 +137,9 @@ void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len)
 
 void sha256_final(sha256_ctx_t *ctx, uint8_t digest[SHA256_DIGEST_SIZE])
 {
+    if (!ctx || !digest) {
+        return;
+    }
     uint64_t total_bits = ctx->bitcount;
     ctx->buffer[ctx->buflen++] = 0x80U;
 
@@ -155,6 +161,7 @@ void sha256_final(sha256_ctx_t *ctx, uint8_t digest[SHA256_DIGEST_SIZE])
         digest[i * 4 + 2] = (uint8_t)((ctx->state[i] >> 8) & 0xFFU);
         digest[i * 4 + 3] = (uint8_t)(ctx->state[i] & 0xFFU);
     }
+    memset(ctx, 0, sizeof(*ctx));
 }
 
 void sha256_compute(const uint8_t *data, size_t len, uint8_t digest[SHA256_DIGEST_SIZE])
@@ -188,11 +195,22 @@ int sha256_verify_hex(const uint8_t *data, size_t len, const char *expected_hex,
     if (!expected_hex || strlen(expected_hex) != 64U) {
         return -1;
     }
+    int all_zero = 1;
     unsigned char diff = 0;
     for (size_t i = 0; i < 64U; i++) {
+        unsigned char raw_b = (unsigned char)expected_hex[i];
+        if (!isxdigit(raw_b)) {
+            return -1;
+        }
+        if (raw_b != '0') {
+            all_zero = 0;
+        }
         unsigned char a = (unsigned char)actual[i];
-        unsigned char b = (unsigned char)tolower((unsigned char)expected_hex[i]);
+        unsigned char b = (unsigned char)tolower(raw_b);
         diff |= (unsigned char)(a ^ b);
+    }
+    if (all_zero) {
+        return -1;
     }
     return (diff == 0) ? 0 : -1;
 }

@@ -44,12 +44,12 @@ All Milk-V Duo 40-pin header GPIOs operate in a **3.3V I/O domain**, whereas the
 ## 3. Execution Backends on Milk-V Duo
 
 ### Backend A: Linux `termios2` Hardware UART (`--backend linux`)
-- Uses Linux `TCGETS2` / `TCSETS2` (`BOTHER`, `PARENB | PARODD`) in `linux/uart_termios2.c` to configure `48000 baud 8O1` and `115200 baud 8N1` on stock Milk-V Duo Linux images without kernel patching.
-- **Physical-layer limitation**: Standard hardware UART cannot emit the Sony BootROM's exact 4 kHz square-wave carrier and 30-cycle 2 kHz preamble (12 consecutive LOW bits at 48000 bps). Use Backend B (C906 small-core bit-banging) for exact BootROM physical-layer waveforms on real camera hardware.
+- Uses Linux `TCGETS2` / `TCSETSW2` (`BOTHER`, `PARENB | PARODD`) in `linux/uart_termios2.c` to configure exact **`20000 baud 8N1` (`30 × 0xF0` = `250.0 µs` LOW / `250.0 µs` HIGH = 30-cycle 2.000 kHz preamble)**, **`48000 baud 8O1`** (BootROM records), and **`115200 baud 8N1`** (fastboot console) on stock Milk-V Duo Linux images without kernel patching.
+- Pauses the carrier worker thread cleanly during each record transmission so carrier bursts never interleave with record bytes.
 
 ### Backend B: C906 Small-Core Mailbox Real-Time Engine (`--backend rtos`)
 - Uses the Milk-V Duo's second core (**RISC-V C906 @ 700 MHz**) via a clean-room 8-byte mailbox ABI descriptor (`duo_mbox_msg_t`) over `/dev/cvi-rtos-cmdqu`.
-- Generates cycle-accurate 4 kHz carrier, 2 kHz preamble, and 11-bit `8O1` 48000-baud bit-banged TX (`20.833 us/bit`) using 25 MHz `rdtime` with zero Linux scheduler jitter.
+- Stages each complete BootROM record via `RECORD_BEGIN` / `RECORD_DATA` / `RECORD_COMMIT` into C906 SRAM, switches `GP4` pinmux to GPIO during bit-banging (restoring `UART2_TX` on `115200`/idle), guards `RTCSYS_GPIO` (`0x05021000`) with the CV1800B hardware spinlock, invalidates C906 D-cache on `TX_SHMEM`, and emits cycle-accurate 4 kHz carrier, 2 kHz preamble, and 11-bit `8O1` 48000-baud open-drain TX (`20.833 us/bit`) using 25 MHz `rdtime` with zero Linux scheduler jitter.
 - Pass `--fallback-linux` to automatically fall back to `--backend linux` if `/dev/cvi-rtos-cmdqu` is unavailable.
 
 ---

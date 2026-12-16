@@ -35,7 +35,7 @@ int duo_uart_set_config(duo_uart_t *u, uint32_t baud, bool odd_parity);
 /* Convenience wrapper for 8N1 baud switch (baud=0 keeps fd idle). */
 int duo_uart_set_baud(duo_uart_t *u, uint32_t baud);
 
-/* Write full buffer to UART with drain wait. Returns 0 on success, -1 on error. */
+/* Write full buffer to UART (call duo_uart_drain() to wait for physical shift-out). Returns 0 on success, -1 on error. */
 int duo_uart_write_all(duo_uart_t *u, const uint8_t *buf, size_t len);
 
 /* Read up to cap bytes with timeout_ms (>=0). Returns >=0 bytes read, or -1 on error. */

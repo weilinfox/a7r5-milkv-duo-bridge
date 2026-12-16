@@ -173,29 +173,60 @@ if [ "$STATUS_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-if [ "$FREE_SECTORS" -lt "$THRESHOLD" ]; then
+# Check whether the mounted ext4 filesystem is smaller than its partition
+# (recovers cleanly if a prior boot ran `parted` but powered off before `resize2fs`).
+FS_TOTAL_KB="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $2}' || printf '0')"
+case "$FS_TOTAL_KB" in
+    ''|*[!0-9]*) FS_TOTAL_KB=0 ;;
+esac
+PART_KB=$((PART_SECTORS / 2))
+FS_GAP_KB=$((PART_KB - FS_TOTAL_KB))
+NEED_PART_EXPAND=0
+NEED_FS_RESIZE=0
+
+if [ "$FREE_SECTORS" -ge "$THRESHOLD" ]; then
+    NEED_PART_EXPAND=1
+    NEED_FS_RESIZE=1
+elif [ "$FS_TOTAL_KB" -gt 0 ] && [ "$FS_GAP_KB" -ge 32768 ]; then
+    # Filesystem lags partition by >= 32 MiB (e.g. deferred/interrupted resize2fs)
+    NEED_FS_RESIZE=1
+fi
+
+if [ "$NEED_PART_EXPAND" -eq 0 ] && [ "$NEED_FS_RESIZE" -eq 0 ]; then
     if [ "$AUTO_MODE" -eq 0 ]; then
-        log_msg "Partition ${PART_DEV} already spans available disk space (${FREE_MIB} MiB unallocated)."
+        log_msg "Partition ${PART_DEV} and filesystem already span available disk space (${FREE_MIB} MiB unallocated)."
         df -h / 2>/dev/null || true
     fi
     exit 0
 fi
 
-if ! command -v parted >/dev/null 2>&1 || ! command -v resize2fs >/dev/null 2>&1; then
-    log_msg "WARN: parted or resize2fs not installed; cannot auto-expand ${PART_DEV}"
-    exit 1
+if [ "$NEED_PART_EXPAND" -eq 1 ]; then
+    if ! command -v parted >/dev/null 2>&1; then
+        log_msg "WARN: parted not installed; cannot expand partition ${PART_DEV}"
+        exit 1
+    fi
+    log_msg "Detected ${FREE_MIB} MiB unallocated on ${DISK}; expanding ${PART_DEV} online..."
+    if ! parted -s "$DISK" resizepart "$PART_NUM" 100%; then
+        # Handle both mounted-partition prompt ("Yes") and GPT backup-header prompt ("Fix" then "Yes")
+        if ! printf 'Yes\n' | parted ---pretend-input-tty "$DISK" resizepart "$PART_NUM" 100%; then
+            printf 'Fix\nYes\n' | parted ---pretend-input-tty "$DISK" resizepart "$PART_NUM" 100%
+        fi
+    fi
+
+    if command -v partprobe >/dev/null 2>&1; then
+        partprobe "$DISK" 2>/dev/null || true
+    fi
 fi
 
-log_msg "Detected ${FREE_MIB} MiB unallocated on ${DISK}; expanding ${PART_DEV} online..."
-if ! parted -s "$DISK" resizepart "$PART_NUM" 100%; then
-    printf 'Yes\n' | parted ---pretend-input-tty "$DISK" resizepart "$PART_NUM" 100%
+if [ "$NEED_FS_RESIZE" -eq 1 ]; then
+    if ! command -v resize2fs >/dev/null 2>&1; then
+        log_msg "WARN: resize2fs not installed; cannot resize filesystem on ${PART_DEV}"
+        exit 1
+    fi
+    log_msg "Resizing ext4 filesystem on ${PART_DEV} online..."
+    resize2fs "$PART_DEV"
+    sync
 fi
 
-if command -v partprobe >/dev/null 2>&1; then
-    partprobe "$DISK" 2>/dev/null || true
-fi
-
-resize2fs "$PART_DEV"
-sync
 log_msg "Online rootfs expansion complete (${DISK_MIB} MiB disk):"
 df -h / 2>/dev/null || true

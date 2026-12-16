@@ -101,6 +101,9 @@ static void sha512_transform(sha512_ctx_t *ctx, const uint8_t block[128]) {
 }
 
 void sha512_init(sha512_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
     ctx->state[0] = 0x6a09e667f3bcc908ULL;
     ctx->state[1] = 0xbb67ae8584caa73bULL;
     ctx->state[2] = 0x3c6ef372fe94f82bULL;
@@ -115,7 +118,7 @@ void sha512_init(sha512_ctx_t *ctx) {
 }
 
 void sha512_update(sha512_ctx_t *ctx, const uint8_t *data, size_t len) {
-    if (len == 0U || data == NULL) {
+    if (ctx == NULL || len == 0U || data == NULL) {
         return;
     }
 
@@ -155,6 +158,9 @@ void sha512_update(sha512_ctx_t *ctx, const uint8_t *data, size_t len) {
 }
 
 void sha512_final(sha512_ctx_t *ctx, uint8_t digest[SHA512_DIGEST_LEN]) {
+    if (ctx == NULL || digest == NULL) {
+        return;
+    }
     ctx->buf[ctx->buflen++] = 0x80U;
     if (ctx->buflen > 112U) {
         memset(ctx->buf + ctx->buflen, 0, 128U - ctx->buflen);
@@ -170,9 +176,13 @@ void sha512_final(sha512_ctx_t *ctx, uint8_t digest[SHA512_DIGEST_LEN]) {
     for (int i = 0; i < 8; i++) {
         store_be64(digest + (size_t)i * 8U, ctx->state[i]);
     }
+    memset(ctx, 0, sizeof(*ctx));
 }
 
 void sha512_buffer(const uint8_t *data, size_t len, uint8_t digest[SHA512_DIGEST_LEN]) {
+    if (digest == NULL) {
+        return;
+    }
     sha512_ctx_t ctx;
     sha512_init(&ctx);
     sha512_update(&ctx, data, len);
@@ -180,6 +190,9 @@ void sha512_buffer(const uint8_t *data, size_t len, uint8_t digest[SHA512_DIGEST
 }
 
 void sha512_to_hex(const uint8_t digest[SHA512_DIGEST_LEN], char hex[SHA512_HEX_LEN]) {
+    if (digest == NULL || hex == NULL) {
+        return;
+    }
     static const char HEX[] = "0123456789abcdef";
     for (size_t i = 0U; i < SHA512_DIGEST_LEN; i++) {
         hex[i * 2U]      = HEX[(digest[i] >> 4) & 0x0FU];

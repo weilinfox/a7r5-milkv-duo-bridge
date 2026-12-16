@@ -48,7 +48,7 @@ printf 'System directory: %s\n\n' "$SYSTEM_DIR"
 ALL_SCRIPTS="
 ${SYSTEM_DIR}/init/r5-duo.conf
 ${SYSTEM_DIR}/init/auto.sh
-${SYSTEM_DIR}/init/S99r5-duo-bridge
+${SYSTEM_DIR}/init/S99z-r5-duo-bridge
 ${SYSTEM_DIR}/bin/duo-pinmux-setup.sh
 ${SYSTEM_DIR}/bin/duo-usb-host.sh
 ${SYSTEM_DIR}/bin/duo-led.sh
@@ -74,7 +74,7 @@ done
 # 2. Executable permission checks
 EXEC_SCRIPTS="
 ${SYSTEM_DIR}/init/auto.sh
-${SYSTEM_DIR}/init/S99r5-duo-bridge
+${SYSTEM_DIR}/init/S99z-r5-duo-bridge
 ${SYSTEM_DIR}/bin/duo-pinmux-setup.sh
 ${SYSTEM_DIR}/bin/duo-usb-host.sh
 ${SYSTEM_DIR}/bin/duo-led.sh
@@ -128,6 +128,27 @@ if "${SYSTEM_DIR}/bin/duo-pinmux-setup.sh" --dry-run --config "$TMP_BAD_CONF" >/
     fail_check "duo-pinmux-setup.sh blocks UART0_TX func override"
 else
     pass_check "duo-pinmux-setup.sh blocks UART0_TX func override"
+fi
+cat "$CONF_FILE" > "$TMP_BAD_CONF"
+printf '\nUART_DEV="/dev/ttyS0"\n' >> "$TMP_BAD_CONF"
+if "${SYSTEM_DIR}/bin/duo-pinmux-setup.sh" --dry-run --config "$TMP_BAD_CONF" >/dev/null 2>&1; then
+    fail_check "duo-pinmux-setup.sh blocks /dev/ttyS0 override"
+else
+    pass_check "duo-pinmux-setup.sh blocks /dev/ttyS0 override"
+fi
+cat "$CONF_FILE" > "$TMP_BAD_CONF"
+printf '\nRESET_GPIO="496"\n' >> "$TMP_BAD_CONF"
+if "${SYSTEM_DIR}/bin/duo-pinmux-setup.sh" --dry-run --config "$TMP_BAD_CONF" >/dev/null 2>&1; then
+    fail_check "duo-pinmux-setup.sh blocks numeric UART0 GPIO 496"
+else
+    pass_check "duo-pinmux-setup.sh blocks numeric UART0 GPIO 496"
+fi
+cat "$CONF_FILE" > "$TMP_BAD_CONF"
+printf '\nLED_GPIO="496"\n' >> "$TMP_BAD_CONF"
+if "${SYSTEM_DIR}/bin/duo-led.sh" --dry-run --config "$TMP_BAD_CONF" status >/dev/null 2>&1; then
+    fail_check "duo-led.sh blocks numeric UART0 GPIO 496"
+else
+    pass_check "duo-led.sh blocks numeric UART0 GPIO 496"
 fi
 rm -f "$TMP_BAD_CONF"
 

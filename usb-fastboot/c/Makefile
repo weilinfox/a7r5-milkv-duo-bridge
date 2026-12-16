@@ -11,6 +11,7 @@
 
 CROSS_COMPILE ?=
 CC            := $(CROSS_COMPILE)gcc
+PKG_CONFIG    ?= $(CROSS_COMPILE)pkg-config
 HOST_CC       ?= cc
 
 CFLAGS        := -std=c11 -O2 -Wall -Wextra -Werror
@@ -44,9 +45,9 @@ linux: $(CORE_SRCS) $(CLI_SRC) usb_usbfs.c sha256.h sha512.h fastboot_proto.h us
 # Note: libusb-1.0 is LGPL-2.1-or-later; link dynamically here to preserve
 # LGPL relinking compliance. For static musl distribution use `make linux`.
 linux-libusb: $(CORE_SRCS) $(CLI_SRC) usb_libusb.c sha256.h sha512.h fastboot_proto.h usb_transport.h
-	$(CC) $(CFLAGS) -I. -o $(BIN) $(CORE_SRCS) $(CLI_SRC) usb_libusb.c \
-		$$(pkg-config --cflags libusb-1.0 2>/dev/null || true) \
-		$$(pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
+	$(CC) $(CFLAGS) -I. -o $(BIN) $(CORE_SRCS) $(CLI_SRC) usb_libusb.c $(LDFLAGS) \
+		$$($(PKG_CONFIG) --cflags libusb-1.0 2>/dev/null || true) \
+		$$($(PKG_CONFIG) --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
 
 clean:
 	rm -f $(BIN) $(TEST_BIN) *.o

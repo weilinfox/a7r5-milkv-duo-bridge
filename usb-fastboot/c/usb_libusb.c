@@ -209,7 +209,7 @@ int usb_transport_open(usb_transport_t *out, int configure_only, unsigned int wa
     printf("fastboot USB %04x:%04x bus=%u dev=%u configuration=%d\n",
            R5_USB_VID, R5_USB_PID, bus_num, dev_addr, current_cfg);
 
-    if (configure_only || current_cfg != (int)R5_USB_CONFIG_VALUE) {
+    if (current_cfg != (int)R5_USB_CONFIG_VALUE) {
         rc = libusb_set_configuration(handle, (int)R5_USB_CONFIG_VALUE);
         if (rc != 0) {
             fprintf(stderr, "libusb_set_configuration(1) failed: %s\n", libusb_error_name(rc));

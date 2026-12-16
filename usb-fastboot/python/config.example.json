@@ -6,6 +6,7 @@
   "uart_backend": "linux",
   "fastboot_payload": "/mnt/sd/r5-duo/fastboot.bin",
   "fastboot_payload_sha256": "",
+  "unlock_code": "",
   "fastboot_cli_bin": "/opt/r5-duo/bin/r5_fastboot_cli",
   "usb_wait_timeout_ms": 15000,
   "usb_transfer_timeout_ms": 5000,

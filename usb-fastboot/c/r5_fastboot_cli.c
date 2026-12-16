@@ -12,14 +12,33 @@
  * and only permit flash:nflasha2 immediately after a verified download: in the
  * same process.
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "fastboot_proto.h"
 #include "sha256.h"
 #include "usb_transport.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static volatile sig_atomic_t g_abort = 0;
+
+static void handle_sig(int sig) {
+    (void)sig;
+    g_abort = 1;
+}
+
+static void sleep_ms_interruptible(unsigned int ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000U);
+    ts.tv_nsec = (long)((ms % 1000U) * 1000000UL);
+    while (!g_abort && nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+    }
+}
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
@@ -56,6 +75,14 @@ static int parse_uint_arg(const char *s, unsigned int *out) {
 
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
 
     int configure_only = 0;
     int check_darwin = 0;
@@ -134,10 +161,12 @@ int main(int argc, char **argv) {
 
     fb_session_t session;
     fb_session_init(&session, NULL, mode);
+    fb_session_set_abort_flag(&session, &g_abort);
     session.timeout_ms = timeout_ms;
     if (allow_write_slots) {
         if (fb_session_set_expected_sha256(&session, expected_sha256) != 0) {
             fprintf(stderr, "Invalid or all-zero --expected-sha256 digest\n");
+            fb_session_destroy(&session);
             return 2;
         }
     }
@@ -146,10 +175,12 @@ int main(int argc, char **argv) {
     int rc = usb_transport_open(&usb, configure_only, wait_ms);
     if (rc != USB_OK) {
         fprintf(stderr, "USB error: %s (%d)\n", usb_transport_strerror(rc), rc);
+        fb_session_destroy(&session);
         return (rc == USB_ERR_NOT_FOUND || rc == USB_ERR_MULTIPLE) ? 3 : 4;
     }
 
     if (configure_only) {
+        fb_session_destroy(&session);
         return 0;
     }
 
@@ -158,22 +189,38 @@ int main(int argc, char **argv) {
 
     if (check_darwin) {
         char capture[4096];
+        fb_wdt_sample_t samples[2];
         fb_session_set_capture(&session, capture, sizeof(capture));
         if (fb_execute_command(&session, "getvar:version") != 0 ||
             fb_execute_command(&session, "oem darwin") != 0) {
             exit_code = 5;
         } else {
-            fb_wdt_sample_t sample;
-            fb_wdt_status_t st = fb_parse_darwin_watchdog(capture, &sample);
+            fb_wdt_status_t st = fb_parse_darwin_watchdog(capture, &samples[0]);
             if (st == WDT_STATUS_DISABLED) {
                 printf("DARWIN_WDT status=disabled counters=%s reloads=%s\n",
-                       sample.counters_hex, sample.reloads_hex);
+                       samples[0].counters_hex, samples[0].reloads_hex);
             } else if (st == WDT_STATUS_ZERO_PROVISIONAL) {
-                printf("DARWIN_WDT status=zero_requires_stability_check counters=%s reloads=%s\n",
-                       sample.counters_hex, sample.reloads_hex);
+                /* Provisional 00000000 state: wait 1.2s and verify second sample is identical */
+                sleep_ms_interruptible(1200U);
+                fb_session_set_capture(&session, capture, sizeof(capture));
+                if (g_abort || fb_execute_command(&session, "oem darwin") != 0) {
+                    exit_code = 5;
+                } else {
+                    (void)fb_parse_darwin_watchdog(capture, &samples[1]);
+                    if (fb_wdt_samples_stable(samples, 2U)) {
+                        printf("DARWIN_WDT status=zero_stable counters=%s reloads=%s\n",
+                               samples[1].counters_hex, samples[1].reloads_hex);
+                    } else {
+                        fprintf(stderr,
+                                "DARWIN_WDT UNSTABLE sample0=(%s/%s) sample1=(%s/%s)\n",
+                                samples[0].counters_hex, samples[0].reloads_hex,
+                                samples[1].counters_hex, samples[1].reloads_hex);
+                        exit_code = 6;
+                    }
+                }
             } else {
                 fprintf(stderr, "DARWIN_WDT UNSAFE status=%d counters=%s reloads=%s\n",
-                        (int)st, sample.counters_hex, sample.reloads_hex);
+                        (int)st, samples[0].counters_hex, samples[0].reloads_hex);
                 exit_code = 6;
             }
         }
@@ -182,10 +229,17 @@ int main(int argc, char **argv) {
 
     for (int i = cmd_start; exit_code == 0 && i < argc; i++) {
         if (fb_execute_command(&session, argv[i]) != 0) {
-            exit_code = 5;
+            if (session.last_error == FB_ERR_NO_SPACE) {
+                exit_code = 7;
+            } else if (session.last_error == FB_ERR_ABORTED) {
+                exit_code = 130;
+            } else {
+                exit_code = 5;
+            }
         }
     }
 
     usb_transport_close(&usb);
+    fb_session_destroy(&session);
     return exit_code;
 }

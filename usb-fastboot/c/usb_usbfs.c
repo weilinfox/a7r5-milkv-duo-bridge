@@ -419,7 +419,7 @@ int usb_transport_open(usb_transport_t *out, int configure_only, unsigned int wa
     printf("fastboot USB %04x:%04x bus=%u dev=%u configuration=%d\n",
            R5_USB_VID, R5_USB_PID, cand.busnum, cand.devnum, cand.config_val);
 
-    if (configure_only || cand.config_val != (int)R5_USB_CONFIG_VALUE) {
+    if (cand.config_val != (int)R5_USB_CONFIG_VALUE) {
         unsigned int cfg = R5_USB_CONFIG_VALUE;
         if (ioctl(fd, USBDEVFS_SETCONFIGURATION, &cfg) != 0) {
             fprintf(stderr, "USBDEVFS_SETCONFIGURATION(1) failed: %s\n", strerror(errno));

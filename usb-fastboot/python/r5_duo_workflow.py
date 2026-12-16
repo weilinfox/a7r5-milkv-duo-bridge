@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import datetime
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -60,6 +61,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "uart_backend": "linux",
     "fastboot_payload": "/mnt/sd/r5-duo/fastboot.bin",
     "fastboot_payload_sha256": "",
+    "unlock_code": "",
     "fastboot_cli_bin": "/opt/r5-duo/bin/r5_fastboot_cli",
     "usb_wait_timeout_ms": 15000,
     "usb_transfer_timeout_ms": 5000,
@@ -189,6 +191,15 @@ def validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
             "Config key 'fastboot_payload_sha256' must be 64 lowercase hex chars",
         )
 
+    unlock_code = merged.get("unlock_code", "")
+    require(isinstance(unlock_code, str), "Config key 'unlock_code' must be a string")
+    if unlock_code:
+        try:
+            uval = int(unlock_code, 0)
+        except ValueError as exc:
+            raise WorkflowError(f"Invalid unlock_code: {unlock_code}") from exc
+        require(0 <= uval <= 0xFFFFFFFF, "Config key 'unlock_code' out of u32 range")
+
     require(
         merged.get("uart_backend") in ("linux", "rtos", "dry-run"),
         "Config key 'uart_backend' must be one of linux, rtos, dry-run",
@@ -275,18 +286,25 @@ class BK4Bank:
     HEADER_SIZE = 0x100
     ENTRY_SIZE = 6
 
-    def __init__(self, data: bytes, offset: int = 0) -> None:
-        if offset < 0 or offset + self.HEADER_SIZE > len(data):
+    def __init__(self, data: bytes | memoryview, offset: int = 0) -> None:
+        mv = memoryview(data)
+        if offset < 0 or offset + self.HEADER_SIZE > len(mv):
             raise BK4Error("Truncated bank header or invalid bank offset")
-        if data[offset + 12 : offset + 16] != b"BK4\0":
+        if mv[offset + 12 : offset + 16] != b"BK4\0":
             raise BK4Error("Not a BK4 bank")
-        ns, np, start, size, checksum = struct.unpack_from("<5I", data, offset + 0x10)
+        ns, np, start, size, checksum = struct.unpack_from("<5I", mv, offset + 0x10)
         table_end = self.HEADER_SIZE + self.ENTRY_SIZE * (ns + np)
         end = start + size
-        if start < table_end or end > len(data) - offset:
+        if start < table_end or end > len(mv) - offset:
             raise BK4Error("Invalid table/data extent")
-        self.data = bytes(data[offset : offset + end])
-        calculated = sum(self.data[:0x20]) + sum(self.data[0x24:])
+        self.data = mv[offset : offset + end]
+        # Chunked checksum over memoryview avoids multi-MiB slice copies on ~30 MiB Duo RAM
+        calculated = sum(self.data[:0x20])
+        pos = 0x24
+        while pos < end:
+            nxt = min(pos + 65536, end)
+            calculated += sum(self.data[pos:nxt])
+            pos = nxt
         if calculated != checksum:
             raise BK4Error("Wrong BK4 checksum")
         self.offset = offset
@@ -340,7 +358,7 @@ class BK4Bank:
             self.offset,
             offset,
             capacity,
-            self.data[offset : offset + size],
+            bytes(self.data[offset : offset + size]),
         )
 
 
@@ -369,24 +387,33 @@ def find_bk4_banks(data: bytes) -> list[BK4Bank]:
 
 
 class Fat12Image:
-    def __init__(self, data: bytes) -> None:
-        require(len(data) >= 512, "FAT12 image truncated")
-        self.data = data
-        self.sector = struct.unpack_from("<H", data, 11)[0]
+    MAX_DIR_DEPTH = 32
+
+    def __init__(self, data: bytes | memoryview) -> None:
+        mv = memoryview(data)
+        require(len(mv) >= 512, "FAT12 image truncated")
+        self.data = mv
+        self.sector = struct.unpack_from("<H", mv, 11)[0]
         require(self.sector in (512, 1024, 2048, 4096), "Invalid FAT12 sector size")
-        self.cluster_bytes = self.sector * data[13]
+        self.cluster_bytes = self.sector * mv[13]
         require(self.cluster_bytes > 0, "Invalid FAT12 cluster size")
-        reserved = struct.unpack_from("<H", data, 14)[0]
-        copies = data[16]
-        roots = struct.unpack_from("<H", data, 17)[0]
-        spf = struct.unpack_from("<H", data, 22)[0]
-        require(data[54:62] == b"FAT12   ", "Expected FAT12 filesystem signature")
+        reserved = struct.unpack_from("<H", mv, 14)[0]
+        copies = mv[16]
+        roots = struct.unpack_from("<H", mv, 17)[0]
+        spf = struct.unpack_from("<H", mv, 22)[0]
+        require(reserved >= 1 and copies >= 1 and spf >= 1, "Invalid FAT12 BPB geometry")
+        require(bytes(mv[54:62]) == b"FAT12   ", "Expected FAT12 filesystem signature")
         self.fat_start = reserved * self.sector
         self.root_start = self.fat_start + copies * spf * self.sector
         self.root_size = ((roots * 32 + self.sector - 1) // self.sector) * self.sector
         self.data_start = self.root_start + self.root_size
+        require(
+            self.fat_start < self.root_start <= self.data_start <= len(mv),
+            "FAT12 region bounds outside image",
+        )
         self.entries: dict[str, dict[str, Any]] = {}
-        self._walk([(self.root_start, self.root_size)], "")
+        self._visited_dirs: set[int] = set()
+        self._walk([(self.root_start, self.root_size)], "", 0)
 
     def _chain(self, cluster: int) -> list[tuple[int, int]]:
         seen: set[int] = set()
@@ -398,16 +425,18 @@ class Fat12Image:
             require(offset + self.cluster_bytes <= len(self.data), "FAT12 cluster outside image")
             result.append((offset, self.cluster_bytes))
             pos = self.fat_start + cluster * 3 // 2
+            require(pos + 2 <= self.root_start and pos + 2 <= len(self.data), "FAT12 FAT entry out of bounds")
             pair = struct.unpack_from("<H", self.data, pos)[0]
             cluster = (pair >> 4) if (cluster & 1) else (pair & 0xFFF)
         require(cluster >= 0xFF8 or not result, "FAT12 chain ended on bad/free cluster")
         return result
 
-    def _walk(self, extents: list[tuple[int, int]], parent: str) -> None:
+    def _walk(self, extents: list[tuple[int, int]], parent: str, depth: int) -> None:
+        require(depth <= self.MAX_DIR_DEPTH, "FAT12 directory nesting too deep")
         name_parts: dict[int, bytes] = {}
         for start, size in extents:
             for off in range(start, start + size, 32):
-                e = self.data[off : off + 32]
+                e = bytes(self.data[off : off + 32])
                 if len(e) < 32 or e[0] == 0:
                     return
                 if e[0] == 0xE5:
@@ -425,8 +454,9 @@ class Fat12Image:
                 if name_parts:
                     name = (
                         b"".join(name_parts[i] for i in sorted(name_parts))
-                        .decode("utf-16le")
-                        .rstrip("\0\uffff")
+                        .decode("utf-16le", errors="replace")
+                        .split("\x00", 1)[0]
+                        .rstrip("\uffff")
                     )
                 else:
                     name = e[:8].decode("ascii", errors="replace").rstrip()
@@ -451,27 +481,42 @@ class Fat12Image:
                 require(key not in self.entries, f"Duplicate FAT12 path: {path}")
                 self.entries[key] = entry
                 if entry["is_directory"]:
-                    self._walk(entry["extents"], path)
+                    require(cluster not in self._visited_dirs, f"FAT12 directory cycle at cluster {cluster}")
+                    self._visited_dirs.add(cluster)
+                    self._walk(entry["extents"], path, depth + 1)
 
     def read(self, path: str) -> bytes:
         key = path.casefold()
         require(key in self.entries, f"Missing FAT12 file: {path}")
         e = self.entries[key]
         require(not e["is_directory"], f"Cannot read directory: {path}")
-        raw = b"".join(self.data[o : o + n] for o, n in e["extents"])
-        require(len(raw) >= e["size"], f"FAT12 allocation too short for {path}")
-        return raw[: e["size"]]
+        raw = bytearray()
+        want = e["size"]
+        for o, n in e["extents"]:
+            if len(raw) >= want:
+                break
+            take = min(n, want - len(raw))
+            raw.extend(self.data[o : o + take])
+        require(len(raw) >= want, f"FAT12 allocation too short for {path}")
+        return bytes(raw)
 
 
-# ---- Offline Inspection & Optional AES-XTS Verification ----
+# ---- Offline Inspection ----
 
 
-def inspect_logical_image(image_bytes: bytes) -> dict[str, Any]:
+def inspect_logical_image(image_bytes: bytes | memoryview) -> dict[str, Any]:
     """Parse FAT12 + BK4 banks and report all 6 FL2/FL3 slot values."""
-    fs = Fat12Image(image_bytes)
+    mv = memoryview(image_bytes)
+    h256 = hashlib.sha256()
+    pos = 0
+    while pos < len(mv):
+        nxt = min(pos + 65536, len(mv))
+        h256.update(mv[pos:nxt])
+        pos = nxt
+    fs = Fat12Image(mv)
     report: dict[str, Any] = {
-        "image_bytes": len(image_bytes),
-        "partition_sha256": sha256_bytes(image_bytes),
+        "image_bytes": len(mv),
+        "partition_sha256": h256.hexdigest(),
         "fat12_entry_count": len(fs.entries),
         "backups": {},
         "updater": {},
@@ -535,6 +580,26 @@ def inspect_logical_image(image_bytes: bytes) -> dict[str, Any]:
     return report
 
 
+def inspect_logical_image_file(img_path: Path) -> dict[str, Any]:
+    """Memory-mapped FAT12 + BK4 inspection to keep RSS low on 64 MB Milk-V Duo."""
+    with img_path.open("rb") as f:
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            return inspect_logical_image(mm)
+
+
+def allocate_unique_run_dir(base_dir: Path, prefix: str) -> Path:
+    """Atomically allocate a collision-free backup directory (safe on RTC-less offline boards)."""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    seq = 1
+    while True:
+        cand = base_dir / f"{prefix}_{seq:04d}"
+        try:
+            cand.mkdir(mode=0o700, exist_ok=False)
+            return cand
+        except FileExistsError:
+            seq += 1
+
+
 # ---- Fastboot CLI & UART Boot Runners ----
 
 
@@ -596,10 +661,10 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
     if args.out_dir:
         run_dir = Path(args.out_dir)
+        run_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
     else:
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        run_dir = Path(cfg["backup_root"]) / f"r5_backup_{stamp}"
-    run_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
+        run_dir = allocate_unique_run_dir(Path(cfg["backup_root"]), f"r5_backup_{stamp}")
 
     manifest: dict[str, Any] = {
         "schema_version": 1,
@@ -641,6 +706,8 @@ def cmd_backup(args: argparse.Namespace) -> int:
             ]
             if cfg["fastboot_payload_sha256"]:
                 uart_cmd.extend(["--expected-sha256", cfg["fastboot_payload_sha256"]])
+            if cfg.get("unlock_code"):
+                uart_cmd.extend(["--unlock-code", str(cfg["unlock_code"])])
             uart_log = run_dir / "uart_inject.log"
             with uart_log.open("x", encoding="utf-8") as lf:
                 proc = subprocess.run(
@@ -667,6 +734,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
             timeout_ms=cfg["usb_transfer_timeout_ms"],
         )
         manifest["usb_reached"] = True
+        atomic_write_json(run_dir / "backup_manifest.json", manifest)
 
         # 3. Query version, partition geometry, and oem darwin watchdog
         probe_out = run_fastboot_cli(
@@ -683,9 +751,11 @@ def cmd_backup(args: argparse.Namespace) -> int:
         manifest["partition_geometry_verified"] = True
 
         wdt_checks: list[dict[str, Any]] = []
-        for idx in range(cfg["watchdog_samples"]):
-            if idx > 0 and cfg["watchdog_interval_sec"] > 0:
-                time.sleep(cfg["watchdog_interval_sec"])
+        target_samples = max(1, int(cfg["watchdog_samples"]))
+        idx = 0
+        while idx < target_samples:
+            if idx > 0:
+                time.sleep(max(1, int(cfg["watchdog_interval_sec"])))
             wout = run_fastboot_cli(
                 cli_bin,
                 run_dir,
@@ -696,8 +766,15 @@ def cmd_backup(args: argparse.Namespace) -> int:
             sample = parse_darwin_watchdog(wout)
             sample["utc"] = utc_now()
             wdt_checks.append(sample)
+            if idx == 0 and sample["interpretation"] == "zero_requires_stability_check" and target_samples < 2:
+                target_samples = 2
+            idx += 1
         manifest["watchdog_checks"] = wdt_checks
         manifest["watchdog_quiescent_stable"] = check_watchdog_stability(wdt_checks)
+        require(
+            manifest["watchdog_quiescent_stable"],
+            "Darwin watchdog is not quiescent/stable across repeated samples",
+        )
 
         # 4. Read-only dumps
         pt_file = run_dir / "sdm2_partition_table.raw.bin"
@@ -741,9 +818,10 @@ def cmd_backup(args: argparse.Namespace) -> int:
             sha512_lines.append(f"{h512}  {fpath.name}\n")
         (run_dir / "SHA256SUMS.txt").write_text("".join(sha256_lines), encoding="utf-8")
         (run_dir / "SHA512SUMS.txt").write_text("".join(sha512_lines), encoding="utf-8")
+        atomic_write_json(run_dir / "backup_manifest.json", manifest)
 
-        # 5. Offline FAT12+BK4 slot inspection
-        manifest["nflasha2_inspection"] = inspect_logical_image(logical_file.read_bytes())
+        # 5. Low-RSS memory-mapped FAT12+BK4 slot inspection
+        manifest["nflasha2_inspection"] = inspect_logical_image_file(logical_file)
 
         # 6. Normal reboot
         if not args.no_reboot:
@@ -787,7 +865,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
 def cmd_inspect(args: argparse.Namespace) -> int:
     img_path = Path(args.image)
     require(img_path.is_file(), f"Image not found: {img_path}")
-    report = inspect_logical_image(img_path.read_bytes())
+    report = inspect_logical_image_file(img_path)
 
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -817,8 +895,6 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 f"    {pid} ({sinfo['look']}): 0x{sinfo['value_hex']} "
                 f"(target=0x{sinfo['target_hex']}, {mark}) @ offset {sinfo['file_offset']}"
             )
-    if "raw_xts_verification" in report:
-        print(f"\nRaw AES-XTS verification: {report['raw_xts_verification']}")
     return 0
 
 

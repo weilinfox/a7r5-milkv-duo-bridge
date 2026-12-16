@@ -68,23 +68,38 @@ find_binary() {
 
 check_riscv_binary() {
     bin_path="$1"
-    if [ -z "$bin_path" ] || ! command -v file >/dev/null 2>&1; then
-        return 0
-    fi
-    binfo="$(file -b "$bin_path" 2>/dev/null || true)"
-    case "$binfo" in
-        *RISC-V*|*riscv*)
-            return 0
-            ;;
-        *)
-            if [ "$DRY_RUN" -eq 1 ]; then
-                log_msg "WARN [dry-run]: ${bin_path} is not RISC-V (${binfo}); real deploy will refuse it"
+    [ -n "$bin_path" ] || return 0
+    if command -v file >/dev/null 2>&1; then
+        binfo="$(file -b "$bin_path" 2>/dev/null || true)"
+        case "$binfo" in
+            *RISC-V*|*riscv*)
                 return 0
-            fi
-            log_msg "ERROR: ${bin_path} is not a RISC-V binary (${binfo}). Cross-compile for riscv64-linux-musl first."
-            exit 1
-            ;;
-    esac
+                ;;
+            *)
+                if [ "$DRY_RUN" -eq 1 ]; then
+                    log_msg "WARN [dry-run]: ${bin_path} is not RISC-V (${binfo}); real deploy will refuse it"
+                    return 0
+                fi
+                log_msg "ERROR: ${bin_path} is not a RISC-V binary (${binfo}). Cross-compile for riscv64-linux-musl first."
+                exit 1
+                ;;
+        esac
+    fi
+    # Fallback when `file` is not installed: inspect ELF magic (7f 45 4c 46) and e_machine == 0xF3 (EM_RISCV)
+    if command -v od >/dev/null 2>&1; then
+        elf_sig="$(od -An -tx1 -N4 "$bin_path" 2>/dev/null | tr -d ' \n')"
+        e_mach="$(od -An -tx1 -j18 -N2 "$bin_path" 2>/dev/null | tr -d ' \n')"
+        if [ "$elf_sig" = "7f454c46" ] && [ "$e_mach" = "f300" ]; then
+            return 0
+        fi
+        if [ "$DRY_RUN" -eq 1 ]; then
+            log_msg "WARN [dry-run]: ${bin_path} ELF header is not RISC-V (sig=${elf_sig}, e_machine=${e_mach})"
+            return 0
+        fi
+        log_msg "ERROR: ${bin_path} is not a RISC-V ELF binary (sig=${elf_sig}, e_machine=${e_mach})."
+        exit 1
+    fi
+    return 0
 }
 
 run_cmd() {
@@ -127,13 +142,17 @@ deploy_local_rootfs() {
         run_cmd chmod 755 "${ROOTFS_DIR}/opt/r5-duo/bin/r5_fastboot_cli"
     fi
 
-    # Optional Python workflow scripts
+    # Optional Python workflow scripts & config template
     if [ -d "${REPO_ROOT}/usb-fastboot/python" ]; then
         for pyf in "${REPO_ROOT}/usb-fastboot/python"/*.py; do
             [ -f "$pyf" ] || continue
             run_cmd cp "$pyf" "${ROOTFS_DIR}/opt/r5-duo/python/$(basename "$pyf")"
             run_cmd chmod 755 "${ROOTFS_DIR}/opt/r5-duo/python/$(basename "$pyf")"
         done
+        if [ -f "${REPO_ROOT}/usb-fastboot/python/config.example.json" ]; then
+            run_cmd cp "${REPO_ROOT}/usb-fastboot/python/config.example.json" "${ROOTFS_DIR}/opt/r5-duo/python/config.example.json"
+            run_cmd chmod 644 "${ROOTFS_DIR}/opt/r5-duo/python/config.example.json"
+        fi
     fi
 
     # Configuration template
@@ -147,7 +166,7 @@ deploy_local_rootfs() {
     fi
 
     # SysVinit script (S99z-* sorts AFTER Milk-V Duo's S99user) & /mnt/system/auto.sh hook
-    run_cmd cp "${SYSTEM_DIR}/init/S99r5-duo-bridge" "${ROOTFS_DIR}/etc/init.d/S99z-r5-duo-bridge"
+    run_cmd cp "${SYSTEM_DIR}/init/S99z-r5-duo-bridge" "${ROOTFS_DIR}/etc/init.d/S99z-r5-duo-bridge"
     run_cmd chmod 755 "${ROOTFS_DIR}/etc/init.d/S99z-r5-duo-bridge"
     if [ -f "${ROOTFS_DIR}/etc/init.d/S99r5-duo-bridge" ]; then
         run_cmd rm -f "${ROOTFS_DIR}/etc/init.d/S99r5-duo-bridge"
@@ -244,11 +263,15 @@ deploy_ssh() {
             cp "$pyf" "${stage_dir}/opt/r5-duo/python/$(basename "$pyf")"
             chmod 755 "${stage_dir}/opt/r5-duo/python/$(basename "$pyf")"
         done
+        if [ -f "${REPO_ROOT}/usb-fastboot/python/config.example.json" ]; then
+            cp "${REPO_ROOT}/usb-fastboot/python/config.example.json" "${stage_dir}/opt/r5-duo/python/config.example.json"
+            chmod 644 "${stage_dir}/opt/r5-duo/python/config.example.json"
+        fi
     fi
 
     cp "${SYSTEM_DIR}/init/r5-duo.conf" "${stage_dir}/etc/r5-duo.conf.example"
     chmod 644 "${stage_dir}/etc/r5-duo.conf.example"
-    cp "${SYSTEM_DIR}/init/S99r5-duo-bridge" "${stage_dir}/etc/init.d/S99z-r5-duo-bridge"
+    cp "${SYSTEM_DIR}/init/S99z-r5-duo-bridge" "${stage_dir}/etc/init.d/S99z-r5-duo-bridge"
     chmod 755 "${stage_dir}/etc/init.d/S99z-r5-duo-bridge"
     cp "${SYSTEM_DIR}/init/auto.sh" "${stage_dir}/mnt/system/auto.sh"
     chmod 755 "${stage_dir}/mnt/system/auto.sh"

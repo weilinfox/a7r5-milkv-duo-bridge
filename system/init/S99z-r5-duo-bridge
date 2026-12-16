@@ -19,6 +19,7 @@ LOCK_FILE="${RUN_DIR}/runner.lock"
 START_LOCK_DIR="${RUN_DIR}/start.lock"
 DAEMON_LOG="/var/log/r5-duo-service.log"
 SD_DATA_DIR="/mnt/sd/r5-duo"
+BOOT_DATA_DIR="/boot/r5-duo"
 MULTI_EN_GPIO="373"
 
 if [ -r /etc/r5-duo.conf ]; then
@@ -29,11 +30,28 @@ if [ -r "${SD_DATA_DIR}/r5-duo.conf" ]; then
     # shellcheck disable=SC1090
     . "${SD_DATA_DIR}/r5-duo.conf"
 fi
+if [ -r "${BOOT_DATA_DIR}/r5-duo.conf" ]; then
+    # shellcheck disable=SC1090
+    . "${BOOT_DATA_DIR}/r5-duo.conf"
+fi
+
+pid_matches_runner() {
+    p="$1"
+    [ -n "$p" ] || return 1
+    case "$p" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$p" 2>/dev/null || return 1
+    if [ -r "/proc/${p}/cmdline" ]; then
+        tr '\0' ' ' < "/proc/${p}/cmdline" 2>/dev/null | grep -q 'r5-duo-runner' || return 1
+    fi
+    return 0
+}
 
 is_running() {
     if [ -f "$PID_FILE" ]; then
         pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        if pid_matches_runner "$pid"; then
             return 0
         fi
     fi
@@ -48,7 +66,9 @@ do_start() {
         printf '%s start already in progress\n' "$NAME"
         return 0
     fi
-    trap 'rmdir "$START_LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+    trap 'rmdir "$START_LOCK_DIR" 2>/dev/null || true' EXIT
+    trap 'rmdir "$START_LOCK_DIR" 2>/dev/null || true; exit 130' INT
+    trap 'rmdir "$START_LOCK_DIR" 2>/dev/null || true; exit 143' TERM
 
     if is_running; then
         pid="$(cat "$PID_FILE" 2>/dev/null || true)"
@@ -99,7 +119,9 @@ do_stop() {
 
     if [ -f "$PID_FILE" ]; then
         pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        if pid_matches_runner "$pid"; then
+            # Gracefully notify active child tools first so .part files & MULTI_EN clean up
+            killall -TERM r5_fastboot_cli duo_uart_boot 2>/dev/null || true
             kill "$pid" 2>/dev/null || true
             i=0
             while [ "$i" -lt 5 ]; do
@@ -109,19 +131,20 @@ do_stop() {
                 sleep 1
                 i=$((i + 1))
             done
-            if kill -0 "$pid" 2>/dev/null; then
+            if pid_matches_runner "$pid"; then
                 kill -9 "$pid" 2>/dev/null || true
-                killall duo_uart_boot 2>/dev/null || true
+                killall -9 r5_fastboot_cli duo_uart_boot 2>/dev/null || true
             fi
         fi
         rm -f "$PID_FILE"
     fi
 
-    # Clean up stale runner lockfile if process is gone
+    # Clean up stale runner lockfile/lockdir if process is gone
     if [ -f "$LOCK_FILE" ]; then
         lpid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
-        if [ -z "$lpid" ] || ! kill -0 "$lpid" 2>/dev/null; then
+        if ! pid_matches_runner "$lpid"; then
             rm -f "$LOCK_FILE"
+            rmdir "${LOCK_FILE}.d" 2>/dev/null || true
         fi
     fi
 

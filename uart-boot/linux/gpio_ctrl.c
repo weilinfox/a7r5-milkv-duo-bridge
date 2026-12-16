@@ -213,7 +213,7 @@ int duo_reset_pulse(duo_od_reset_t *r, uint32_t pulse_ms)
         return -1;
     }
     if (pulse_ms == 0) {
-        pulse_ms = 100U;
+        pulse_ms = 10U; /* Matches BROM_DEFAULT_RESET_MS */
     }
     if (duo_reset_assert_low(r) < 0) {
         return -1;

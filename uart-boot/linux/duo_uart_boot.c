@@ -27,6 +27,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -38,9 +39,43 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#define DUO_BRIDGE_CARRIER_STARVE_MS 1500U
+#define DUO_MAX_RESET_PULSE_MS       1000U
+
+static int parse_int_strict(const char *s, int *out)
+{
+    if (!s || s[0] == '\0' || !out) {
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 0);
+    if (errno != 0 || end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+static int parse_u32_strict(const char *s, uint32_t *out)
+{
+    if (!s || s[0] == '\0' || s[0] == '-' || !out) {
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 0);
+    if (errno != 0 || end == s || *end != '\0' || v > 0xFFFFFFFFUL) {
+        return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -89,6 +124,7 @@ typedef struct {
     duo_rtos_mbox_t    mbox;
     bool               uart_open;
     bool               reset_open;
+    bool               reset_allowed;
     bool               multi_en_open;
 
     /* Linux backend continuous 48000-baud 8O1 carrier worker */
@@ -96,24 +132,29 @@ typedef struct {
     pthread_t          carrier_thread;
     bool               carrier_thread_running;
     volatile bool      carrier_enabled;
+    volatile bool      tx_paused;
     uint32_t           active_baud;
     bool               active_odd_parity;
+    uint64_t           carrier_last_activity_ms;
 } duo_hw_ctx_t;
 
 static void *linux_carrier_worker(void *arg)
 {
     duo_hw_ctx_t *hw = (duo_hw_ctx_t *)arg;
-    uint8_t burst[32];
+    uint8_t burst[8];
     memset(burst, BROM_CARRIER_BYTE, sizeof(burst));
 
     while (hw->carrier_thread_running && !g_stop) {
-        if (hw->carrier_enabled && hw->uart_open) {
+        if (hw->carrier_enabled && !hw->tx_paused && hw->uart_open) {
             pthread_mutex_lock(&hw->tx_lock);
-            if (hw->carrier_enabled) {
+            if (hw->carrier_enabled && !hw->tx_paused) {
                 (void)duo_uart_write_all(&hw->uart, burst, sizeof(burst));
                 (void)duo_uart_drain(&hw->uart);
             }
             pthread_mutex_unlock(&hw->tx_lock);
+            if (hw->tx_paused) {
+                msleep(1);
+            }
         } else {
             msleep(2);
         }
@@ -121,17 +162,26 @@ static void *linux_carrier_worker(void *arg)
     return NULL;
 }
 
+static void hw_set_multi_en(duo_hw_ctx_t *hw, bool enable)
+{
+    if (hw && hw->multi_en_open) {
+        (void)duo_multi_en_set(&hw->multi_en_gpio, enable);
+    }
+}
+
 static int hw_init(duo_hw_ctx_t *hw,
                    duo_backend_kind_t kind,
                    const char *uart_dev,
                    int reset_gpio,
                    int multi_en_gpio,
-                   bool allow_rtos_fallback)
+                   bool allow_rtos_fallback,
+                   bool enable_multi_en_now)
 {
     memset(hw, 0, sizeof(*hw));
     hw->kind = kind;
     hw->uart.fd = -1;
     hw->reset_gpio.gpio_num = -1;
+    hw->reset_allowed = (reset_gpio >= 0);
     hw->multi_en_gpio.gpio_num = -1;
     hw->mbox.fd = -1;
     pthread_mutex_init(&hw->tx_lock, NULL);
@@ -146,7 +196,7 @@ static int hw_init(duo_hw_ctx_t *hw,
                     multi_en_gpio, strerror(errno));
         } else {
             hw->multi_en_open = true;
-            (void)duo_multi_en_set(&hw->multi_en_gpio, true);
+            (void)duo_multi_en_set(&hw->multi_en_gpio, enable_multi_en_now);
         }
     }
 
@@ -260,9 +310,16 @@ static void hw_cleanup(duo_hw_ctx_t *hw)
 
 static int hw_reset_pulse(duo_hw_ctx_t *hw, uint32_t pulse_ms)
 {
+    if (pulse_ms > DUO_MAX_RESET_PULSE_MS) {
+        pulse_ms = DUO_MAX_RESET_PULSE_MS;
+    }
     if (hw->kind == BACKEND_DRYRUN) {
         fprintf(stderr, "[duo:dry-run] open-drain RESET pulse %u ms\n", pulse_ms);
         return 0;
+    }
+    if (!hw->reset_allowed) {
+        errno = ENODEV;
+        return -1;
     }
     if (hw->kind == BACKEND_RTOS) {
         return duo_rtos_mbox_reset_pulse(&hw->mbox, pulse_ms);
@@ -278,51 +335,83 @@ static int hw_set_carrier(duo_hw_ctx_t *hw, bool enable)
 {
     if (hw->kind == BACKEND_DRYRUN) {
         hw->carrier_enabled = enable;
+        hw->carrier_last_activity_ms = monotonic_ms();
         fprintf(stderr, "[duo:dry-run] carrier(%d)\n", enable ? 1 : 0);
         return 0;
     }
     if (hw->kind == BACKEND_RTOS) {
-        hw->carrier_enabled = enable;
-        return duo_rtos_mbox_set_carrier(&hw->mbox, enable, BROM_BAUD_RATE);
+        int rc = duo_rtos_mbox_set_carrier(&hw->mbox, enable, BROM_BAUD_RATE);
+        if (rc == 0) {
+            hw->carrier_enabled = enable;
+            hw->carrier_last_activity_ms = monotonic_ms();
+        }
+        return rc;
     }
 
+    hw->tx_paused = true;
     pthread_mutex_lock(&hw->tx_lock);
     if (enable && (hw->active_baud != BROM_BAUD_RATE || !hw->active_odd_parity)) {
         if (duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true) < 0) {
             pthread_mutex_unlock(&hw->tx_lock);
+            hw->tx_paused = false;
             return -1;
         }
         hw->active_baud = BROM_BAUD_RATE;
         hw->active_odd_parity = true;
     }
     hw->carrier_enabled = enable;
+    hw->carrier_last_activity_ms = monotonic_ms();
     pthread_mutex_unlock(&hw->tx_lock);
+    hw->tx_paused = false;
     return 0;
 }
 
 static int hw_tx_blob(duo_hw_ctx_t *hw, const uint8_t *data, size_t len)
 {
     if (hw->kind == BACKEND_DRYRUN) {
+        hw->carrier_last_activity_ms = monotonic_ms();
         return 0;
     }
     if (hw->kind == BACKEND_RTOS) {
-        return duo_rtos_mbox_tx_blob(&hw->mbox, data, len);
+        int rc = duo_rtos_mbox_tx_blob(&hw->mbox, data, len);
+        if (rc == 0) {
+            hw->carrier_last_activity_ms = monotonic_ms();
+        }
+        return rc;
     }
 
+    /*
+     * Pause linux_carrier_worker before locking so carrier bursts never starve
+     * or interleave with the BootROM record. Emit the mandatory 30-cycle 2 kHz
+     * preamble using exact 20000 baud 8N1 0xF0 (5 bits LOW = 250.0 us,
+     * 5 bits HIGH = 250.0 us), then switch back to 48000 8O1 for the record.
+     */
+    uint8_t preamble[BROM_PREAMBLE_BYTES];
+    memset(preamble, BROM_PREAMBLE_BYTE, sizeof(preamble));
+
+    hw->tx_paused = true;
     pthread_mutex_lock(&hw->tx_lock);
-    if (hw->active_baud != BROM_BAUD_RATE || !hw->active_odd_parity) {
-        if (duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true) < 0) {
-            pthread_mutex_unlock(&hw->tx_lock);
-            return -1;
-        }
-        hw->active_baud = BROM_BAUD_RATE;
-        hw->active_odd_parity = true;
+    int rc = duo_uart_set_config(&hw->uart, BROM_PREAMBLE_BAUD_RATE, false);
+    if (rc == 0) {
+        rc = duo_uart_write_all(&hw->uart, preamble, sizeof(preamble));
     }
-    int rc = duo_uart_write_all(&hw->uart, data, len);
     if (rc == 0) {
         rc = duo_uart_drain(&hw->uart);
     }
+    if (rc == 0) {
+        rc = duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true);
+    }
+    if (rc == 0) {
+        hw->active_baud = BROM_BAUD_RATE;
+        hw->active_odd_parity = true;
+        rc = duo_uart_write_all(&hw->uart, data, len);
+    }
+    if (rc == 0) {
+        rc = duo_uart_drain(&hw->uart);
+        hw->carrier_last_activity_ms = monotonic_ms();
+    }
     pthread_mutex_unlock(&hw->tx_lock);
+    hw->tx_paused = false;
     return rc;
 }
 
@@ -347,8 +436,10 @@ static int hw_set_baud(duo_hw_ctx_t *hw, uint32_t baud)
         return 0;
     }
 
+    hw->tx_paused = true;
     pthread_mutex_lock(&hw->tx_lock);
     hw->carrier_enabled = false;
+    (void)duo_uart_drain(&hw->uart);
     int rc = duo_uart_set_config(&hw->uart, baud, false);
     if (rc == 0) {
         hw->active_baud = baud;
@@ -358,6 +449,7 @@ static int hw_set_baud(duo_hw_ctx_t *hw, uint32_t baud)
         }
     }
     pthread_mutex_unlock(&hw->tx_lock);
+    hw->tx_paused = false;
     return rc;
 }
 
@@ -479,9 +571,15 @@ static int cmd_inject(int argc, char **argv)
         if (strcmp(argv[i], "--uart") == 0 && i + 1 < argc) {
             uart_dev = argv[++i];
         } else if (strcmp(argv[i], "--reset-gpio") == 0 && i + 1 < argc) {
-            reset_gpio = atoi(argv[++i]);
+            if (parse_int_strict(argv[++i], &reset_gpio) < 0) {
+                fprintf(stderr, "error: invalid --reset-gpio '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--multi-en-gpio") == 0 && i + 1 < argc) {
-            multi_en_gpio = atoi(argv[++i]);
+            if (parse_int_strict(argv[++i], &multi_en_gpio) < 0) {
+                fprintf(stderr, "error: invalid --multi-en-gpio '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--no-multi-en") == 0) {
             multi_en_gpio = -1;
         } else if (strcmp(argv[i], "--payload") == 0 && i + 1 < argc) {
@@ -499,22 +597,46 @@ static int cmd_inject(int argc, char **argv)
         } else if (strcmp(argv[i], "--wait-button") == 0) {
             wait_button = true;
         } else if (strcmp(argv[i], "--button-gpio") == 0 && i + 1 < argc) {
-            button_gpio = atoi(argv[++i]);
+            if (parse_int_strict(argv[++i], &button_gpio) < 0) {
+                fprintf(stderr, "error: invalid --button-gpio '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--reset-ms") == 0 && i + 1 < argc) {
-            reset_ms = (uint32_t)strtoul(argv[++i], NULL, 0);
+            if (parse_u32_strict(argv[++i], &reset_ms) < 0) {
+                fprintf(stderr, "error: invalid --reset-ms '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--transmit-start-ms") == 0 && i + 1 < argc) {
-            transmit_start_ms = (uint32_t)strtoul(argv[++i], NULL, 0);
+            if (parse_u32_strict(argv[++i], &transmit_start_ms) < 0) {
+                fprintf(stderr, "error: invalid --transmit-start-ms '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--record-gap-ms") == 0 && i + 1 < argc) {
-            record_gap_ms = (uint32_t)strtoul(argv[++i], NULL, 0);
+            if (parse_u32_strict(argv[++i], &record_gap_ms) < 0) {
+                fprintf(stderr, "error: invalid --record-gap-ms '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--ready-timeout-ms") == 0 && i + 1 < argc) {
-            ready_timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 0);
+            if (parse_u32_strict(argv[++i], &ready_timeout_ms) < 0) {
+                fprintf(stderr, "error: invalid --ready-timeout-ms '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--load-addr") == 0 && i + 1 < argc) {
-            load_addr = (uint32_t)strtoul(argv[++i], NULL, 0);
+            if (parse_u32_strict(argv[++i], &load_addr) < 0) {
+                fprintf(stderr, "error: invalid --load-addr '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--entry-addr") == 0 && i + 1 < argc) {
-            entry_addr = (uint32_t)strtoul(argv[++i], NULL, 0);
+            if (parse_u32_strict(argv[++i], &entry_addr) < 0) {
+                fprintf(stderr, "error: invalid --entry-addr '%s'\n", argv[i]);
+                return 2;
+            }
             has_entry_addr = true;
         } else if (strcmp(argv[i], "--unlock-code") == 0 && i + 1 < argc) {
-            unlock_code = (uint32_t)strtoul(argv[++i], NULL, 0);
+            if (parse_u32_strict(argv[++i], &unlock_code) < 0) {
+                fprintf(stderr, "error: invalid --unlock-code '%s'\n", argv[i]);
+                return 2;
+            }
             has_unlock_code = true;
         } else {
             fprintf(stderr, "Unknown or incomplete inject option: %s\n", argv[i]);
@@ -549,13 +671,20 @@ static int cmd_inject(int argc, char **argv)
     if (load_payload_file(payload_path, &payload, &payload_len) < 0) {
         fprintf(stderr, "error: cannot read payload %s: %s\n",
                 payload_path, strerror(errno));
-        return 1;
+        return 3;
     }
 
     if (payload_len == 0) {
         fprintf(stderr, "error: payload is empty\n");
         free(payload);
-        return 1;
+        return 3;
+    }
+
+    if (payload_len > (size_t)(0xFFFFFFFFU - load_addr)) {
+        fprintf(stderr, "error: payload_len %zu overflows 32-bit address space from 0x%08X\n",
+                payload_len, load_addr);
+        free(payload);
+        return 3;
     }
 
     char actual_sha[SHA256_HEX_SIZE];
@@ -571,7 +700,7 @@ static int cmd_inject(int argc, char **argv)
                     "  actual:   %s\n",
                     expected_sha256, actual_sha);
             free(payload);
-            return 1;
+            return 3;
         }
     }
 
@@ -581,7 +710,7 @@ static int cmd_inject(int argc, char **argv)
             fprintf(stderr, "[duo] error: failed to init trigger button GPIO %d: %s\n",
                     button_gpio, strerror(errno));
             free(payload);
-            return 1;
+            return 4;
         }
         fprintf(stderr, "[duo] waiting for trigger button press on GPIO %d...\n", button_gpio);
         while (!g_stop) {
@@ -602,12 +731,12 @@ static int cmd_inject(int argc, char **argv)
     }
 
     duo_hw_ctx_t hw;
-    if (hw_init(&hw, backend, uart_dev, reset_gpio, multi_en_gpio, fallback_linux) < 0) {
+    if (hw_init(&hw, backend, uart_dev, reset_gpio, multi_en_gpio, fallback_linux, true) < 0) {
         free(payload);
-        return 1;
+        return 4;
     }
 
-    int exit_code = 1;
+    int exit_code = 4;
     FILE *log_fp = NULL;
     if (log_out_path) {
         log_fp = fopen(log_out_path, "wb");
@@ -799,10 +928,15 @@ static void bridge_handle_command(duo_hw_ctx_t *hw, int client_fd, const ub_fram
         uint32_t pulse_ms = BROM_DEFAULT_RESET_MS;
         if (f->payload_len == 2U) {
             pulse_ms = ub_read_le16(f->payload);
+            if (pulse_ms > DUO_MAX_RESET_PULSE_MS) {
+                (void)bridge_send_err(client_fd, "reset pulse too long (max 1000 ms)");
+                break;
+            }
         } else if (f->payload_len != 0U) {
             (void)bridge_send_err(client_fd, "reset expects 0 or 2 bytes");
             break;
         }
+        hw_set_multi_en(hw, true);
         if (hw_reset_pulse(hw, pulse_ms) == 0) {
             (void)bridge_send_frame(client_fd, UB_EVT_ACK, NULL, 0);
         } else {
@@ -817,6 +951,9 @@ static void bridge_handle_command(duo_hw_ctx_t *hw, int client_fd, const ub_fram
             break;
         }
         bool en = (f->payload[0] != 0U);
+        if (en) {
+            hw_set_multi_en(hw, true);
+        }
         if (hw_set_carrier(hw, en) == 0) {
             (void)bridge_send_frame(client_fd, UB_EVT_ACK, NULL, 0);
         } else {
@@ -853,6 +990,11 @@ static void bridge_handle_command(duo_hw_ctx_t *hw, int client_fd, const ub_fram
             break;
         }
         if (hw_set_baud(hw, baud) == 0) {
+            if (baud > 0U) {
+                hw_set_multi_en(hw, true);
+            } else if (!hw->carrier_enabled) {
+                hw_set_multi_en(hw, false);
+            }
             (void)bridge_send_frame(client_fd, UB_EVT_ACK, NULL, 0);
         } else {
             (void)bridge_send_err(client_fd, "baud switch failed");
@@ -900,6 +1042,13 @@ static void bridge_serve_fd(duo_hw_ctx_t *hw, int client_fd)
             }
             break;
         }
+        /* Carrier starvation auto-cutoff (matches upstream uart_boot.ino STARVE_MS) */
+        if (hw->carrier_enabled &&
+            (monotonic_ms() - hw->carrier_last_activity_ms) >= DUO_BRIDGE_CARRIER_STARVE_MS) {
+            (void)hw_set_carrier(hw, false);
+            hw_set_multi_en(hw, false);
+            (void)bridge_send_err(client_fd, "starved");
+        }
         if (pr == 0) {
             continue;
         }
@@ -934,9 +1083,10 @@ static void bridge_serve_fd(duo_hw_ctx_t *hw, int client_fd)
         }
     }
 
-    /* Safety cleanup after client disconnect */
+    /* Safety cleanup after client disconnect: disable carrier & re-isolate GP8 */
     (void)hw_set_carrier(hw, false);
     (void)hw_set_baud(hw, 0);
+    hw_set_multi_en(hw, false);
 }
 
 static int parse_host_port(const char *spec, char *host_out, size_t host_cap, uint16_t *port_out)
@@ -951,8 +1101,8 @@ static int parse_host_port(const char *spec, char *host_out, size_t host_cap, ui
     }
     memcpy(host_out, spec, hlen);
     host_out[hlen] = '\0';
-    unsigned long port = strtoul(colon + 1, NULL, 10);
-    if (port == 0 || port > 65535UL) {
+    uint32_t port = 0;
+    if (parse_u32_strict(colon + 1, &port) < 0 || port == 0U || port > 65535U) {
         return -1;
     }
     *port_out = (uint16_t)port;
@@ -973,9 +1123,15 @@ static int cmd_bridge(int argc, char **argv)
         if (strcmp(argv[i], "--uart") == 0 && i + 1 < argc) {
             uart_dev = argv[++i];
         } else if (strcmp(argv[i], "--reset-gpio") == 0 && i + 1 < argc) {
-            reset_gpio = atoi(argv[++i]);
+            if (parse_int_strict(argv[++i], &reset_gpio) < 0) {
+                fprintf(stderr, "error: invalid --reset-gpio '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--multi-en-gpio") == 0 && i + 1 < argc) {
-            multi_en_gpio = atoi(argv[++i]);
+            if (parse_int_strict(argv[++i], &multi_en_gpio) < 0) {
+                fprintf(stderr, "error: invalid --multi-en-gpio '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--no-multi-en") == 0) {
             multi_en_gpio = -1;
         } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
@@ -1008,9 +1164,10 @@ static int cmd_bridge(int argc, char **argv)
         return 2;
     }
 
+    /* Bridge starts with MULTI_EN LOW (Hi-Z isolated) until an active client command runs */
     duo_hw_ctx_t hw;
-    if (hw_init(&hw, backend, uart_dev, reset_gpio, multi_en_gpio, fallback_linux) < 0) {
-        return 1;
+    if (hw_init(&hw, backend, uart_dev, reset_gpio, multi_en_gpio, fallback_linux, false) < 0) {
+        return 4;
     }
 
     if (listen_serial) {
@@ -1081,6 +1238,12 @@ static int cmd_bridge(int argc, char **argv)
         if (cfd < 0) {
             continue;
         }
+        int keepalive = 1;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+        struct timeval snd_tv;
+        snd_tv.tv_sec = 5;
+        snd_tv.tv_usec = 0;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
         fprintf(stderr, "[duo] bridge client connected\n");
         bridge_serve_fd(&hw, cfd);
         close(cfd);
@@ -1228,8 +1391,13 @@ static void print_usage(const char *prog)
 
 int main(int argc, char **argv)
 {
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do not set SA_RESTART so blocking syscalls wake cleanly */
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     if (argc < 2) {
