@@ -20,15 +20,15 @@ milkv-duo-r5-bridge/
 │   ├── protocol.h                  # uart_boot 1 帧协议 + BootROM 记录打包 + CV1800B Mailbox 定义
 │   ├── linux/                      # Milk-V Duo Linux 侧 C 源码（duo_uart_boot）
 │   ├── rtos-c906/                  # Milk-V Duo C906 实时小核（700 MHz）精确时序模块
-│   └── tests/test_uart_protocol.c  # 199 项断言主机单元测试
+│   └── tests/test_uart_protocol.c  # 主机单元测试（4,338 项断言）
 ├── usb-fastboot/                   # Linux USB Fastboot 主机工具与脱机工作流
 │   ├── README.md                   # 零依赖 usbdevfs / libusb-1.0 与安全模式说明
-│   ├── c/                          # r5_fastboot_cli（零外部依赖 Linux usbdevfs + 内置 SHA-256）
+│   ├── c/                          # r5_fastboot_cli（零外部依赖 usbdevfs + statvfs 空间保护 + 内置 SHA-256/SHA-512 冷重读双哈希）
 │   ├── python/                     # r5_duo_workflow.py（可选 Python 工作流，默认使用纯 C 后端）
-│   └── tests/test_fastboot_proto.c # Fastboot 协议、白名单与看门狗主机单元测试
+│   └── tests/test_fastboot_proto.c # Fastboot 协议、空间保护、双哈希与看门狗主机单元测试
 └── system/                         # Milk-V Duo Buildroot 系统配置、USB Host 与开机自启动
     ├── README.md                   # 系统部署、LED 状态码、TF 卡目录布局与排障手册
-    ├── bin/                        # duo-pinmux-setup.sh / duo-usb-host.sh / duo-led.sh / r5-duo-runner.sh
+    ├── bin/                        # duo-pinmux-setup.sh / duo-usb-host.sh / duo-led.sh / duo-expand-rootfs.sh / r5-duo-runner.sh
     ├── init/                       # r5-duo.conf / auto.sh (/mnt/system/auto.sh) / S99r5-duo-bridge
     └── deploy/                     # install-to-duo.sh（单次 SSH 部署）与 verify-system-scripts.sh
 ```
@@ -81,9 +81,9 @@ milkv-duo-r5-bridge/
 make check
 ```
 该命令依次完成：
-1. 编译并运行 `uart-boot` 主机单元测试（199 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
-2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
-3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 43 项 `--dry-run` 集成测试。
+1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
+2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
+3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 47 项 `--dry-run` 集成测试。
 
 ### 2. 为 Milk-V Duo 交叉编译静态 RISC-V 二进制
 - **Linux（Milk-V 官方工具链）**：

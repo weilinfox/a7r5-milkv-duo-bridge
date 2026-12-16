@@ -3,17 +3,19 @@
 #define R5_FASTBOOT_PROTO_H
 
 #include "sha256.h"
+#include "sha512.h"
 #include "usb_transport.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
-#define FB_MAX_STAGED_SIZE   524288UL      /* 512 KiB max sparse image */
-#define FB_MAX_UPLOAD_SIZE   2147483648UL  /* 2 GiB max dump */
-#define FB_MAX_REPLIES       256
-#define FB_CHUNK_SIZE        65536U
-#define FB_PROGRESS_INTERVAL (64UL * 1024UL * 1024UL)
+#define FB_MAX_STAGED_SIZE         524288UL      /* 512 KiB max sparse image */
+#define FB_MAX_UPLOAD_SIZE         2147483648UL  /* 2 GiB max dump */
+#define FB_UPLOAD_MIN_FREE_MARGIN  (16ULL * 1024ULL * 1024ULL) /* 16 MiB free-space safety margin */
+#define FB_MAX_REPLIES             256
+#define FB_CHUNK_SIZE              65536U
+#define FB_PROGRESS_INTERVAL       (64UL * 1024UL * 1024UL)
 
 typedef enum {
     FB_MODE_READONLY = 0,
@@ -49,6 +51,10 @@ typedef struct {
     size_t           reply_capture_len;
     uint8_t          staged[FB_MAX_STAGED_SIZE];
     size_t           staged_size;
+    uint64_t         min_free_margin;
+    unsigned long    last_upload_bytes;
+    char             last_upload_sha256[SHA256_HEX_LEN];
+    char             last_upload_sha512[SHA512_HEX_LEN];
 } fb_session_t;
 
 /* Initialize a Fastboot session (defaults to FB_MODE_READONLY). */

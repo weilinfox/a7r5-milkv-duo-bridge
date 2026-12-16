@@ -97,6 +97,19 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def dual_hash_file(path: Path) -> tuple[str, str]:
+    h256 = hashlib.sha256()
+    h512 = hashlib.sha512()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h256.update(chunk)
+            h512.update(chunk)
+    return h256.hexdigest(), h512.hexdigest()
+
+
 def atomic_write_json(path: Path, obj: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     text = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
@@ -709,17 +722,25 @@ def cmd_backup(args: argparse.Namespace) -> int:
             timeout_ms=cfg["usb_transfer_timeout_ms"],
         )
 
+        sha256_lines: list[str] = []
+        sha512_lines: list[str] = []
         for label, fpath in (
             ("sdm2_partition_table", pt_file),
             ("ap_bootrom", brom_file),
             ("nflasha2_logical", logical_file),
             ("nflasha2_raw", raw_file),
         ):
+            h256, h512 = dual_hash_file(fpath)
             manifest["artifacts"][label] = {
                 "filename": fpath.name,
                 "bytes": fpath.stat().st_size,
-                "sha256": sha256_file(fpath),
+                "sha256": h256,
+                "sha512": h512,
             }
+            sha256_lines.append(f"{h256}  {fpath.name}\n")
+            sha512_lines.append(f"{h512}  {fpath.name}\n")
+        (run_dir / "SHA256SUMS.txt").write_text("".join(sha256_lines), encoding="utf-8")
+        (run_dir / "SHA512SUMS.txt").write_text("".join(sha512_lines), encoding="utf-8")
 
         # 5. Offline FAT12+BK4 slot inspection
         manifest["nflasha2_inspection"] = inspect_logical_image(logical_file.read_bytes())

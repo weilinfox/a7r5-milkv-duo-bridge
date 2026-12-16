@@ -8,9 +8,11 @@
 
 #include "fastboot_proto.h"
 #include "sha256.h"
+#include "sha512.h"
 #include "usb_transport.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -509,11 +511,156 @@ static void test_darwin_watchdog_parser(void) {
     ASSERT_EQ_INT(fb_parse_darwin_watchdog(dup_out, &s1), WDT_STATUS_PARSE_ERROR);
 }
 
+static void test_sha512_vectors(void) {
+    uint8_t dig[SHA512_DIGEST_LEN];
+    char hex[SHA512_HEX_LEN];
+
+    /* Vector 1: empty string */
+    sha512_buffer(NULL, 0, dig);
+    sha512_to_hex(dig, hex);
+    ASSERT_STREQ(hex,
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
+        "47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e");
+
+    /* Vector 2: "abc" */
+    sha512_buffer((const uint8_t *)"abc", 3, dig);
+    sha512_to_hex(dig, hex);
+    ASSERT_STREQ(hex,
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+
+    /* Vector 3: two-block NIST message (896 bits) */
+    const char *v3 =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    sha512_buffer((const uint8_t *)v3, strlen(v3), dig);
+    sha512_to_hex(dig, hex);
+    ASSERT_STREQ(hex,
+        "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+        "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+
+    /* Vector 4: streaming 1,000,000 'a' bytes in irregular chunks */
+    sha512_ctx_t ctx;
+    sha512_init(&ctx);
+    uint8_t block[251];
+    memset(block, 'a', sizeof(block));
+    size_t rem = 1000000U;
+    while (rem > 0U) {
+        size_t n = rem < sizeof(block) ? rem : sizeof(block);
+        sha512_update(&ctx, block, n);
+        rem -= n;
+    }
+    sha512_final(&ctx, dig);
+    sha512_to_hex(dig, hex);
+    ASSERT_STREQ(hex,
+        "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973eb"
+        "de0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b");
+}
+
+static void test_upload_dual_hash_space_guard_and_cleanup(void) {
+    mock_usb_t m;
+    usb_transport_t t;
+    fb_session_t s;
+    FILE *nul = open_devnull();
+
+    /* 1. Upload with automatic dual-hash + cold readback verification */
+    char out_path[] = "/tmp/r5_fb_dual_XXXXXX";
+    int fd = mkstemp(out_path);
+    ASSERT_TRUE(fd >= 0);
+    close(fd);
+    unlink(out_path); /* ensure non-existent target */
+
+    char log_path[] = "/tmp/r5_fb_log_XXXXXX";
+    int lfd = mkstemp(log_path);
+    ASSERT_TRUE(lfd >= 0);
+    FILE *logf = fdopen(lfd, "w+");
+    ASSERT_TRUE(logf != NULL);
+
+    const uint8_t payload[] = "abc";
+    mock_init(&m, &t);
+    mock_push_str(&m, "DATA00000003");
+    mock_push_bytes(&m, payload, 3U);
+    mock_push_str(&m, "OKAY");
+
+    fb_session_init(&s, &t, FB_MODE_READONLY);
+    s.log_out = logf;
+    s.err_out = nul;
+
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "upload:%s", out_path);
+    ASSERT_EQ_INT(fb_execute_command(&s, cmd), 0);
+    ASSERT_EQ_INT(s.last_upload_bytes, 3);
+    ASSERT_STREQ(s.last_upload_sha256,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    ASSERT_STREQ(s.last_upload_sha512,
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+
+    /* Verify structured VERIFIED_DUAL_HASH output line */
+    fflush(logf);
+    fseek(logf, 0, SEEK_SET);
+    char log_buf[2048];
+    size_t lgot = fread(log_buf, 1, sizeof(log_buf) - 1, logf);
+    log_buf[lgot] = '\0';
+    ASSERT_TRUE(strstr(log_buf, "VERIFIED_DUAL_HASH ") != NULL);
+    ASSERT_TRUE(strstr(log_buf, "readback=ok") != NULL);
+    fclose(logf);
+    unlink(log_path);
+
+    /* Ensure .part file was cleaned up and target file exists with exact content */
+    char part_path[300];
+    snprintf(part_path, sizeof(part_path), "%s.part.%ld", out_path, (long)getpid());
+    struct stat st;
+    ASSERT_EQ_INT(lstat(part_path, &st), -1);
+    ASSERT_EQ_INT(lstat(out_path, &st), 0);
+    ASSERT_EQ_INT(st.st_size, 3);
+
+    /* 2. Refuses to overwrite existing file without corrupting it */
+    mock_init(&m, &t);
+    mock_push_str(&m, "DATA00000003");
+    mock_push_bytes(&m, (const uint8_t *)"xyz", 3U);
+    mock_push_str(&m, "OKAY");
+    fb_session_init(&s, &t, FB_MODE_READONLY);
+    s.log_out = nul;
+    s.err_out = nul;
+    ASSERT_EQ_INT(fb_execute_command(&s, cmd), -1);
+    unlink(out_path);
+
+    /* 3. Refuses upload when free space < total + min_free_margin */
+    mock_init(&m, &t);
+    mock_push_str(&m, "DATA00000003");
+    mock_push_bytes(&m, payload, 3U);
+    mock_push_str(&m, "OKAY");
+    fb_session_init(&s, &t, FB_MODE_READONLY);
+    s.log_out = nul;
+    s.err_out = nul;
+    s.min_free_margin = UINT64_MAX - 1024ULL;
+    ASSERT_EQ_INT(fb_execute_command(&s, cmd), -1);
+    ASSERT_EQ_INT(lstat(out_path, &st), -1);
+    ASSERT_EQ_INT(lstat(part_path, &st), -1);
+
+    /* 4. Cleans up .part file if device replies FAIL after DATA */
+    mock_init(&m, &t);
+    mock_push_str(&m, "DATA00000003");
+    mock_push_bytes(&m, payload, 3U);
+    mock_push_str(&m, "FAILread error");
+    fb_session_init(&s, &t, FB_MODE_READONLY);
+    s.log_out = nul;
+    s.err_out = nul;
+    ASSERT_EQ_INT(fb_execute_command(&s, cmd), -1);
+    ASSERT_EQ_INT(lstat(out_path, &st), -1);
+    ASSERT_EQ_INT(lstat(part_path, &st), -1);
+
+    if (nul != stderr) fclose(nul);
+}
+
 int main(void) {
     RUN_TEST(test_sha256_vectors);
+    RUN_TEST(test_sha512_vectors);
     RUN_TEST(test_readonly_allowlist);
     RUN_TEST(test_write_slots_allowlist);
     RUN_TEST(test_mock_info_okay_fail_and_upload);
+    RUN_TEST(test_upload_dual_hash_space_guard_and_cleanup);
     RUN_TEST(test_write_slots_sha256_pinning_and_state_machine);
     RUN_TEST(test_darwin_watchdog_parser);
 

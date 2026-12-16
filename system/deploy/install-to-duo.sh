@@ -112,7 +112,7 @@ deploy_local_rootfs() {
         "${ROOTFS_DIR}/mnt/sd/r5-duo/logs"
 
     # System helper scripts
-    for s in duo-pinmux-setup.sh duo-usb-host.sh duo-led.sh r5-duo-runner.sh; do
+    for s in duo-pinmux-setup.sh duo-usb-host.sh duo-led.sh duo-expand-rootfs.sh r5-duo-runner.sh; do
         run_cmd cp "${SYSTEM_DIR}/bin/${s}" "${ROOTFS_DIR}/opt/r5-duo/bin/${s}"
         run_cmd chmod 755 "${ROOTFS_DIR}/opt/r5-duo/bin/${s}"
     done
@@ -224,7 +224,7 @@ deploy_ssh() {
         "${stage_dir}/etc/init.d" \
         "${stage_dir}/mnt/system"
 
-    for s in duo-pinmux-setup.sh duo-usb-host.sh duo-led.sh r5-duo-runner.sh; do
+    for s in duo-pinmux-setup.sh duo-usb-host.sh duo-led.sh duo-expand-rootfs.sh r5-duo-runner.sh; do
         cp "${SYSTEM_DIR}/bin/${s}" "${stage_dir}/opt/r5-duo/bin/${s}"
         chmod 755 "${stage_dir}/opt/r5-duo/bin/${s}"
     done

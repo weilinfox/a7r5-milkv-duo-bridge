@@ -19,6 +19,7 @@ system/
 │   ├── duo-pinmux-setup.sh          # GP8 OE LOW + GP6 Hi-Z RESET + GP7 button + GP4/GP5 UART
 │   ├── duo-usb-host.sh              # USB Host <-> USB Device (RNDIS SSH) mode switcher
 │   ├── duo-led.sh                   # Onboard Blue LED (GPIO 440 / XGPIOC24) status patterns
+│   ├── duo-expand-rootfs.sh         # Manual online SD rootfs expander (parted + resize2fs)
 │   └── r5-duo-runner.sh             # Main orchestrator (Python + pure-C/POSIX fallback)
 └── deploy/
     ├── install-to-duo.sh            # Deploy via SSH (192.168.42.1) or local --rootfs-dir
@@ -69,9 +70,9 @@ Milk-V Duo's factory Buildroot image sources `/mnt/system/blink.sh` from `/etc/i
 Configured via `R5_MODE` in `/etc/r5-duo.conf` or overridden on the TF card at `/mnt/sd/r5-duo/r5-duo.conf`:
 
 1. **`readonly` (Default — Safe Read-Only Backup & Verify)**
-   - Configures pinmux (`GP6` RESET Hi-Z, `GP4`/`GP5` UART) and verifies `/mnt/sd/r5-duo/fastboot.bin` exists.
+   - Configures pinmux (`GP6` RESET Hi-Z, `GP4`/`GP5` UART), verifies `/mnt/sd/r5-duo/fastboot.bin` exists, and performs a pre-flight free-space check (existing backups are never auto-deleted).
    - Switches Milk-V Duo USB to **Host** mode.
-   - Injects `fastboot.bin` into camera RAM, confirms USB Fastboot (`18d1:4ee0`), dumps `nflasha2` + partition table + BootROM (`oem dumpbrom`) + `SHA256SUMS.txt` into `/mnt/sd/r5-duo/backups/<timestamp>/`.
+   - Injects `fastboot.bin` into camera RAM, confirms USB Fastboot (`18d1:4ee0`), queries `oem partition` to check exact storage budget, then dumps BootROM (`oem dumpbrom`) and `nflasha2` via atomic `.part` files with unconditional **dual-hash (`SHA-256 + SHA-512`) wire-vs-disk cold-readback verification**, generating `SHA256SUMS.txt` and `SHA512SUMS.txt` under `/mnt/sd/r5-duo/backups/<timestamp>/`.
    - Reboots the camera cleanly and switches the Blue LED to **Solid ON**.
 2. **`bridge` (UART Bridge / Recovery Mode)**
    - Configures pinmux and launches `duo_uart_boot` in bridge mode (`uart_boot 1`).

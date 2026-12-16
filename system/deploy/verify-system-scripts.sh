@@ -52,6 +52,7 @@ ${SYSTEM_DIR}/init/S99r5-duo-bridge
 ${SYSTEM_DIR}/bin/duo-pinmux-setup.sh
 ${SYSTEM_DIR}/bin/duo-usb-host.sh
 ${SYSTEM_DIR}/bin/duo-led.sh
+${SYSTEM_DIR}/bin/duo-expand-rootfs.sh
 ${SYSTEM_DIR}/bin/r5-duo-runner.sh
 ${SYSTEM_DIR}/deploy/install-to-duo.sh
 ${SYSTEM_DIR}/deploy/verify-system-scripts.sh
@@ -77,6 +78,7 @@ ${SYSTEM_DIR}/init/S99r5-duo-bridge
 ${SYSTEM_DIR}/bin/duo-pinmux-setup.sh
 ${SYSTEM_DIR}/bin/duo-usb-host.sh
 ${SYSTEM_DIR}/bin/duo-led.sh
+${SYSTEM_DIR}/bin/duo-expand-rootfs.sh
 ${SYSTEM_DIR}/bin/r5-duo-runner.sh
 ${SYSTEM_DIR}/deploy/install-to-duo.sh
 ${SYSTEM_DIR}/deploy/verify-system-scripts.sh
@@ -155,6 +157,12 @@ for pat in off on slow fast double error status; do
     run_test "duo-led.sh --dry-run ${pat}" \
         "${SYSTEM_DIR}/bin/duo-led.sh" --dry-run --config "$CONF_FILE" "$pat"
 done
+
+# 6b. Dry-run checks: duo-expand-rootfs.sh
+run_test "duo-expand-rootfs.sh --dry-run" \
+    "${SYSTEM_DIR}/bin/duo-expand-rootfs.sh" --dry-run
+run_test "duo-expand-rootfs.sh --dry-run --status" \
+    "${SYSTEM_DIR}/bin/duo-expand-rootfs.sh" --dry-run --status
 
 # 7. Dry-run checks: r5-duo-runner.sh (all safe modes & both backends)
 run_test "r5-duo-runner.sh --dry-run --mode readonly --backend c --once" \

@@ -67,6 +67,8 @@ LOCK_FILE="/var/run/r5-duo/runner.lock"
 REBOOT_CAMERA_AFTER_BACKUP="1"
 DUMP_BOOTROM="1"
 DUMP_PARTITION="nflasha2"
+MIN_FREE_KB="65536"
+FREE_MARGIN_KB="16384"
 BRIDGE_LISTEN_TCP="192.168.42.1:4800"
 DUO_UART_BOOT_EXTRA_ARGS=""
 R5_FASTBOOT_CLI_EXTRA_ARGS=""
@@ -376,6 +378,136 @@ verify_payload_exists() {
     return 1
 }
 
+get_avail_kb() {
+    target_dir="$1"
+    df -Pk "$target_dir" 2>/dev/null | awk 'NR==2 { print $4 }'
+}
+
+hint_unallocated_sd_space() {
+    if [ -r /sys/block/mmcblk0/size ] && \
+       [ -r /sys/block/mmcblk0/mmcblk0p2/start ] && \
+       [ -r /sys/block/mmcblk0/mmcblk0p2/size ]; then
+        disk_sec="$(cat /sys/block/mmcblk0/size 2>/dev/null || printf '0')"
+        p2_start="$(cat /sys/block/mmcblk0/mmcblk0p2/start 2>/dev/null || printf '0')"
+        p2_size="$(cat /sys/block/mmcblk0/mmcblk0p2/size 2>/dev/null || printf '0')"
+        gap_sec=$((disk_sec - p2_start - p2_size))
+        if [ "$gap_sec" -ge 131072 ]; then
+            gap_mib=$((gap_sec / 2048))
+            log_msg "HINT: ${gap_mib} MiB of unallocated space detected on /dev/mmcblk0; run /opt/r5-duo/bin/duo-expand-rootfs.sh via SSH to expand /."
+        fi
+    fi
+}
+
+check_storage_free_kb() {
+    target_dir="$1"
+    need_kb="$2"
+    label="$3"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log_msg "[dry-run] would verify free space in ${target_dir} >= ${need_kb} KiB (${label})"
+        return 0
+    fi
+
+    avail_kb="$(get_avail_kb "$target_dir")"
+    case "$avail_kb" in
+        ''|*[!0-9]*)
+            log_msg "ERROR: Cannot determine available space for ${target_dir} (${label})"
+            return 1
+            ;;
+    esac
+
+    avail_mib=$((avail_kb / 1024))
+    need_mib=$(((need_kb + 1023) / 1024))
+    if [ "$avail_kb" -lt "$need_kb" ]; then
+        log_msg "ERROR: Insufficient storage space in ${target_dir} (${label}): available=${avail_mib} MiB (${avail_kb} KiB), required>=${need_mib} MiB (${need_kb} KiB)."
+        log_msg "POLICY: Existing backups are NEVER auto-deleted. Export/clean old files or expand rootfs."
+        hint_unallocated_sd_space
+        return 1
+    fi
+
+    log_msg "Storage check OK (${label}): ${avail_mib} MiB free >= ${need_mib} MiB required"
+    return 0
+}
+
+parse_partition_kb_from_table() {
+    part_file="$1"
+    part_name="$2"
+    sectors_hex="$(awk -v target="INFO${part_name}" '
+        $1 == "REPLY" && $2 == target { print $4; exit }
+        $1 == target { print $3; exit }
+    ' "$part_file" 2>/dev/null || true)"
+    case "$sectors_hex" in
+        ''|*[!0-9a-fA-F]*)
+            return 1
+            ;;
+    esac
+    sectors_dec=$((0x${sectors_hex}))
+    if [ "$sectors_dec" -le 0 ]; then
+        return 1
+    fi
+    printf '%s' $(( (sectors_dec * 512 + 1023) / 1024 ))
+    return 0
+}
+
+append_verified_dual_hash_from_log() {
+    cli_log="$1"
+    fname="$2"
+    sha256_file="$3"
+    sha512_file="$4"
+
+    line="$(grep '^VERIFIED_DUAL_HASH ' "$cli_log" 2>/dev/null | tail -n 1 || true)"
+    case "$line" in
+        *'readback=ok'*)
+            ;;
+        *)
+            log_msg "ERROR: Missing VERIFIED_DUAL_HASH readback=ok confirmation for ${fname} in ${cli_log}"
+            return 1
+            ;;
+    esac
+
+    h256="$(printf '%s\n' "$line" | sed -n 's/.*sha256=\([0-9a-fA-F]\{64\}\).*/\1/p')"
+    h512="$(printf '%s\n' "$line" | sed -n 's/.*sha512=\([0-9a-fA-F]\{128\}\).*/\1/p')"
+    if [ -z "$h256" ] || [ -z "$h512" ]; then
+        log_msg "ERROR: Could not parse dual hashes for ${fname} from ${cli_log}"
+        return 1
+    fi
+
+    printf '%s  %s\n' "$h256" "$fname" >> "$sha256_file" || return 1
+    printf '%s  %s\n' "$h512" "$fname" >> "$sha512_file" || return 1
+    log_msg "Dual-hash readback verified for ${fname}: sha256=${h256}"
+    return 0
+}
+
+append_text_file_dual_hash() {
+    out_dir="$1"
+    fname="$2"
+    sha256_file="$3"
+    sha512_file="$4"
+
+    fpath="${out_dir}/${fname}"
+    [ -f "$fpath" ] || return 1
+
+    if command -v sha256sum >/dev/null 2>&1 && command -v sha512sum >/dev/null 2>&1; then
+        h256="$(sha256sum "$fpath" | awk '{print $1}')"
+        h512="$(sha512sum "$fpath" | awk '{print $1}')"
+    elif command -v openssl >/dev/null 2>&1; then
+        h256="$(openssl dgst -sha256 "$fpath" | awk '{print $NF}')"
+        h512="$(openssl dgst -sha512 "$fpath" | awk '{print $NF}')"
+    else
+        log_msg "ERROR: Neither sha256sum/sha512sum nor openssl available to hash ${fname}"
+        return 1
+    fi
+
+    if [ -z "$h256" ] || [ -z "$h512" ]; then
+        log_msg "ERROR: Empty dual-hash result for ${fname}"
+        return 1
+    fi
+
+    printf '%s  %s\n' "$h256" "$fname" >> "$sha256_file" || return 1
+    printf '%s  %s\n' "$h512" "$fname" >> "$sha512_file" || return 1
+    return 0
+}
+
 run_readonly_python() {
     out_dir="$1"
     wait_ms=$((FASTBOOT_WAIT_SEC * 1000))
@@ -427,12 +559,12 @@ run_readonly_pure_c() {
         log_msg "[dry-run] step 1: ${DUO_UART_BOOT_BIN} inject --uart ${UART_DEV} --reset-gpio ${RESET_GPIO} --multi-en-gpio ${MULTI_EN_GPIO} --payload ${PAYLOAD_PATH} ${DUO_UART_BOOT_EXTRA_ARGS}"
         set_multi_en 0
         log_msg "[dry-run] step 2: wait for USB ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID} in /sys/bus/usb/devices/ and run ${R5_FASTBOOT_CLI_BIN} --wait-ms ${wait_ms} --check-darwin"
-        log_msg "[dry-run] step 3: ${R5_FASTBOOT_CLI_BIN} \"oem partition\" > ${out_dir}/partitions.txt"
+        log_msg "[dry-run] step 3: ${R5_FASTBOOT_CLI_BIN} \"oem partition\" > ${out_dir}/partitions.txt (and check exact partition size vs free space)"
         if [ "$DUMP_BOOTROM" = "1" ]; then
-            log_msg "[dry-run] step 4: ${R5_FASTBOOT_CLI_BIN} \"oem dumpbrom\" \"upload:${out_dir}/bootrom.bin\""
+            log_msg "[dry-run] step 4: ${R5_FASTBOOT_CLI_BIN} \"oem dumpbrom\" \"upload:${out_dir}/bootrom.bin\" (atomic .part + wire/disk dual-hash SHA-256+SHA-512)"
         fi
-        log_msg "[dry-run] step 5: ${R5_FASTBOOT_CLI_BIN} \"oem partition dump ${DUMP_PARTITION}\" \"upload:${out_dir}/${DUMP_PARTITION}.bin\""
-        log_msg "[dry-run] step 6: generate SHA-256 manifest ${out_dir}/SHA256SUMS.txt and verify files are non-empty"
+        log_msg "[dry-run] step 5: ${R5_FASTBOOT_CLI_BIN} \"oem partition dump ${DUMP_PARTITION}\" \"upload:${out_dir}/${DUMP_PARTITION}.bin\" (atomic .part + wire/disk dual-hash SHA-256+SHA-512)"
+        log_msg "[dry-run] step 6: write verified dual-hash manifests ${out_dir}/SHA256SUMS.txt and ${out_dir}/SHA512SUMS.txt"
         if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
             log_msg "[dry-run] step 7: ${R5_FASTBOOT_CLI_BIN} reboot"
         fi
@@ -474,55 +606,67 @@ run_readonly_pure_c() {
     # shellcheck disable=SC2086
     "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS --wait-ms "$wait_ms" --check-darwin > "${out_dir}/darwin.txt" || return 1
 
-    # Step 3: Dump partition table
+    # Step 3: Dump partition table and verify exact storage budget before dumping
     log_msg "Step 3/6: Dumping camera partition table -> ${out_dir}/partitions.txt"
     # shellcheck disable=SC2086
     "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition" > "${out_dir}/partitions.txt" || return 1
 
-    # Step 4: Dump BootROM (optional, default enabled)
+    need_kb="$FREE_MARGIN_KB"
+    if [ "$DUMP_BOOTROM" = "1" ]; then
+        need_kb=$((need_kb + 64))
+    fi
+    if part_kb="$(parse_partition_kb_from_table "${out_dir}/partitions.txt" "$DUMP_PARTITION")"; then
+        log_msg "Camera partition ${DUMP_PARTITION} exact size from SDM2 table: ${part_kb} KiB"
+        need_kb=$((need_kb + part_kb))
+    else
+        log_msg "WARN: Could not parse ${DUMP_PARTITION} size from partitions.txt; relying on r5_fastboot_cli statvfs DATA-length guard"
+    fi
+    if ! check_storage_free_kb "$out_dir" "$need_kb" "exact dump budget (${DUMP_PARTITION})"; then
+        if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+            log_msg "Rebooting camera cleanly before aborting due to low storage..."
+            # shellcheck disable=SC2086
+            "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+        fi
+        return 1
+    fi
+
+    sha256_tmp="${out_dir}/SHA256SUMS.txt.tmp"
+    sha512_tmp="${out_dir}/SHA512SUMS.txt.tmp"
+    : > "$sha256_tmp" || return 1
+    : > "$sha512_tmp" || return 1
+
+    append_text_file_dual_hash "$out_dir" "darwin.txt" "$sha256_tmp" "$sha512_tmp" || return 1
+    append_text_file_dual_hash "$out_dir" "partitions.txt" "$sha256_tmp" "$sha512_tmp" || return 1
+
+    # Step 4: Dump BootROM (atomic .part + wire-vs-disk SHA-256 & SHA-512 readback inside r5_fastboot_cli)
     if [ "$DUMP_BOOTROM" = "1" ]; then
         log_msg "Step 4/6: Dumping camera BootROM -> ${out_dir}/bootrom.bin"
         # shellcheck disable=SC2086
-        "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem dumpbrom" "upload:${out_dir}/bootrom.bin" || return 1
+        "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem dumpbrom" "upload:${out_dir}/bootrom.bin" > "${out_dir}/dump_bootrom.log" || return 1
         if [ ! -s "${out_dir}/bootrom.bin" ]; then
             log_msg "ERROR: BootROM dump ${out_dir}/bootrom.bin is missing or empty!"
             return 1
         fi
+        append_verified_dual_hash_from_log "${out_dir}/dump_bootrom.log" "bootrom.bin" "$sha256_tmp" "$sha512_tmp" || return 1
     else
         log_msg "Step 4/6: Skipping BootROM dump (DUMP_BOOTROM=${DUMP_BOOTROM})"
     fi
 
-    # Step 5: Dump primary partition (default nflasha2)
+    # Step 5: Dump primary partition (atomic .part + wire-vs-disk SHA-256 & SHA-512 readback inside r5_fastboot_cli)
     log_msg "Step 5/6: Dumping partition ${DUMP_PARTITION} -> ${out_dir}/${DUMP_PARTITION}.bin"
     # shellcheck disable=SC2086
-    "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition dump ${DUMP_PARTITION}" "upload:${out_dir}/${DUMP_PARTITION}.bin" || return 1
+    "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition dump ${DUMP_PARTITION}" "upload:${out_dir}/${DUMP_PARTITION}.bin" > "${out_dir}/dump_${DUMP_PARTITION}.log" || return 1
 
     if [ ! -s "${out_dir}/${DUMP_PARTITION}.bin" ]; then
         log_msg "ERROR: Partition dump ${out_dir}/${DUMP_PARTITION}.bin is missing or empty!"
         return 1
     fi
+    append_verified_dual_hash_from_log "${out_dir}/dump_${DUMP_PARTITION}.log" "${DUMP_PARTITION}.bin" "$sha256_tmp" "$sha512_tmp" || return 1
 
-    # Step 6: Generate SHA-256 verification manifest
-    log_msg "Step 6/6: Computing SHA-256 manifest -> ${out_dir}/SHA256SUMS.txt"
-    (
-        cd "$out_dir" || exit 1
-        if command -v sha256sum >/dev/null 2>&1; then
-            if [ -f bootrom.bin ]; then
-                sha256sum darwin.txt partitions.txt "${DUMP_PARTITION}.bin" bootrom.bin > SHA256SUMS.txt
-            else
-                sha256sum darwin.txt partitions.txt "${DUMP_PARTITION}.bin" > SHA256SUMS.txt
-            fi
-        elif command -v openssl >/dev/null 2>&1; then
-            : > SHA256SUMS.txt
-            for f in darwin.txt partitions.txt "${DUMP_PARTITION}.bin" bootrom.bin; do
-                [ -f "$f" ] || continue
-                openssl dgst -sha256 "$f" >> SHA256SUMS.txt || exit 1
-            done
-        else
-            log_msg "WARN: Neither sha256sum nor openssl found; recording file sizes instead"
-            ls -la > SHA256SUMS.txt
-        fi
-    ) || return 1
+    # Step 6: Commit verified dual-hash manifests atomically
+    log_msg "Step 6/6: Finalizing dual-hash manifests -> ${out_dir}/SHA256SUMS.txt & SHA512SUMS.txt"
+    mv "$sha256_tmp" "${out_dir}/SHA256SUMS.txt" || return 1
+    mv "$sha512_tmp" "${out_dir}/SHA512SUMS.txt" || return 1
 
     if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
         log_msg "Rebooting camera cleanly via Fastboot..."
@@ -531,7 +675,7 @@ run_readonly_pure_c() {
     fi
 
     sync 2>/dev/null || true
-    log_msg "Read-only backup & SHA-256 verification SUCCEEDED in ${out_dir}"
+    log_msg "Read-only backup & dual-hash (SHA-256 + SHA-512) readback verification SUCCEEDED in ${out_dir}"
 }
 
 run_readonly_mode() {
@@ -540,6 +684,19 @@ run_readonly_mode() {
 
     # 1. Verify user-supplied fastboot.bin before switching USB or touching camera
     if ! verify_payload_exists; then
+        return 1
+    fi
+
+    # 1b. Pre-flight storage check before switching USB or touching camera
+    if [ "$DRY_RUN" -eq 0 ]; then
+        if ! mkdir -p "$BACKUP_ROOT" 2>/dev/null; then
+            log_msg "ERROR: Cannot create backup root ${BACKUP_ROOT} (check mount / free space)"
+            set_led error
+            return 1
+        fi
+    fi
+    if ! check_storage_free_kb "$BACKUP_ROOT" "$MIN_FREE_KB" "pre-flight floor"; then
+        set_led error
         return 1
     fi
 

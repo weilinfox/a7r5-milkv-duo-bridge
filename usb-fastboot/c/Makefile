@@ -21,7 +21,7 @@ ifeq ($(STATIC),1)
 LDFLAGS       += -static
 endif
 
-CORE_SRCS     := sha256.c fastboot_proto.c
+CORE_SRCS     := sha256.c sha512.c fastboot_proto.c
 CLI_SRC       := r5_fastboot_cli.c
 TEST_SRC      := ../tests/test_fastboot_proto.c
 
@@ -35,15 +35,15 @@ all: test
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
-$(TEST_BIN): $(CORE_SRCS) $(TEST_SRC) sha256.h fastboot_proto.h usb_transport.h
+$(TEST_BIN): $(CORE_SRCS) $(TEST_SRC) sha256.h sha512.h fastboot_proto.h usb_transport.h
 	$(HOST_CC) $(CFLAGS) -I. -o $@ $(CORE_SRCS) $(TEST_SRC)
 
-linux: $(CORE_SRCS) $(CLI_SRC) usb_usbfs.c sha256.h fastboot_proto.h usb_transport.h
+linux: $(CORE_SRCS) $(CLI_SRC) usb_usbfs.c sha256.h sha512.h fastboot_proto.h usb_transport.h
 	$(CC) $(CFLAGS) -I. -o $(BIN) $(CORE_SRCS) $(CLI_SRC) usb_usbfs.c $(LDFLAGS)
 
 # Note: libusb-1.0 is LGPL-2.1-or-later; link dynamically here to preserve
 # LGPL relinking compliance. For static musl distribution use `make linux`.
-linux-libusb: $(CORE_SRCS) $(CLI_SRC) usb_libusb.c sha256.h fastboot_proto.h usb_transport.h
+linux-libusb: $(CORE_SRCS) $(CLI_SRC) usb_libusb.c sha256.h sha512.h fastboot_proto.h usb_transport.h
 	$(CC) $(CFLAGS) -I. -o $(BIN) $(CORE_SRCS) $(CLI_SRC) usb_libusb.c \
 		$$(pkg-config --cflags libusb-1.0 2>/dev/null || true) \
 		$$(pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)

@@ -15,8 +15,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 /* ---- Generic usb_transport dispatch helpers ---- */
@@ -68,6 +71,7 @@ void fb_session_init(fb_session_t *s, usb_transport_t *usb, fb_mode_t mode) {
     s->timeout_ms = R5_USB_DEFAULT_TIMEOUT_MS;
     s->log_out = stdout;
     s->err_out = stderr;
+    s->min_free_margin = FB_UPLOAD_MIN_FREE_MARGIN;
 }
 
 void fb_session_set_capture(fb_session_t *s, char *buf, size_t cap) {
@@ -194,6 +198,91 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
             return -1;
         }
         done += (size_t)w;
+    }
+    return 0;
+}
+
+static int extract_parent_dir(const char *path, char *dir_buf, size_t dir_cap) {
+    if (path == NULL || path[0] == '\0' || dir_buf == NULL || dir_cap < 2U) {
+        return -1;
+    }
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL) {
+        dir_buf[0] = '.';
+        dir_buf[1] = '\0';
+        return 0;
+    }
+    if (slash == path) {
+        dir_buf[0] = '/';
+        dir_buf[1] = '\0';
+        return 0;
+    }
+    size_t len = (size_t)(slash - path);
+    if (len >= dir_cap) {
+        return -1;
+    }
+    memcpy(dir_buf, path, len);
+    dir_buf[len] = '\0';
+    return 0;
+}
+
+static int check_upload_free_space(const char *parent_dir, unsigned long total,
+                                   uint64_t margin, FILE *err) {
+    struct statvfs vfs;
+    if (statvfs(parent_dir, &vfs) != 0) {
+        fprintf(err, "statvfs failed for %s: %s\n", parent_dir, strerror(errno));
+        return -1;
+    }
+    uint64_t unit = (vfs.f_frsize > 0UL) ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
+    if (unit == 0ULL) {
+        fprintf(err, "Invalid filesystem block size for %s\n", parent_dir);
+        return -1;
+    }
+    uint64_t blocks = (uint64_t)vfs.f_bavail;
+    uint64_t avail = (blocks > UINT64_MAX / unit) ? UINT64_MAX : (blocks * unit);
+    if ((uint64_t)total > UINT64_MAX - margin) {
+        fprintf(err, "Insufficient free space in %s: requested size %lu + margin %llu overflows\n",
+                parent_dir, total, (unsigned long long)margin);
+        return -1;
+    }
+    uint64_t needed = (uint64_t)total + margin;
+    if (avail < needed) {
+        fprintf(err,
+                "Insufficient free space in %s: need %llu bytes (%lu + %llu margin), available %llu bytes\n",
+                parent_dir, (unsigned long long)needed, total,
+                (unsigned long long)margin, (unsigned long long)avail);
+        return -1;
+    }
+    return 0;
+}
+
+static int commit_part_no_overwrite(const char *part_path, const char *dest,
+                                    const char *parent_dir, FILE *err) {
+    if (link(part_path, dest) == 0) {
+        (void)unlink(part_path);
+    } else if (errno == EEXIST) {
+        fprintf(err, "output %s: %s\n", dest, strerror(EEXIST));
+        return -1;
+    } else if (errno == EPERM || errno == EOPNOTSUPP || errno == ENOSYS || errno == EACCES) {
+        /* Fallback for filesystems without hard links (e.g. FAT32): verify non-existence then rename. */
+        struct stat st;
+        if (lstat(dest, &st) == 0) {
+            fprintf(err, "output %s: %s\n", dest, strerror(EEXIST));
+            return -1;
+        }
+        if (rename(part_path, dest) != 0) {
+            fprintf(err, "rename %s -> %s failed: %s\n", part_path, dest, strerror(errno));
+            return -1;
+        }
+    } else {
+        fprintf(err, "link %s -> %s failed: %s\n", part_path, dest, strerror(errno));
+        return -1;
+    }
+
+    int dfd = open(parent_dir, O_RDONLY);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        (void)close(dfd);
     }
     return 0;
 }
@@ -341,6 +430,15 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
 
     unsigned long saved_bytes = 0;
     const char *saved_path = NULL;
+    int has_pending_part = 0;
+    char part_path[4096];
+    char parent_dir[4096];
+    char verified_sha256[SHA256_HEX_LEN];
+    char verified_sha512[SHA512_HEX_LEN];
+    part_path[0] = '\0';
+    parent_dir[0] = '\0';
+    verified_sha256[0] = '\0';
+    verified_sha512[0] = '\0';
     static uint8_t io_buf[FB_CHUNK_SIZE + 1U];
 
     for (int replies = 0; replies < FB_MAX_REPLIES; replies++) {
@@ -348,10 +446,16 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
         int rrc = usb_transport_bulk_read(s->usb, io_buf, 64U, s->timeout_ms, &n);
         if (rrc != USB_OK) {
             fprintf(err, "USB read reply failed: %s\n", usb_transport_strerror(rrc));
+            if (has_pending_part) {
+                (void)unlink(part_path);
+            }
             return -1;
         }
         if (n < 4U) {
             fprintf(err, "Short response %zu\n", n);
+            if (has_pending_part) {
+                (void)unlink(part_path);
+            }
             return -1;
         }
         io_buf[n] = '\0';
@@ -368,14 +472,27 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
                 }
                 s->download_approved = 1;
             }
-            if (saved_path != NULL) {
+            if (has_pending_part && saved_path != NULL) {
+                if (commit_part_no_overwrite(part_path, saved_path, parent_dir, err) != 0) {
+                    (void)unlink(part_path);
+                    return -1;
+                }
+                has_pending_part = 0;
+                s->last_upload_bytes = saved_bytes;
+                memcpy(s->last_upload_sha256, verified_sha256, SHA256_HEX_LEN);
+                memcpy(s->last_upload_sha512, verified_sha512, SHA512_HEX_LEN);
                 fprintf(out, "SAVED %lu bytes %s\n", saved_bytes, saved_path);
+                fprintf(out, "VERIFIED_DUAL_HASH path=%s bytes=%lu sha256=%s sha512=%s readback=ok\n",
+                        saved_path, saved_bytes, verified_sha256, verified_sha512);
                 fflush(out);
             }
             return 0;
         }
 
         if (memcmp(io_buf, "FAIL", 4) == 0) {
+            if (has_pending_part) {
+                (void)unlink(part_path);
+            }
             return -1;
         }
 
@@ -416,11 +533,35 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
                 return -1;
             }
             const char *dest = arg + 7;
-            int fd = open(dest, O_WRONLY | O_CREAT | O_EXCL, 0600);
-            if (fd < 0) {
-                fprintf(err, "output %s: %s\n", dest, strerror(errno));
+            struct stat existing_st;
+            if (lstat(dest, &existing_st) == 0) {
+                fprintf(err, "output %s: %s\n", dest, strerror(EEXIST));
                 return -1;
             }
+            if (extract_parent_dir(dest, parent_dir, sizeof(parent_dir)) != 0) {
+                fprintf(err, "Invalid output path: %s\n", dest);
+                return -1;
+            }
+            if (check_upload_free_space(parent_dir, total, s->min_free_margin, err) != 0) {
+                return -1;
+            }
+            int pn = snprintf(part_path, sizeof(part_path), "%s.part.%ld", dest, (long)getpid());
+            if (pn < 0 || (size_t)pn >= sizeof(part_path)) {
+                fprintf(err, "Output path too long: %s\n", dest);
+                return -1;
+            }
+
+            int fd = open(part_path, O_RDWR | O_CREAT | O_EXCL, 0600);
+            if (fd < 0) {
+                fprintf(err, "output %s: %s\n", part_path, strerror(errno));
+                return -1;
+            }
+
+            sha256_ctx_t wire256;
+            sha512_ctx_t wire512;
+            sha256_init(&wire256);
+            sha512_init(&wire512);
+
             unsigned long done = 0;
             unsigned long next_progress = FB_PROGRESS_INTERVAL;
             while (done < total) {
@@ -432,12 +573,16 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
                 int urc = usb_transport_bulk_read(s->usb, io_buf, want, s->timeout_ms, &got);
                 if (urc != USB_OK || got == 0U || got > want) {
                     fprintf(err, "Upload bulk read failed: %s\n", usb_transport_strerror(urc));
-                    close(fd);
+                    (void)close(fd);
+                    (void)unlink(part_path);
                     return -1;
                 }
+                sha256_update(&wire256, io_buf, got);
+                sha512_update(&wire512, io_buf, got);
                 if (write_all_fd(fd, io_buf, got) != 0) {
-                    fprintf(err, "Write failed for %s: %s\n", dest, strerror(errno));
-                    close(fd);
+                    fprintf(err, "Write failed for %s: %s\n", part_path, strerror(errno));
+                    (void)close(fd);
+                    (void)unlink(part_path);
                     return -1;
                 }
                 done += (unsigned long)got;
@@ -447,25 +592,102 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
                     next_progress += FB_PROGRESS_INTERVAL;
                 }
             }
+
+            uint8_t wire_dig256[SHA256_DIGEST_LEN];
+            uint8_t wire_dig512[SHA512_DIGEST_LEN];
+            sha256_final(&wire256, wire_dig256);
+            sha512_final(&wire512, wire_dig512);
+
             if (fsync(fd) != 0) {
-                fprintf(err, "fsync failed for %s: %s\n", dest, strerror(errno));
-                close(fd);
+                fprintf(err, "fsync failed for %s: %s\n", part_path, strerror(errno));
+                (void)close(fd);
+                (void)unlink(part_path);
                 return -1;
             }
+#ifdef POSIX_FADV_DONTNEED
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            if (lseek(fd, 0, SEEK_SET) != 0) {
+                fprintf(err, "lseek failed for readback verification on %s: %s\n",
+                        part_path, strerror(errno));
+                (void)close(fd);
+                (void)unlink(part_path);
+                return -1;
+            }
+
+            sha256_ctx_t disk256;
+            sha512_ctx_t disk512;
+            sha256_init(&disk256);
+            sha512_init(&disk512);
+
+            unsigned long rb_done = 0;
+            for (;;) {
+                ssize_t r = read(fd, io_buf, FB_CHUNK_SIZE);
+                if (r < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    fprintf(err, "Readback failed for %s: %s\n", part_path, strerror(errno));
+                    (void)close(fd);
+                    (void)unlink(part_path);
+                    return -1;
+                }
+                if (r == 0) {
+                    break;
+                }
+                sha256_update(&disk256, io_buf, (size_t)r);
+                sha512_update(&disk512, io_buf, (size_t)r);
+                rb_done += (unsigned long)r;
+            }
+
             if (close(fd) != 0) {
-                fprintf(err, "close failed for %s: %s\n", dest, strerror(errno));
+                fprintf(err, "close failed for %s: %s\n", part_path, strerror(errno));
+                (void)unlink(part_path);
                 return -1;
             }
+
+            uint8_t disk_dig256[SHA256_DIGEST_LEN];
+            uint8_t disk_dig512[SHA512_DIGEST_LEN];
+            sha256_final(&disk256, disk_dig256);
+            sha512_final(&disk512, disk_dig512);
+
+            if (rb_done != total ||
+                memcmp(wire_dig256, disk_dig256, SHA256_DIGEST_LEN) != 0 ||
+                memcmp(wire_dig512, disk_dig512, SHA512_DIGEST_LEN) != 0) {
+                char w256[SHA256_HEX_LEN], d256[SHA256_HEX_LEN];
+                char w512[SHA512_HEX_LEN], d512[SHA512_HEX_LEN];
+                sha256_to_hex(wire_dig256, w256);
+                sha256_to_hex(disk_dig256, d256);
+                sha512_to_hex(wire_dig512, w512);
+                sha512_to_hex(disk_dig512, d512);
+                fprintf(err,
+                        "STORAGE CORRUPTION: readback dual-hash mismatch for %s "
+                        "(expected_bytes=%lu readback_bytes=%lu wire_sha256=%s disk_sha256=%s "
+                        "wire_sha512=%s disk_sha512=%s)\n",
+                        dest, total, rb_done, w256, d256, w512, d512);
+                (void)unlink(part_path);
+                return -1;
+            }
+
+            sha256_to_hex(disk_dig256, verified_sha256);
+            sha512_to_hex(disk_dig512, verified_sha512);
             saved_bytes = done;
             saved_path = dest;
+            has_pending_part = 1;
             continue;
         }
 
         fprintf(err, "Unexpected response\n");
+        if (has_pending_part) {
+            (void)unlink(part_path);
+        }
         return -1;
     }
 
     fprintf(err, "Exceeded max reply count (%d)\n", FB_MAX_REPLIES);
+    if (has_pending_part) {
+        (void)unlink(part_path);
+    }
     return -1;
 }
 
