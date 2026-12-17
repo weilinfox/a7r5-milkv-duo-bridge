@@ -145,6 +145,7 @@ def is_fastboot_command_allowed(arg: str, write_slots: bool = False) -> bool:
                 "oem cetus dumpnor",
                 "oem darwin",
                 "oem dumpbrom",
+                "oem dumpkey",
                 "reboot",
             )
             or (arg.startswith("oem cetus dumpnor:") and len(arg) > 18)
@@ -161,6 +162,7 @@ def is_fastboot_command_allowed(arg: str, write_slots: bool = False) -> bool:
             "oem partition dump nflasha 0 0x80",
             "oem partition dump nflasha 0xc000 0xa000",
             "oem dumpbrom",
+            "oem dumpkey",
             "flash:nflasha2",
             "reboot",
         )
@@ -783,6 +785,8 @@ def cmd_backup(args: argparse.Namespace) -> int:
         # 4. Read-only dumps
         pt_file = run_dir / "sdm2_partition_table.raw.bin"
         brom_file = run_dir / "ap_bootrom.bin"
+        xts_key_bin = run_dir / "emmc_xts_key.bin"
+        xts_key_hex = run_dir / "emmc_xts_key.hex"
         logical_file = run_dir / "nflasha2.logical.img"
         raw_file = run_dir / "nflasha2.raw.img"
 
@@ -795,6 +799,8 @@ def cmd_backup(args: argparse.Namespace) -> int:
                 f"upload:{pt_file}",
                 "oem dumpbrom",
                 f"upload:{brom_file}",
+                "oem dumpkey",
+                f"upload:{xts_key_bin}",
                 "oem partition dump nflasha2",
                 f"upload:{logical_file}",
                 NFLASHA2_RAW_DUMP_CMD,
@@ -803,11 +809,17 @@ def cmd_backup(args: argparse.Namespace) -> int:
             timeout_ms=cfg["usb_transfer_timeout_ms"],
         )
 
+        key_bytes = xts_key_bin.read_bytes()
+        require(len(key_bytes) == 64, f"Unexpected emmc_xts_key.bin size: {len(key_bytes)}")
+        xts_key_hex.write_text(f"{key_bytes[:32].hex()}\n{key_bytes[32:].hex()}\n", encoding="utf-8")
+
         sha256_lines: list[str] = []
         sha512_lines: list[str] = []
         for label, fpath in (
             ("sdm2_partition_table", pt_file),
             ("ap_bootrom", brom_file),
+            ("emmc_xts_key_bin", xts_key_bin),
+            ("emmc_xts_key_hex", xts_key_hex),
             ("nflasha2_logical", logical_file),
             ("nflasha2_raw", raw_file),
         ):
@@ -1021,6 +1033,7 @@ def cmd_selfcheck(_args: argparse.Namespace) -> int:
     # 1. Command allowlist checks
     require(is_fastboot_command_allowed("getvar:version"), "readonly getvar failed")
     require(is_fastboot_command_allowed("oem darwin"), "readonly oem darwin failed")
+    require(is_fastboot_command_allowed("oem dumpkey"), "readonly oem dumpkey failed")
     require(is_fastboot_command_allowed("oem partition dump nflasha2"), "readonly dump failed")
     require(is_fastboot_command_allowed("upload:/tmp/a.bin"), "readonly upload failed")
     require(is_fastboot_command_allowed("reboot"), "readonly reboot failed")

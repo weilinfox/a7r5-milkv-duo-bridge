@@ -41,6 +41,7 @@ int      r5_mmc_read_sectors(uint32_t lba, void *dst, uint32_t count);
 void     r5_spacc_load_key(const uint8_t key[64]);
 int      r5_spacc_xts_sector(void *dst, const void *src, uint32_t lba, int encrypt);
 int      r5_crypto_ensure_user_key(void);
+int      r5_crypto_get_user_key(uint8_t out_key[64]);
 void     r5_crypto_reset_cache(void);
 
 /* usb_dwc3.c */

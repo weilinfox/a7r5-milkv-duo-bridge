@@ -22,7 +22,15 @@
 
 static uint8_t g_resp_buf[FB_RESP_MAX] R5_DMA_BUF;
 static uint8_t g_part_sec[512]         R5_DMA_BUF;
+static uint8_t g_key_stage[64]         R5_DMA_BUF;
 static uint8_t g_stream_buf[FB_STREAM_BYTES] R5_DMA_BUF;
+
+static void wipe_key_stage(void)
+{
+    for (uint32_t i = 0; i < sizeof(g_key_stage); i++) {
+        g_key_stage[i] = 0u;
+    }
+}
 
 enum stage_kind {
     STAGE_NONE = 0,
@@ -351,10 +359,12 @@ static void cmd_upload(void)
             }
             if (r5_usb_bulk_send(g_stream_buf, chunk) != 0) {
                 g_stage_kind = STAGE_NONE;
+                wipe_key_stage();
                 return;
             }
             done += chunk;
         }
+        wipe_key_stage();
     } else {
         uint32_t total_sec = g_stage_bytes / 512u;
         uint32_t sec_done = 0u;
@@ -402,6 +412,7 @@ void r5_fastboot_on_reset(void)
 {
     g_stage_kind = STAGE_NONE;
     g_stage_bytes = 0u;
+    wipe_key_stage();
 }
 
 void r5_fastboot_on_command(const uint8_t *raw, uint32_t len)
@@ -441,7 +452,7 @@ void r5_fastboot_on_command(const uint8_t *raw, uint32_t len)
     }
 
     if (st_eq(cmd, "oem help")) {
-        fb_info("help | darwin | cetus | dumpbrom | partition | partition dump");
+        fb_info("help | darwin | cetus | dumpbrom | dumpkey | partition | partition dump");
         fb_okay("");
         return;
     }
@@ -461,6 +472,19 @@ void r5_fastboot_on_command(const uint8_t *raw, uint32_t len)
         g_stage_kind = STAGE_MEM;
         g_stage_mem_addr = R5_BOOTROM_BASE;
         g_stage_bytes = R5_BOOTROM_SIZE;
+        fb_okay("");
+        return;
+    }
+
+    if (st_eq(cmd, "oem dumpkey")) {
+        if (r5_crypto_get_user_key(g_key_stage) != 0) {
+            wipe_key_stage();
+            fb_fail("runtime xts key derivation failed");
+            return;
+        }
+        g_stage_kind = STAGE_MEM;
+        g_stage_mem_addr = (uint64_t)(uintptr_t)g_key_stage;
+        g_stage_bytes = 64u;
         fb_okay("");
         return;
     }

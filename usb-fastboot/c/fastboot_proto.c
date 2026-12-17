@@ -157,6 +157,7 @@ int fb_command_allowed(fb_mode_t mode, const char *arg) {
                (strncmp(arg, "oem cetus dumpnor:", 18) == 0 && arg[18] != '\0') ||
                strcmp(arg, "oem darwin") == 0 ||
                strcmp(arg, "oem dumpbrom") == 0 ||
+               strcmp(arg, "oem dumpkey") == 0 ||
                strncmp(arg, "oem partition dump nflasha", 26) == 0 ||
                (strncmp(arg, "upload:", 7) == 0 && arg[7] != '\0') ||
                strcmp(arg, "reboot") == 0;
@@ -170,6 +171,7 @@ int fb_command_allowed(fb_mode_t mode, const char *arg) {
                strcmp(arg, "oem partition dump nflasha 0 0x80") == 0 ||
                strcmp(arg, "oem partition dump nflasha 0xc000 0xa000") == 0 ||
                strcmp(arg, "oem dumpbrom") == 0 ||
+               strcmp(arg, "oem dumpkey") == 0 ||
                (strncmp(arg, "upload:", 7) == 0 && arg[7] != '\0') ||
                (strncmp(arg, "download:", 9) == 0 && arg[9] != '\0') ||
                strcmp(arg, "flash:nflasha2") == 0 ||

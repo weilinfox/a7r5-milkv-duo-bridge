@@ -72,6 +72,7 @@ LOCK_FILE="/var/run/r5-duo/runner.lock"
 
 REBOOT_CAMERA_AFTER_BACKUP="1"
 DUMP_BOOTROM="1"
+DUMP_XTS_KEY="1"
 DUMP_PARTITION="nflasha2"
 AUTO_EXPAND_ROOTFS="1"
 MIN_FREE_KB="65536"
@@ -772,6 +773,9 @@ run_readonly_pure_c_dump() {
         if [ "$DUMP_BOOTROM" = "1" ]; then
             log_msg "[dry-run] step 4: ${R5_FASTBOOT_CLI_BIN} \"oem dumpbrom\" \"upload:${out_dir}/bootrom.bin\" (atomic .part + wire/disk dual-hash SHA-256+SHA-512)"
         fi
+        if [ "$DUMP_XTS_KEY" = "1" ]; then
+            log_msg "[dry-run] step 4b: ${R5_FASTBOOT_CLI_BIN} \"oem dumpkey\" \"upload:${out_dir}/emmc_xts_key.bin\" (+ emmc_xts_key.hex, wire/disk dual-hash SHA-256+SHA-512)"
+        fi
         log_msg "[dry-run] step 5: ${R5_FASTBOOT_CLI_BIN} \"oem partition dump ${DUMP_PARTITION}\" \"upload:${out_dir}/${DUMP_PARTITION}.bin\" (atomic .part + wire/disk dual-hash SHA-256+SHA-512)"
         log_msg "[dry-run] step 6: write verified dual-hash manifests ${out_dir}/SHA256SUMS.txt and ${out_dir}/SHA512SUMS.txt"
         if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
@@ -852,6 +856,37 @@ run_readonly_pure_c_dump() {
         append_verified_dual_hash_from_log "${out_dir}/dump_bootrom.log" "bootrom.bin" "$sha256_tmp" "$sha512_tmp" || return 5
     else
         log_msg "Step 4/6: Skipping BootROM dump (DUMP_BOOTROM=${DUMP_BOOTROM})"
+    fi
+
+    # Step 4b: Save runtime-derived 64-byte eMMC AES-256-XTS key alongside backup files
+    if [ "$DUMP_XTS_KEY" = "1" ]; then
+        log_msg "Step 4b/6: Saving runtime-derived eMMC AES-256-XTS key -> ${out_dir}/emmc_xts_key.bin"
+        cli_rc=0
+        # shellcheck disable=SC2086
+        "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem dumpkey" "upload:${out_dir}/emmc_xts_key.bin" > "${out_dir}/dump_xts_key.log" 2>&1 || cli_rc=$?
+        if [ "$cli_rc" -ne 0 ]; then
+            capture_last_err_line "${out_dir}/dump_xts_key.log"
+            if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+                "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+            fi
+            [ "$cli_rc" -eq 7 ] && return 4
+            return 5
+        fi
+        key_sz="$(wc -c < "${out_dir}/emmc_xts_key.bin" 2>/dev/null | tr -d ' ' || printf '0')"
+        if [ "$key_sz" != "64" ]; then
+            LAST_DUMP_ERR="Unexpected emmc_xts_key.bin size (${key_sz}, expected 64)"
+            log_msg "ERROR: ${LAST_DUMP_ERR}"
+            return 5
+        fi
+        append_verified_dual_hash_from_log "${out_dir}/dump_xts_key.log" "emmc_xts_key.bin" "$sha256_tmp" "$sha512_tmp" || return 5
+        if command -v od >/dev/null 2>&1; then
+            k1="$(od -An -tx1 -N32 "${out_dir}/emmc_xts_key.bin" 2>/dev/null | tr -d ' \t\r\n')"
+            k2="$(od -An -tx1 -j32 -N32 "${out_dir}/emmc_xts_key.bin" 2>/dev/null | tr -d ' \t\r\n')"
+            if [ "${#k1}" -eq 64 ] && [ "${#k2}" -eq 64 ]; then
+                printf '%s\n%s\n' "$k1" "$k2" > "${out_dir}/emmc_xts_key.hex" || return 5
+                append_text_file_dual_hash "$out_dir" "emmc_xts_key.hex" "$sha256_tmp" "$sha512_tmp" || return 5
+            fi
+        fi
     fi
 
     # Step 5: Dump primary partition (atomic .part + wire-vs-disk SHA-256 & SHA-512 readback inside r5_fastboot_cli)

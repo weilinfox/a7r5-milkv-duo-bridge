@@ -228,6 +228,7 @@ static void test_readonly_allowlist(void) {
     ASSERT_EQ_INT(fb_command_allowed(FB_MODE_READONLY, "oem cetus"), 1);
     ASSERT_EQ_INT(fb_command_allowed(FB_MODE_READONLY, "oem darwin"), 1);
     ASSERT_EQ_INT(fb_command_allowed(FB_MODE_READONLY, "oem dumpbrom"), 1);
+    ASSERT_EQ_INT(fb_command_allowed(FB_MODE_READONLY, "oem dumpkey"), 1);
     ASSERT_EQ_INT(fb_command_allowed(FB_MODE_READONLY, "oem partition dump nflasha2"), 1);
     ASSERT_EQ_INT(fb_command_allowed(FB_MODE_READONLY, "oem partition dump nflasha 0 0x80"), 1);
     ASSERT_EQ_INT(fb_command_allowed(FB_MODE_READONLY, "oem partition dump nflasha 0xc000 0xa000"), 1);

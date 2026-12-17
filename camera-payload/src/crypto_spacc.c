@@ -193,3 +193,18 @@ int r5_crypto_ensure_user_key(void)
     g_user_key_valid = 1;
     return 0;
 }
+
+int r5_crypto_get_user_key(uint8_t out_key[64])
+{
+    if (out_key == NULL) {
+        return -1;
+    }
+    int rc = r5_crypto_ensure_user_key();
+    if (rc != 0) {
+        return rc;
+    }
+    for (uint32_t i = 0; i < 64u; i++) {
+        out_key[i] = g_user_key[i];
+    }
+    return 0;
+}

@@ -32,6 +32,7 @@ backup_manifest.json
 SHA256SUMS.txt
 SHA512SUMS.txt
 LAST_STATUS.txt
+emmc_xts_key.hex
 *.part.*
 backups/
 *.log

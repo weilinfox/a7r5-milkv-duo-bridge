@@ -126,13 +126,15 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
 ├── fastboot.bin             # User-supplied Sony A7R V RAM payload (NEVER bundled)
 ├── LAST_STATUS.txt          # Flat summary of most recent run (STATE, LED, FREE_MIB, BACKUP_DIR)
 ├── backups/
-│   └── 20261207-150000/     # Timestamped read-only backup folder
+│   └── seq_0001_YYYYMMDD-HHMMSS/ # Collision-free read-only backup folder
 │       ├── darwin.txt
 │       ├── partitions.txt
 │       ├── bootrom.bin
+│       ├── emmc_xts_key.bin  # Runtime-derived 64-byte eMMC AES-256-XTS key (raw)
+│       ├── emmc_xts_key.hex  # Runtime-derived eMMC AES-256-XTS key (key1/key2 hex)
 │       ├── nflasha2.bin
-│       ├── SHA256SUMS.txt   # Verified SHA-256 manifest (wire == cold disk readback)
-│       └── SHA512SUMS.txt   # Verified SHA-512 manifest (wire == cold disk readback)
+│       ├── SHA256SUMS.txt    # Verified SHA-256 manifest (wire == cold disk readback)
+│       └── SHA512SUMS.txt    # Verified SHA-512 manifest (wire == cold disk readback)
 └── logs/
     ├── latest.log           # Symlink to most recent run log
     └── r5-duo-*.log         # Timestamped orchestrator logs
