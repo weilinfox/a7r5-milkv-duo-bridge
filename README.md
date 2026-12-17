@@ -5,7 +5,7 @@
 > **安全原则**
 > 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
 > 2. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
-> 3. **载荷自备**：本仓库不包含原厂固件、BootROM 或相机侧 `fastboot.bin`（用户需自行放入 `/mnt/sd/r5-duo/fastboot.bin` 或 FAT32 `/boot/r5-duo/fastboot.bin`；支持在 `r5-duo.conf` 中可选配置 `PAYLOAD_SHA256` 校验和与 32 位 BootROM 解锁码 `UNLOCK_CODE`，且自动兼容 Windows CRLF 换行）。
+> 3. **完整内置且合规的相机载荷**：`camera-payload/`（独立 `GPL-2.0-only` 目录，无硬编码索尼密钥、无原厂固件）可由本仓库直接编译产出 `fastboot.bin`，运行时在相机内存动态推导 eMMC 解密密钥，并随 `install-to-duo.sh` 一键部署到 Milk-V Duo；如在配置中设置了 `PAYLOAD_SHA256` 或 `UNLOCK_CODE`，启动前会自动校验（兼容 Windows CRLF 换行）。
 
 ---
 
@@ -21,12 +21,17 @@ milkv-duo-r5-bridge/
 │   ├── linux/                      # Milk-V Duo Linux 侧 C 源码（duo_uart_boot）
 │   ├── rtos-c906/                  # Milk-V Duo C906 实时小核（700 MHz）精确时序模块
 │   └── tests/test_uart_protocol.c  # 主机单元测试（4,338 项断言）
-├── usb-fastboot/                   # Linux USB Fastboot 主机工具与脱机工作流
+├── usb-fastboot/                   # Linux USB Fastboot 主机工具与脱机工作流（MIT）
 │   ├── README.md                   # 零依赖 usbdevfs / libusb-1.0 与安全模式说明
 │   ├── c/                          # r5_fastboot_cli（零外部依赖 usbdevfs + statvfs 空间保护 + 内置 SHA-256/SHA-512 冷重读双哈希）
 │   ├── python/                     # r5_duo_workflow.py（可选 Python 工作流，默认使用纯 C 后端）
 │   └── tests/test_fastboot_proto.c # Fastboot 协议、空间保护、双哈希与看门狗主机单元测试
-└── system/                         # Milk-V Duo Buildroot 系统配置、USB Host 与开机自启动
+├── camera-payload/                 # 相机侧 AArch64 裸机只读 Fastboot RAM 载荷源码（独立 GPL-2.0-only，0 硬编码密钥）
+│   ├── LICENSE                     # GPL-2.0-only 独立许可声明
+│   ├── Makefile                    # 一键编译 camera-payload/build/fastboot.bin（支持 zig cc 与 aarch64-linux-gnu-gcc）
+│   ├── src/                        # CXD90057 (Mira) DWC3 USB、Arasan SDHCI、动态密钥 SPACC、Darwin SIO、Fastboot 服务端
+│   └── cetus/                      # CXD90058 (Cetus) 协处理器 SPI/UART 代理
+└── system/                         # Milk-V Duo Buildroot 系统配置、USB Host 与开机自启动（MIT）
     ├── README.md                   # 系统部署、LED 状态码、TF 卡目录布局与排障手册
     ├── bin/                        # duo-pinmux-setup.sh / duo-usb-host.sh / duo-led.sh / duo-expand-rootfs.sh / r5-duo-runner.sh
     ├── init/                       # r5-duo.conf / auto.sh (/mnt/system/auto.sh) / S99z-r5-duo-bridge
@@ -83,32 +88,36 @@ make check
 该命令依次完成：
 1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
 2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
-3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 60 项 `--dry-run`、CRLF 配置解析及安全负向测试。
+3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 60 项 `--dry-run`、CRLF 配置解析及安全负向测试；
+4. 编译并校验相机侧 AArch64 裸机载荷 `camera-payload/build/fastboot.bin`（入口 `0xFE020000`、体积 `<= 64 KiB`、内置 Mira/Cetus 标志）。
 
-### 2. 为 Milk-V Duo 交叉编译静态 RISC-V 二进制
-- **Linux（Milk-V 官方工具链）**：
+### 2. 为 Milk-V Duo 与相机交叉编译全部产物
+- **Linux（Milk-V 官方工具链 + `aarch64-linux-gnu-gcc`）**：
   ```sh
   make build-duo CROSS_COMPILE=riscv64-unknown-linux-musl- STATIC=1
+  make build-fastboot
   ```
-- **macOS / Linux（使用 `zig cc`）**：
+- **macOS / Linux（使用 `zig cc`，零额外工具链）**：
   ```sh
   make -C uart-boot/linux clean all CC="zig cc -target riscv64-linux-musl" LDFLAGS="-pthread -static -s"
   make -C usb-fastboot/c clean linux CC="zig cc -target riscv64-linux-musl" LDFLAGS="-static -s"
+  make build-fastboot
   ```
-编译产物零外部动态库依赖（直接使用 Linux 内核 `usbdevfs` 与内置 SHA-256）：
-- `uart-boot/linux/duo_uart_boot`
-- `usb-fastboot/c/r5_fastboot_cli`
+编译产物全部零外部动态库依赖：
+- `uart-boot/linux/duo_uart_boot`（Milk-V Duo RISC-V 静态二进制）
+- `usb-fastboot/c/r5_fastboot_cli`（Milk-V Duo RISC-V 静态二进制）
+- `camera-payload/build/fastboot.bin`（相机侧 AArch64 裸机只读 Fastboot RAM 载荷）
 
-### 3. 一键部署到 Milk-V Duo
-通过默认 USB-NCM / RNDIS SSH（`192.168.42.1`）或直接写入挂载的 TF 卡目录：
+### 3. 一键部署到 Milk-V Duo（含 `fastboot.bin`）
+通过默认 USB-NCM / RNDIS SSH（`192.168.42.1`）或直接写入挂载的 TF 卡目录，`install-to-duo.sh` 会自动携带 `camera-payload/build/fastboot.bin` 一并部署到 `/mnt/sd/r5-duo/fastboot.bin`（及 `/boot/r5-duo/fastboot.bin`）：
 ```sh
-# 方式 A：通过单次 SSH 部署到运行中的 Milk-V Duo
+# 方式 A：通过单次 SSH 完整部署到运行中的 Milk-V Duo
 sh system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries
 
 # 方式 B：离线写入本地挂载的 Milk-V Duo rootfs / boot 分区
 sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path/to/boot --require-binaries
 ```
-随后将自备的 `fastboot.bin` 放入 Milk-V Duo TF 卡的 `/mnt/sd/r5-duo/fastboot.bin`（或 FAT32 `/boot/r5-duo/fastboot.bin`）。如需启用 32 位 BootROM 解锁码或外接带 10 kΩ 上拉的 `GP7/SW1` 模式按键，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `UNLOCK_CODE="0x..."` 或 `ENABLE_MODE_BUTTON="1"`（裸板默认 `ENABLE_MODE_BUTTON="0"`，避免 `GP7` 内部下拉误入桥接模式）。完成硬件安全检查后再连接相机上电。
+如需启用 32 位 BootROM 解锁码或外接带 10 kΩ 上拉的 `GP7/SW1` 模式按键，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `UNLOCK_CODE="0x..."` 或 `ENABLE_MODE_BUTTON="1"`（裸板默认 `ENABLE_MODE_BUTTON="0"`，避免 `GP7` 内部下拉误入桥接模式）。部署完成后直接断电重启（不插 Multi 线即可看到 **1 Hz 慢闪待机**），完成硬件安全检查后再连接相机。
 
 ---
 
@@ -149,6 +158,6 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 ## 许可证（License）
 
-- 本仓库原创源码与脚本依据根目录 [LICENSE](LICENSE) 采用 **MIT License** 开源。
-- 上述派生与协议参考模块的原始版权声明及许可全文保留于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- 本仓库不包含也不重新授权任何相机厂商固件、BootROM 转储、RAM 载荷（`fastboot.bin`）或加密密钥。
+- 本仓库 Milk-V Duo 主机侧代码与系统脚本（`uart-boot/`、`usb-fastboot/`、`system/`）依据根目录 [LICENSE](LICENSE) 采用 **MIT License** 开源。
+- 本仓库相机侧独立裸机 AArch64 载荷（`camera-payload/`）依据 [camera-payload/LICENSE](camera-payload/LICENSE) 采用 **GPL-2.0-only** 开源，仅通过标准 UART/USB Fastboot 协议与 Milk-V Duo 通信，不含任何索尼原厂固件或硬编码密钥。
+- 上述派生与协议参考模块的原始版权声明及许可边界保留于 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

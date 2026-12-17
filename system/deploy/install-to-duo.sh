@@ -28,6 +28,8 @@ BOOT_DIR=""
 FORCE_CONF=0
 DISABLE_BLINK=1
 REQUIRE_BINARIES=0
+PAYLOAD_BIN=""
+SKIP_PAYLOAD=0
 
 usage() {
     cat <<'EOF'
@@ -43,7 +45,9 @@ Options:
   --repo-root DIR      Override project root directory
   --force-conf         Overwrite existing /etc/r5-duo.conf on target
   --keep-blink         Do not disable /mnt/system/blink.sh on target
-  --require-binaries   Fail if duo_uart_boot or r5_fastboot_cli are not built yet
+  --payload FILE       Deploy explicit fastboot.bin payload (default: auto-detect camera-payload/build/fastboot.bin)
+  --no-payload         Skip deploying fastboot.bin to /mnt/sd/r5-duo/fastboot.bin
+  --require-binaries   Fail if duo_uart_boot, r5_fastboot_cli, or fastboot.bin are not built yet
   --dry-run            Show planned deployment actions without modifying target
   -h, --help           Show this help message
 EOF
@@ -141,6 +145,10 @@ deploy_local_rootfs() {
         run_cmd cp "$FASTBOOT_CLI_BIN" "${ROOTFS_DIR}/opt/r5-duo/bin/r5_fastboot_cli"
         run_cmd chmod 755 "${ROOTFS_DIR}/opt/r5-duo/bin/r5_fastboot_cli"
     fi
+    if [ -n "$PAYLOAD_BIN" ]; then
+        run_cmd cp "$PAYLOAD_BIN" "${ROOTFS_DIR}/mnt/sd/r5-duo/fastboot.bin"
+        run_cmd chmod 644 "${ROOTFS_DIR}/mnt/sd/r5-duo/fastboot.bin"
+    fi
 
     # Optional Python workflow scripts & config template
     if [ -d "${REPO_ROOT}/usb-fastboot/python" ]; then
@@ -193,6 +201,9 @@ deploy_local_rootfs() {
         log_msg "Preparing TF card FAT32 r5-duo directory in --boot-dir: ${BOOT_DIR}"
         run_cmd mkdir -p "${BOOT_DIR}/r5-duo"
         run_cmd cp "${SYSTEM_DIR}/init/r5-duo.conf" "${BOOT_DIR}/r5-duo/r5-duo.conf.example"
+        if [ -n "$PAYLOAD_BIN" ]; then
+            run_cmd cp "$PAYLOAD_BIN" "${BOOT_DIR}/r5-duo/fastboot.bin"
+        fi
     fi
 
     log_msg "Local rootfs deployment complete."
@@ -225,6 +236,9 @@ deploy_ssh() {
         remote_cmd="${remote_cmd}; if [ ! -f /etc/r5-duo.conf ]; then cp /etc/r5-duo.conf.example /etc/r5-duo.conf; fi"
     fi
     remote_cmd="${remote_cmd}; if [ -d /boot ] && [ -w /boot ]; then mkdir -p /boot/r5-duo && cp /etc/r5-duo.conf.example /boot/r5-duo/r5-duo.conf.example || true; fi"
+    if [ -n "$PAYLOAD_BIN" ]; then
+        remote_cmd="${remote_cmd}; if [ -d /boot ] && [ -w /boot ] && [ -f /mnt/sd/r5-duo/fastboot.bin ]; then mkdir -p /boot/r5-duo && cp /mnt/sd/r5-duo/fastboot.bin /boot/r5-duo/fastboot.bin || true; fi"
+    fi
     remote_cmd="${remote_cmd}; chown -R 0:0 /opt/r5-duo /etc/r5-duo.conf /etc/r5-duo.conf.example /etc/init.d/S99z-r5-duo-bridge /mnt/system/auto.sh"
     remote_cmd="${remote_cmd}; chmod 755 /opt/r5-duo/bin/* /etc/init.d/S99z-r5-duo-bridge /mnt/system/auto.sh"
     remote_cmd="${remote_cmd}; chmod 644 /etc/r5-duo.conf /etc/r5-duo.conf.example"
@@ -247,7 +261,8 @@ deploy_ssh() {
         "${stage_dir}/opt/r5-duo/bin" \
         "${stage_dir}/opt/r5-duo/python" \
         "${stage_dir}/etc/init.d" \
-        "${stage_dir}/mnt/system"
+        "${stage_dir}/mnt/system" \
+        "${stage_dir}/mnt/sd/r5-duo"
 
     for s in duo-pinmux-setup.sh duo-usb-host.sh duo-led.sh duo-expand-rootfs.sh r5-duo-runner.sh; do
         cp "${SYSTEM_DIR}/bin/${s}" "${stage_dir}/opt/r5-duo/bin/${s}"
@@ -261,6 +276,10 @@ deploy_ssh() {
     if [ -n "$FASTBOOT_CLI_BIN" ]; then
         cp "$FASTBOOT_CLI_BIN" "${stage_dir}/opt/r5-duo/bin/r5_fastboot_cli"
         chmod 755 "${stage_dir}/opt/r5-duo/bin/r5_fastboot_cli"
+    fi
+    if [ -n "$PAYLOAD_BIN" ]; then
+        cp "$PAYLOAD_BIN" "${stage_dir}/mnt/sd/r5-duo/fastboot.bin"
+        chmod 644 "${stage_dir}/mnt/sd/r5-duo/fastboot.bin"
     fi
 
     if [ -d "${REPO_ROOT}/usb-fastboot/python" ]; then
@@ -283,12 +302,14 @@ deploy_ssh() {
     chmod 755 "${stage_dir}/mnt/system/auto.sh"
 
     tar_file="${stage_dir}/payload.tar"
-    if COPYFILE_DISABLE=1 tar --format=ustar -C "$stage_dir" -cf "$tar_file" \
-        opt/r5-duo etc/r5-duo.conf.example etc/init.d/S99z-r5-duo-bridge mnt/system/auto.sh 2>/dev/null; then
+    set -- opt/r5-duo etc/r5-duo.conf.example etc/init.d/S99z-r5-duo-bridge mnt/system/auto.sh
+    if [ -n "$PAYLOAD_BIN" ]; then
+        set -- "$@" mnt/sd/r5-duo/fastboot.bin
+    fi
+    if COPYFILE_DISABLE=1 tar --format=ustar -C "$stage_dir" -cf "$tar_file" "$@" 2>/dev/null; then
         :
     else
-        COPYFILE_DISABLE=1 tar -C "$stage_dir" -cf "$tar_file" \
-            opt/r5-duo etc/r5-duo.conf.example etc/init.d/S99z-r5-duo-bridge mnt/system/auto.sh
+        COPYFILE_DISABLE=1 tar -C "$stage_dir" -cf "$tar_file" "$@"
     fi
 
     ssh -p "$SSH_PORT" "$TARGET_HOST" "$remote_cmd" < "$tar_file"
@@ -339,6 +360,17 @@ while [ "$#" -gt 0 ]; do
             DISABLE_BLINK=0
             shift
             ;;
+        --payload)
+            [ "$#" -ge 2 ] || { log_msg "ERROR: --payload requires a file path"; exit 2; }
+            PAYLOAD_BIN="$2"
+            SKIP_PAYLOAD=0
+            shift 2
+            ;;
+        --no-payload)
+            PAYLOAD_BIN=""
+            SKIP_PAYLOAD=1
+            shift
+            ;;
         --require-binaries)
             REQUIRE_BINARIES=1
             shift
@@ -386,10 +418,40 @@ else
     fi
 fi
 
+if [ "$SKIP_PAYLOAD" -eq 0 ] && [ -z "$PAYLOAD_BIN" ]; then
+    PAYLOAD_BIN="$(find_binary fastboot.bin \
+        "${REPO_ROOT}/camera-payload/build/fastboot.bin" \
+        "${REPO_ROOT}/build/fastboot.bin" || true)"
+fi
+
+if [ "$SKIP_PAYLOAD" -eq 0 ]; then
+    if [ -n "$PAYLOAD_BIN" ]; then
+        if [ ! -s "$PAYLOAD_BIN" ]; then
+            log_msg "ERROR: fastboot.bin payload is missing or empty: ${PAYLOAD_BIN}"
+            exit 1
+        fi
+        psz="$(wc -c < "$PAYLOAD_BIN" | tr -d ' ')"
+        if [ "$psz" -gt 65536 ]; then
+            log_msg "ERROR: fastboot.bin payload (${psz} bytes) exceeds 64 KiB camera eSRAM!"
+            exit 1
+        fi
+        log_msg "Found camera fastboot.bin payload: ${PAYLOAD_BIN} (${psz} bytes)"
+    else
+        log_msg "WARN: camera-payload/build/fastboot.bin not built yet (run: make build-fastboot)"
+        if [ "$REQUIRE_BINARIES" -eq 1 ]; then
+            exit 1
+        fi
+    fi
+fi
+
 if [ -n "$ROOTFS_DIR" ]; then
     deploy_local_rootfs
 else
     deploy_ssh
 fi
 
-log_msg "NEXT STEP: Copy your own Sony A7R V RAM payload to /mnt/sd/r5-duo/fastboot.bin on the Milk-V Duo TF card (never bundled)."
+if [ -n "$PAYLOAD_BIN" ]; then
+    log_msg "Deployed fastboot.bin to /mnt/sd/r5-duo/fastboot.bin (and /boot/r5-duo/fastboot.bin if writable). Milk-V Duo is ready for standalone standby/backup."
+else
+    log_msg "NEXT STEP: Build and deploy camera payload with 'make build-fastboot' then re-run install-to-duo.sh."
+fi

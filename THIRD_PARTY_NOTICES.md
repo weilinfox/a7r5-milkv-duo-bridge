@@ -1,13 +1,18 @@
 # Third-Party Notices and Attributions
 
-This repository's original source code and scripts are licensed under the MIT
-License (see `LICENSE`). Certain modules incorporate ideas, protocol formats,
-or code derived from third-party open-source projects, whose copyright notices
-and license terms are preserved below.
+This repository uses clean per-directory licensing:
+- Root Milk-V Duo host software (`uart-boot/`, `usb-fastboot/`, `system/`):
+  **MIT License** (see `LICENSE`).
+- Standalone camera-side bare-metal AArch64 RAM payload (`camera-payload/`):
+  **GPL-2.0-only** (see `camera-payload/LICENSE`), running independently on the
+  camera processor and communicating with Milk-V Duo strictly over UART and USB
+  Fastboot protocols.
 
 This repository does **not** bundle, distribute, or relicense any Sony firmware,
-BootROM dumps, RAM payloads (`fastboot.bin`), cryptographic keys, or Milk-V Duo
-vendor SDK binaries.
+BootROM dumps, hardcoded Sony encryption keys, or Milk-V Duo vendor SDK binaries.
+In `camera-payload/src/crypto_spacc.c`, the eMMC AES-256-XTS key is derived
+dynamically at runtime on the camera itself from the camera's mapped BootROM and
+eMMC `boot0` loader rather than stored in source code.
 
 ---
 
@@ -94,6 +99,13 @@ The BK4 backup container structure parsed in
 
 ## 4. Runtime / Build Ecosystem Boundaries
 
+- **Camera-Side Bare-Metal Payload (`camera-payload/`, GPL-2.0-only)**:
+  Implements clean-room CXD90057/CXD90058 hardware bring-up following public
+  Linux kernel device-tree and driver register interfaces (`cxd90057.dtsi`,
+  `usb_ss.dtsi`, `dwc3-of-cxd`, `cxd-phy`, `elpspacc`, `arasan sdhci`,
+  `sdm2_partition_table.h`, `pm_core.c`) and the Android Fastboot USB protocol.
+  Compiles into an independent AArch64 binary (`camera-payload/build/fastboot.bin`)
+  with zero hardcoded Sony keys or firmware.
 - **Linux UAPI Headers** (`<asm/ioctls.h>`, `<asm/termbits.h>`,
   `<linux/usb/ch9.h>`, `<linux/usbdevice_fs.h>`): Included only via standard
   kernel UAPI interfaces covered by the `Linux-syscall-note` exception.

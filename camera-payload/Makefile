@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Bare-metal AArch64 build for Sony A7R V / CXD90057 (Mira) + CXD90058 (Cetus)
+# read-only Fastboot RAM payload (`build/fastboot.bin`).
+#
+# Supports BOTH `zig cc` (macOS / Linux) AND `aarch64-linux-gnu-gcc` (Linux).
+
+BUILD       := build
+TOOLCHAIN   ?= auto
+
+ifeq ($(TOOLCHAIN),auto)
+  ifneq ($(shell command -v zig 2>/dev/null),)
+    ACTIVE_TC := zig
+  else ifneq ($(shell command -v aarch64-linux-gnu-gcc 2>/dev/null),)
+    ACTIVE_TC := gcc
+  else
+    ACTIVE_TC := missing
+  endif
+else
+  ACTIVE_TC := $(TOOLCHAIN)
+endif
+
+ifeq ($(ACTIVE_TC),zig)
+  CC      := ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-local-cache zig cc -target aarch64-freestanding-none
+  OBJCOPY := ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-local-cache zig objcopy
+  ARCH_FLAGS :=
+else
+  CROSS   ?= aarch64-linux-gnu-
+  CC      := $(CROSS)gcc
+  OBJCOPY := $(CROSS)objcopy
+  ARCH_FLAGS := -march=armv8-a -mbranch-protection=none
+endif
+
+CFLAGS := $(ARCH_FLAGS) -mgeneral-regs-only -mstrict-align \
+          -ffreestanding -fno-builtin -fno-stack-protector \
+          -fno-asynchronous-unwind-tables -fno-unwind-tables \
+          -fno-pic -fno-common -ffunction-sections -fdata-sections \
+          -Os -std=gnu11 -Wall -Wextra -Werror -Iinclude
+
+LDFLAGS_BASE := -nostdlib -Wl,--gc-sections -Wl,--build-id=none
+
+CETUS_OBJS := $(BUILD)/cetus_entry.o $(BUILD)/cetus_agent.o
+MIRA_SRCS  := $(sort $(wildcard src/*.c))
+MIRA_OBJS  := $(BUILD)/mira_entry.o $(BUILD)/cetus_blob.o \
+              $(patsubst src/%.c,$(BUILD)/%.o,$(MIRA_SRCS))
+
+.PHONY: all clean check-toolchain verify
+
+all: check-toolchain $(BUILD)/fastboot.bin verify
+
+check-toolchain:
+	@if [ "$(ACTIVE_TC)" = "missing" ]; then \
+		echo "ERROR: Install 'zig' (macOS/Linux) or 'aarch64-linux-gnu-gcc' (Linux) to build camera-payload."; \
+		exit 1; \
+	fi
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/cetus_entry.o: cetus/entry.S | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/cetus_agent.o: cetus/agent.c | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/cetus_agent.elf: $(CETUS_OBJS) cetus/cetus.ld
+	$(CC) -Wl,-T,cetus/cetus.ld $(LDFLAGS_BASE) -o $@ $(CETUS_OBJS)
+
+$(BUILD)/cetus_agent.bin: $(BUILD)/cetus_agent.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
+$(BUILD)/cetus_blob.S: $(BUILD)/cetus_agent.bin
+	@printf '.section .rodata, "a", @progbits\n.balign 8\n.global r5_cetus_agent_start\nr5_cetus_agent_start:\n.incbin "%s"\n.global r5_cetus_agent_end\nr5_cetus_agent_end:\n' "$<" > $@
+
+$(BUILD)/cetus_blob.o: $(BUILD)/cetus_blob.S $(BUILD)/cetus_agent.bin
+	$(CC) -c -o $@ $<
+
+$(BUILD)/mira_entry.o: src/entry.S | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/%.o: src/%.c include/r5_hw.h include/r5_payload.h | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/fastboot.elf: $(MIRA_OBJS) mira.ld
+	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $(MIRA_OBJS)
+
+$(BUILD)/fastboot.bin: $(BUILD)/fastboot.elf
+	$(OBJCOPY) -O binary $< $@
+
+verify: $(BUILD)/fastboot.elf $(BUILD)/fastboot.bin
+	@sig=$$(od -An -tx1 -N4 $(BUILD)/fastboot.elf | tr -d ' \n'); \
+	 mach=$$(od -An -tx1 -j18 -N2 $(BUILD)/fastboot.elf | tr -d ' \n'); \
+	 entry=$$(od -An -tx1 -j24 -N8 $(BUILD)/fastboot.elf | tr -d ' \n'); \
+	 sz=$$(wc -c < $(BUILD)/fastboot.bin | tr -d ' '); \
+	 if [ "$$sig" != "7f454c46" ] || [ "$$mach" != "b700" ] || [ "$$entry" != "000002fe00000000" ]; then \
+		echo "ERROR: Invalid AArch64 ELF header (sig=$$sig mach=$$mach entry=$$entry)"; exit 1; \
+	 fi; \
+	 if [ "$$sz" -le 0 ] || [ "$$sz" -gt 65536 ]; then \
+		echo "ERROR: fastboot.bin ($$sz bytes) exceeds 64 KiB eSRAM"; exit 1; \
+	 fi; \
+	 LC_ALL=C grep -q 'fastboot ready' $(BUILD)/fastboot.bin || { echo "ERROR: missing fastboot ready banner"; exit 1; }; \
+	 LC_ALL=C grep -q '\[cetus\] hello uart!' $(BUILD)/fastboot.bin || { echo "ERROR: missing cetus banner"; exit 1; }; \
+	 echo "Built $(BUILD)/fastboot.bin ($$sz bytes <= 65536 B eSRAM, AArch64 entry 0xFE020000, toolchain=$(ACTIVE_TC))"
+
+clean:
+	rm -rf $(BUILD)

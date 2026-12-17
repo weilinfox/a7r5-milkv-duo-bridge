@@ -138,7 +138,7 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
     └── r5-duo-*.log         # Timestamped orchestrator logs
 ```
 
-> **Payload & Optional Config Policy:** `fastboot.bin` is **never** bundled in this repository (place it at `/mnt/sd/r5-duo/fastboot.bin` or FAT32 `/boot/r5-duo/fastboot.bin`). If missing at boot in `readonly` mode, Milk-V Duo immediately flashes **3 blinks + 1.5s pause (`err-payload`)** and mirrors `LAST_STATUS.txt` to both `/mnt/sd/r5-duo/LAST_STATUS.txt` and `/boot/r5-duo/LAST_STATUS.txt`. Optional `PAYLOAD_SHA256` (64-hex pin), `UNLOCK_CODE` (32-bit BootROM unlock code such as `0x12345678`), and `ENABLE_MODE_BUTTON="1"` (for carrier boards with external 10 kΩ pull-up on `GP7`) can be set in `/boot/r5-duo/r5-duo.conf` (CRLF-safe for macOS/Windows editing).
+> **Payload & Optional Config Policy:** `make build-fastboot` compiles `camera-payload/build/fastboot.bin` directly from this repository's `camera-payload/` (`GPL-2.0-only`, zero hardcoded Sony keys), and `install-to-duo.sh` automatically deploys it to `/mnt/sd/r5-duo/fastboot.bin` (and `/boot/r5-duo/fastboot.bin` when writable). If missing at boot in `readonly` mode, Milk-V Duo immediately flashes **3 blinks + 1.5s pause (`err-payload`)** and mirrors `LAST_STATUS.txt` to both `/mnt/sd/r5-duo/LAST_STATUS.txt` and `/boot/r5-duo/LAST_STATUS.txt`. Optional `PAYLOAD_SHA256` (64-hex pin), `UNLOCK_CODE` (32-bit BootROM unlock code such as `0x12345678`), and `ENABLE_MODE_BUTTON="1"` (for carrier boards with external 10 kΩ pull-up on `GP7`) can be set in `/boot/r5-duo/r5-duo.conf` (CRLF-safe for macOS/Windows editing).
 
 ---
 

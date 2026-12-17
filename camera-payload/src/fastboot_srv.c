@@ -1,0 +1,479 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ *
+ * Android Fastboot protocol command server for Sony A7R V (CXD90057) RAM mode.
+ *
+ * Strictly read-only backup & diagnostic command set (no eMMC flash writes):
+ *   getvar:version | getvar:product | getvar:max-download-size
+ *   oem help
+ *   oem darwin
+ *   oem cetus
+ *   oem dumpbrom
+ *   oem partition
+ *   oem partition dump <nflasha|nflashaN> [<off_sectors> [<cnt_sectors>]]
+ *   upload
+ *   reboot
+ */
+#include "r5_payload.h"
+
+#define FB_RESP_MAX         64u
+#define FB_STREAM_SECTORS   32u     /* 16 KiB DMA streaming chunk */
+#define FB_STREAM_BYTES     (FB_STREAM_SECTORS * 512u)
+
+static uint8_t g_resp_buf[FB_RESP_MAX] R5_DMA_BUF;
+static uint8_t g_part_sec[512]         R5_DMA_BUF;
+static uint8_t g_stream_buf[FB_STREAM_BYTES] R5_DMA_BUF;
+
+enum stage_kind {
+    STAGE_NONE = 0,
+    STAGE_MEM,
+    STAGE_EMMC_RAW,
+    STAGE_EMMC_XTS
+};
+
+static enum stage_kind g_stage_kind;
+static uint64_t g_stage_mem_addr;
+static uint32_t g_stage_lba;
+static uint32_t g_stage_bytes;
+
+static int st_eq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (*a++ != *b++) {
+            return 0;
+        }
+    }
+    return *a == *b;
+}
+
+static const char *st_prefix(const char *s, const char *pfx)
+{
+    while (*pfx) {
+        if (*s++ != *pfx++) {
+            return NULL;
+        }
+    }
+    return s;
+}
+
+static uint32_t append_str(char *dst, uint32_t pos, uint32_t cap, const char *src)
+{
+    while (*src && pos + 1u < cap) {
+        dst[pos++] = *src++;
+    }
+    return pos;
+}
+
+static uint32_t append_hex(char *dst, uint32_t pos, uint32_t cap, uint32_t val, int digits)
+{
+    static const char lut[] = "0123456789abcdef";
+    for (int i = digits - 1; i >= 0 && pos + 1u < cap; i--) {
+        dst[pos++] = lut[(val >> (i * 4)) & 0xFu];
+    }
+    return pos;
+}
+
+static uint32_t append_dec(char *dst, uint32_t pos, uint32_t cap, uint32_t val)
+{
+    char tmp[12];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (val % 10u));
+        val /= 10u;
+    } while (val > 0u && n < 11);
+    while (n-- > 0 && pos + 1u < cap) {
+        dst[pos++] = tmp[n];
+    }
+    return pos;
+}
+
+static int parse_u32(const char *s, uint32_t *out, const char **endp)
+{
+    uint32_t base = 10u;
+    uint32_t v = 0u;
+    int any = 0;
+    while (*s == ' ') {
+        s++;
+    }
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16u;
+        s += 2;
+    }
+    while (*s) {
+        uint32_t d;
+        if (*s >= '0' && *s <= '9') d = (uint32_t)(*s - '0');
+        else if (base == 16u && *s >= 'a' && *s <= 'f') d = (uint32_t)(*s - 'a' + 10);
+        else if (base == 16u && *s >= 'A' && *s <= 'F') d = (uint32_t)(*s - 'A' + 10);
+        else break;
+        v = v * base + d;
+        any = 1;
+        s++;
+    }
+    if (!any) {
+        return -1;
+    }
+    *out = v;
+    if (endp != NULL) {
+        *endp = s;
+    }
+    return 0;
+}
+
+static void fb_send(const char *tag4, const char *msg)
+{
+    uint32_t n = 0u;
+    for (uint32_t i = 0; i < 4u; i++) {
+        g_resp_buf[n++] = (uint8_t)tag4[i];
+    }
+    if (msg != NULL) {
+        while (*msg && n < FB_RESP_MAX) {
+            g_resp_buf[n++] = (uint8_t)*msg++;
+        }
+    }
+    (void)r5_usb_bulk_send(g_resp_buf, n);
+}
+
+static void fb_okay(const char *msg) { fb_send("OKAY", msg); }
+static void fb_fail(const char *msg) { fb_send("FAIL", msg); }
+static void fb_info(const char *msg) { fb_send("INFO", msg); }
+
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int load_sdm2_header(uint32_t *n_parts_out)
+{
+    if (!r5_mmc_is_ready() && r5_mmc_init() != 0) {
+        return -1;
+    }
+    if (r5_mmc_select_part(0u) != 0 || r5_mmc_read_sectors(0u, g_part_sec, 1u) != 0) {
+        return -2;
+    }
+    if (g_part_sec[0] != '8' || g_part_sec[1] != '2' ||
+        g_part_sec[2] != '4' || g_part_sec[3] != '6') {
+        return -3;
+    }
+    uint32_t n = le32(g_part_sec + 8u);
+    if (n > 28u) {
+        n = 28u;
+    }
+    *n_parts_out = n;
+    return 0;
+}
+
+static const char *sdm2_type_name(uint32_t t)
+{
+    if (t == 4u) return "ext2";
+    if (t == 5u) return "fat";
+    if (t == 6u) return "wbi2";
+    return "raw";
+}
+
+static void cmd_oem_darwin(void)
+{
+    uint8_t cnt[4];
+    uint8_t rel[3];
+    if (r5_darwin_read_vwdt(cnt, rel) != 0) {
+        fb_fail("darwin sio read failed");
+        return;
+    }
+
+    char line[60];
+    uint32_t n = 0u;
+    n = append_str(line, n, sizeof(line), "counters @200026fc:");
+    for (uint32_t i = 0; i < 4u; i++) {
+        line[n++] = ' ';
+        n = append_hex(line, n, sizeof(line), cnt[i], 2);
+    }
+    line[n] = '\0';
+    fb_info(line);
+
+    n = 0u;
+    n = append_str(line, n, sizeof(line), "reloads  @2000003c:");
+    for (uint32_t i = 0; i < 3u; i++) {
+        line[n++] = ' ';
+        n = append_hex(line, n, sizeof(line), rel[i], 2);
+    }
+    line[n] = '\0';
+    fb_info(line);
+    fb_okay("");
+}
+
+static void cmd_oem_partition_list(void)
+{
+    uint32_t n_parts = 0u;
+    if (load_sdm2_header(&n_parts) != 0) {
+        fb_fail("sdm2 table read failed");
+        return;
+    }
+    for (uint32_t i = 0; i < n_parts; i++) {
+        const uint8_t *e = g_part_sec + 32u + i * 16u;
+        uint32_t start = le32(e + 0u);
+        uint32_t count = le32(e + 4u);
+        uint32_t type  = le32(e + 8u);
+        uint32_t flag  = le32(e + 12u);
+        if ((flag & 1u) == 0u) {
+            continue;
+        }
+        char line[60];
+        uint32_t pos = 0u;
+        pos = append_str(line, pos, sizeof(line), "nflasha");
+        pos = append_dec(line, pos, sizeof(line), i + 1u);
+        pos = append_str(line, pos, sizeof(line), " ");
+        pos = append_hex(line, pos, sizeof(line), start, 8);
+        pos = append_str(line, pos, sizeof(line), " ");
+        pos = append_hex(line, pos, sizeof(line), count, 8);
+        pos = append_str(line, pos, sizeof(line), " ");
+        pos = append_str(line, pos, sizeof(line), sdm2_type_name(type));
+        line[pos] = '\0';
+        fb_info(line);
+    }
+    fb_okay("");
+}
+
+static void cmd_oem_partition_dump(const char *args)
+{
+    while (*args == ' ') {
+        args++;
+    }
+    const char *p = st_prefix(args, "nflasha");
+    if (p == NULL) {
+        fb_fail("unknown target");
+        return;
+    }
+
+    int raw_device = (*p == ' ' || *p == '\0');
+    uint32_t part_num = 0u;
+    if (!raw_device) {
+        if (parse_u32(p, &part_num, &p) != 0 || part_num == 0u) {
+            fb_fail("bad partition index");
+            return;
+        }
+    }
+
+    uint32_t opt_off = 0u;
+    uint32_t opt_cnt = 0u;
+    int has_off = 0;
+    int has_cnt = 0;
+    while (*p == ' ') p++;
+    if (*p != '\0') {
+        if (parse_u32(p, &opt_off, &p) != 0) {
+            fb_fail("bad sector offset");
+            return;
+        }
+        has_off = 1;
+        while (*p == ' ') p++;
+        if (*p != '\0') {
+            if (parse_u32(p, &opt_cnt, &p) != 0) {
+                fb_fail("bad sector count");
+                return;
+            }
+            has_cnt = 1;
+        }
+    }
+
+    if (raw_device) {
+        if (!has_off || !has_cnt || opt_cnt == 0u || opt_cnt > 0x100000u) {
+            fb_fail("raw dump needs offset and count");
+            return;
+        }
+        g_stage_kind = STAGE_EMMC_RAW;
+        g_stage_lba = opt_off;
+        g_stage_bytes = opt_cnt * 512u;
+        fb_okay("");
+        return;
+    }
+
+    uint32_t n_parts = 0u;
+    if (load_sdm2_header(&n_parts) != 0) {
+        fb_fail("sdm2 table read failed");
+        return;
+    }
+    if (part_num > n_parts) {
+        fb_fail("partition not found");
+        return;
+    }
+    const uint8_t *e = g_part_sec + 32u + (part_num - 1u) * 16u;
+    uint32_t start = le32(e + 0u);
+    uint32_t count = le32(e + 4u);
+    uint32_t flag  = le32(e + 12u);
+    if ((flag & 1u) == 0u || count == 0u) {
+        fb_fail("partition invalid");
+        return;
+    }
+
+    uint32_t off = has_off ? opt_off : 0u;
+    if (off >= count) {
+        fb_fail("offset out of range");
+        return;
+    }
+    uint32_t cnt = has_cnt ? opt_cnt : (count - off);
+    if (cnt == 0u || cnt > count - off || cnt > 0x400000u) {
+        fb_fail("count out of range");
+        return;
+    }
+
+    /* Dynamically derive AES-256-XTS user key on-camera (0 hardcoded keys) */
+    if (r5_crypto_ensure_user_key() != 0) {
+        fb_fail("runtime xts key derivation failed");
+        return;
+    }
+
+    g_stage_kind = STAGE_EMMC_XTS;
+    g_stage_lba = start + off;
+    g_stage_bytes = cnt * 512u;
+    fb_okay("");
+}
+
+static void cmd_upload(void)
+{
+    if (g_stage_kind == STAGE_NONE || g_stage_bytes == 0u) {
+        fb_fail("nothing staged");
+        return;
+    }
+
+    char hexlen[9];
+    uint32_t p = append_hex(hexlen, 0u, sizeof(hexlen), g_stage_bytes, 8);
+    hexlen[p] = '\0';
+    fb_send("DATA", hexlen);
+
+    if (g_stage_kind == STAGE_MEM) {
+        uint32_t done = 0u;
+        while (done < g_stage_bytes) {
+            uint32_t chunk = g_stage_bytes - done;
+            if (chunk > FB_STREAM_BYTES) {
+                chunk = FB_STREAM_BYTES;
+            }
+            for (uint32_t i = 0; i < chunk; i++) {
+                g_stream_buf[i] = mmio_r8(g_stage_mem_addr + done + i);
+            }
+            if (r5_usb_bulk_send(g_stream_buf, chunk) != 0) {
+                g_stage_kind = STAGE_NONE;
+                return;
+            }
+            done += chunk;
+        }
+    } else {
+        uint32_t total_sec = g_stage_bytes / 512u;
+        uint32_t sec_done = 0u;
+        int decrypt = (g_stage_kind == STAGE_EMMC_XTS);
+
+        if (r5_mmc_select_part(0u) != 0) {
+            g_stage_kind = STAGE_NONE;
+            fb_fail("mmc select failed");
+            return;
+        }
+        while (sec_done < total_sec) {
+            uint32_t batch = total_sec - sec_done;
+            if (batch > FB_STREAM_SECTORS) {
+                batch = FB_STREAM_SECTORS;
+            }
+            if (r5_mmc_read_sectors(g_stage_lba + sec_done, g_stream_buf, batch) != 0) {
+                g_stage_kind = STAGE_NONE;
+                fb_fail("mmc read failed");
+                return;
+            }
+            if (decrypt) {
+                for (uint32_t s = 0; s < batch; s++) {
+                    uint8_t *blk = g_stream_buf + s * 512u;
+                    if (r5_spacc_xts_sector(blk, blk, g_stage_lba + sec_done + s, 0) != 0) {
+                        g_stage_kind = STAGE_NONE;
+                        fb_fail("spacc decrypt failed");
+                        return;
+                    }
+                }
+            }
+            if (r5_usb_bulk_send(g_stream_buf, batch * 512u) != 0) {
+                g_stage_kind = STAGE_NONE;
+                return;
+            }
+            sec_done += batch;
+        }
+    }
+
+    g_stage_kind = STAGE_NONE;
+    g_stage_bytes = 0u;
+    fb_okay("");
+}
+
+void r5_fastboot_on_reset(void)
+{
+    g_stage_kind = STAGE_NONE;
+    g_stage_bytes = 0u;
+}
+
+void r5_fastboot_on_command(const uint8_t *raw, uint32_t len)
+{
+    char cmd[128];
+    uint32_t n = (len < sizeof(cmd) - 1u) ? len : (uint32_t)(sizeof(cmd) - 1u);
+    for (uint32_t i = 0; i < n; i++) {
+        cmd[i] = (char)raw[i];
+    }
+    cmd[n] = '\0';
+
+    const char *arg;
+    if ((arg = st_prefix(cmd, "getvar:")) != NULL) {
+        if (st_eq(arg, "version")) {
+            fb_okay("0.4");
+        } else if (st_eq(arg, "product")) {
+            fb_okay("cxd90057");
+        } else if (st_eq(arg, "max-download-size")) {
+            fb_okay("0x00080000");
+        } else {
+            fb_okay("");
+        }
+        return;
+    }
+
+    if (st_eq(cmd, "upload")) {
+        cmd_upload();
+        return;
+    }
+
+    if (st_eq(cmd, "reboot")) {
+        fb_okay("");
+        r5_mdelay(25u);
+        r5_usb_disconnect();
+        r5_mdelay(10u);
+        r5_system_reboot();
+    }
+
+    if (st_eq(cmd, "oem help")) {
+        fb_info("help | darwin | cetus | dumpbrom | partition | partition dump");
+        fb_okay("");
+        return;
+    }
+
+    if (st_eq(cmd, "oem darwin")) {
+        cmd_oem_darwin();
+        return;
+    }
+
+    if (st_eq(cmd, "oem cetus")) {
+        fb_info(r5_cetus_is_ready() ? "cetus agent: ready" : "cetus agent: offline");
+        fb_okay("");
+        return;
+    }
+
+    if (st_eq(cmd, "oem dumpbrom")) {
+        g_stage_kind = STAGE_MEM;
+        g_stage_mem_addr = R5_BOOTROM_BASE;
+        g_stage_bytes = R5_BOOTROM_SIZE;
+        fb_okay("");
+        return;
+    }
+
+    if (st_eq(cmd, "oem partition")) {
+        cmd_oem_partition_list();
+        return;
+    }
+
+    if ((arg = st_prefix(cmd, "oem partition dump ")) != NULL) {
+        cmd_oem_partition_dump(arg);
+        return;
+    }
+
+    fb_fail("unsupported command");
+}

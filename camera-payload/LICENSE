@@ -1,0 +1,27 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+GNU General Public License, Version 2 (only)
+
+Copyright (c) 2026 milkv-duo-r5-bridge contributors
+
+This directory (`camera-payload/`) is a standalone bare-metal AArch64 payload
+executed independently on the camera processor (CXD90057 / CXD90058). It is
+licensed strictly under the GNU General Public License, version 2 only
+(GPL-2.0-only), separately from the MIT-licensed Milk-V Duo host utilities in
+the sibling directories (`uart-boot/`, `usb-fastboot/`, `system/`).
+
+You may copy, distribute, and modify the files in `camera-payload/` under the
+terms of the GNU General Public License, version 2 only, as published by the
+Free Software Foundation.
+
+The full official text of GPL-2.0-only is available at:
+  https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+  https://spdx.org/licenses/GPL-2.0-only.html
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+No proprietary camera firmware images, BootROM dumps, or encryption keys are
+included in this directory.
