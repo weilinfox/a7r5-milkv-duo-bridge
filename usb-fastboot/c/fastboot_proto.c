@@ -688,6 +688,67 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
             sha256_final(&wire256, wire_dig256);
             sha512_final(&wire512, wire_dig512);
 
+            /*
+             * Drain the device's trailing status packet (INFO* -> OKAY/FAIL)
+             * IMMEDIATELY after the USB payload ends, BEFORE running fsync()
+             * and multi-hundred-MiB cold MicroSD readback verification.
+             * Otherwise slow SD readback (30-45 s on 512 MiB chunks) outlives
+             * the camera's USB Bulk IN send timeout. The .part file still stays
+             * uncommitted until BOTH OKAY and cold-readback dual-hash succeed.
+             */
+            int got_post_okay = 0;
+            for (int pr = 0; pr < FB_MAX_REPLIES; pr++) {
+                if (session_aborted(s)) {
+                    fprintf(err, "Upload status wait aborted by signal for %s\n", dest);
+                    (void)close(fd);
+                    (void)unlink(part_path);
+                    s->last_error = FB_ERR_ABORTED;
+                    return -1;
+                }
+                size_t pn = 0;
+                int prc = usb_transport_bulk_read(s->usb, io_buf, FB_STATUS_READ_SIZE,
+                                                  s->timeout_ms, &pn);
+                if (prc != USB_OK) {
+                    fprintf(err, "USB read reply failed: %s\n", usb_transport_strerror(prc));
+                    (void)close(fd);
+                    (void)unlink(part_path);
+                    s->last_error = FB_ERR_GENERIC;
+                    return -1;
+                }
+                if (pn < 4U) {
+                    fprintf(err, "Short response %zu\n", pn);
+                    (void)close(fd);
+                    (void)unlink(part_path);
+                    return -1;
+                }
+                io_buf[pn] = '\0';
+                fprintf(out, "REPLY %.*s\n", (int)pn, (const char *)io_buf);
+                fflush(out);
+                capture_append(s, "REPLY ", io_buf, pn);
+                if (memcmp(io_buf, "INFO", 4) == 0) {
+                    continue;
+                }
+                if (memcmp(io_buf, "OKAY", 4) == 0) {
+                    got_post_okay = 1;
+                    break;
+                }
+                if (memcmp(io_buf, "FAIL", 4) == 0) {
+                    (void)close(fd);
+                    (void)unlink(part_path);
+                    return -1;
+                }
+                fprintf(err, "Unexpected response after upload DATA\n");
+                (void)close(fd);
+                (void)unlink(part_path);
+                return -1;
+            }
+            if (!got_post_okay) {
+                fprintf(err, "Exceeded max reply count (%d)\n", FB_MAX_REPLIES);
+                (void)close(fd);
+                (void)unlink(part_path);
+                return -1;
+            }
+
             if (fsync(fd) != 0) {
                 int ferr = errno;
                 fprintf(err, "fsync failed for %s: %s\n", part_path, strerror(ferr));
@@ -772,8 +833,18 @@ int fb_execute_command(fb_session_t *s, const char *arg) {
             sha512_to_hex(disk_dig512, verified_sha512);
             saved_bytes = done;
             saved_path = dest;
-            has_pending_part = 1;
-            continue;
+            if (commit_part_no_overwrite(part_path, saved_path, parent_dir, err) != 0) {
+                (void)unlink(part_path);
+                return -1;
+            }
+            s->last_upload_bytes = saved_bytes;
+            memcpy(s->last_upload_sha256, verified_sha256, SHA256_HEX_LEN);
+            memcpy(s->last_upload_sha512, verified_sha512, SHA512_HEX_LEN);
+            fprintf(out, "SAVED %lu bytes %s\n", saved_bytes, saved_path);
+            fprintf(out, "VERIFIED_DUAL_HASH path=%s bytes=%lu sha256=%s sha512=%s readback=ok\n",
+                    saved_path, saved_bytes, verified_sha256, verified_sha512);
+            fflush(out);
+            return 0;
         }
 
         fprintf(err, "Unexpected response\n");

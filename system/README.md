@@ -20,7 +20,8 @@ system/
 │   ├── duo-usb-host.sh              # USB Host <-> USB Device (RNDIS SSH) mode switcher
 │   ├── duo-led.sh                   # Onboard Blue LED (auto GPIO 440/354) countable status patterns
 │   ├── duo-expand-rootfs.sh         # Automatic boot-time online SD rootfs expander (parted + resize2fs)
-│   └── r5-duo-runner.sh             # Main orchestrator (Python + pure-C/POSIX fallback)
+│   ├── r5-duo-runner.sh             # Main orchestrator (default BACKUP_SCOPE=full one-shot camera dump)
+│   └── r5-duo-fulldump.sh           # Manual CLI wrapper for one-shot full camera dump
 └── deploy/
     ├── install-to-duo.sh            # Deploy via SSH (192.168.42.1) or local --rootfs-dir
     └── verify-system-scripts.sh     # Syntax (sh -n), POSIX, and --dry-run verification suite
@@ -74,7 +75,7 @@ Configured via `R5_MODE` in `/etc/r5-duo.conf` or overridden on the TF card at `
 1. **`readonly` (Default — Headless Safe Read-Only Backup & Verify)**
    - **Boot self-check & auto-expand**: Configures pinmux (`GP8=0` Hi-Z isolated, `GP6` RESET Hi-Z, `GP4`/`GP5` UART), runs `duo-expand-rootfs.sh --auto` (automatically expands `/dev/mmcblk0p2` online on fresh SD cards when >= 128 MiB unallocated space exists after the last partition; zero SSH required), verifies `/mnt/sd/r5-duo/fastboot.bin` (`3 blinks` if missing) and pre-flight free space (`4 blinks` if full; existing backups are never auto-deleted), then switches USB to **Host** mode.
    - **Standby loop**: When no camera is detected yet, Milk-V Duo does **not** report an error — it holds `GP8=0` isolated with a **1 Hz slow blink** and probes periodically until `18d1:4ee0` enumerates over the camera's side USB Type-C port (`USB1`, default; or Multi front-row USB 2.0 if built with `USB_PORT=multi`). (Connect Multi UART + `USB1` while the camera is OFF, then turn the camera ON.)
-   - **Active backup & dual-hash cold readback (`fast` 5 Hz)**: Once `18d1:4ee0` appears, queries `--check-darwin` + `oem partition`, validates exact partition bytes + 16 MiB headroom against `df` (`4 blinks` + clean camera reboot if insufficient), dumps BootROM and `nflasha2` via atomic `.part` files with unconditional **SHA-256 + SHA-512** wire-vs-cold-disk readback verification, writes `SHA256SUMS.txt`, `SHA512SUMS.txt`, and `/mnt/sd/r5-duo/LAST_STATUS.txt`, cleanly reboots the camera, drops `GP8=0`, turns the Blue LED **Solid ON**, and stops (never loop-resets the camera).
+   - **Active backup & dual-hash cold readback (`fast` 5 Hz)**: Once `18d1:4ee0` appears, queries `--check-darwin` + `oem partition`, validates exact total dump budget + ext4 headroom against `df` (`4 blinks` + clean camera reboot if insufficient), and dumps via atomic `.part` files with unconditional **SHA-256 + SHA-512** wire-vs-cold-disk readback verification. Under default `BACKUP_SCOPE="full"` (`~4–6 min`, `~1.95 GiB`), dumps Mira & Cetus BootROMs, XTS key, full Cetus OSPI-NOR (`64 MiB`), eMMC `boot0`/`boot1`, `nflasha2` (decrypted + raw), complete raw eMMC user area (`1.74 GiB`), and captures a passive `20 s` stock cold-boot UART log right after rebooting the camera (`BACKUP_SCOPE="minimal"` runs a `~20 s` `nflasha2` + BootROM backup). Writes `SHA256SUMS.txt`, `SHA512SUMS.txt`, and `/mnt/sd/r5-duo/LAST_STATUS.txt`, drops `GP8=0`, turns the Blue LED **Solid ON**, and stops (never loop-resets the camera).
 2. **`bridge` (UART Bridge / Recovery Mode)**
    - Configures pinmux and launches `duo_uart_boot` in bridge mode (`uart_boot 1`).
    - Leaves Milk-V Duo USB untouched by default (`BRIDGE_ENABLE_USB_HOST="0"`), preserving RNDIS SSH access at `192.168.42.1`.
@@ -135,13 +136,20 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
 ├── backups/
 │   └── seq_0001_YYYYMMDD-HHMMSS/ # Collision-free read-only backup folder
 │       ├── darwin.txt
+│       ├── cetus.txt                     # Cetus agent status + OSPI-NOR JEDEC ID & size (full)
 │       ├── partitions.txt
 │       ├── sdm2_partition_table.raw.bin  # Raw 4-sector SDM2 partition table
-│       ├── bootrom.bin
+│       ├── bootrom.bin                   # Mira (CXD90057) 48 KiB Mask BootROM
+│       ├── cetus_bootrom.bin             # Cetus (CXD90058) 48 KiB Mask BootROM (full)
+│       ├── cetus_ospi_nor.bin            # Full Cetus OSPI-NOR Flash, e.g. 64 MiB (full)
+│       ├── emmc_boot0.bin                # eMMC boot0 / nflashaB0 (exact EXT_CSD size, full)
+│       ├── emmc_boot1.bin                # eMMC boot1 / nflashaB1 (exact EXT_CSD size, full)
 │       ├── emmc_xts_key.bin  # Runtime-derived 64-byte eMMC AES-256-XTS key (raw, 0600)
 │       ├── emmc_xts_key.hex  # Runtime-derived eMMC AES-256-XTS key (key1/key2 hex, 0600)
 │       ├── nflasha2.bin      # Decrypted FAT12 nflasha2 image (0x55AA verified)
 │       ├── nflasha2.raw.bin  # Raw AES-256-XTS ciphertext (offline re-decryptable)
+│       ├── emmc_user_part0..3_*.raw.bin  # Complete 1.74 GiB raw eMMC user area (full)
+│       ├── coldboot_uart.log             # Passive 20s stock cold-boot UART log (full)
 │       ├── SHA256SUMS.txt    # Verified SHA-256 manifest (wire == cold disk readback)
 │       └── SHA512SUMS.txt    # Verified SHA-512 manifest (wire == cold disk readback)
 └── logs/

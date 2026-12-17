@@ -44,7 +44,7 @@ milkv-duo-r5-bridge/
 │   └── cetus/                      # CXD90058 (Cetus) 协处理器 SPI/UART 代理
 └── system/                         # Milk-V Duo Buildroot 系统配置、USB Host 与开机自启动（MIT）
     ├── README.md                   # 系统部署、LED 状态码、TF 卡目录布局与排障手册
-    ├── bin/                        # duo-pinmux-setup.sh / duo-usb-host.sh / duo-led.sh / duo-expand-rootfs.sh / r5-duo-runner.sh
+    ├── bin/                        # duo-pinmux-setup.sh / duo-usb-host.sh / duo-led.sh / duo-expand-rootfs.sh / r5-duo-runner.sh / r5-duo-fulldump.sh
     ├── init/                       # r5-duo.conf / auto.sh (/mnt/system/auto.sh) / S99z-r5-duo-bridge
     └── deploy/                     # install-to-duo.sh（单次 SSH 部署）与 verify-system-scripts.sh
 ```
@@ -99,7 +99,7 @@ make check
 该命令依次完成：
 1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
 2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
-3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 71 项 `--dry-run`、CRLF 配置解析及安全负向测试；
+3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 75 项 `--dry-run`、CRLF 配置解析及安全负向测试；
 4. 编译并校验相机侧 AArch64 裸机载荷 `camera-payload/build/fastboot.bin`（入口 `0xFE020000`、体积 `<= 64 KiB`、零 FP/NEON 指令、内置 Mira/Cetus 标志及实际编译 USB 端口一致性）。
 
 ### 2. 为 Milk-V Duo 与相机交叉编译全部产物
@@ -158,7 +158,7 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 ## 脱机使用流程与状态机（零 SSH / 零串口）
 
 1. **开机隔离与自动扩容**：上电瞬间 `GP8 (MULTI_EN) = 0`（1.8V 转换器高阻隔离）、`GP6 (RESET)` 输入高阻；随后自动运行 `duo-expand-rootfs.sh --auto`，新烧录的大容量 SD 卡首次开机自动在线扩满 `/dev/mmcblk0p2`（已扩过则毫秒级跳过，全程无需 SSH）。
-2. **本地自检（不碰相机）**：检查 `fastboot.bin`（缺文件立即 **3 闪**）、运行时二进制/串口设备（异常立即 **5 闪**）与可用空间（自动扩容后仍不足 `64 MiB` 立即 **4 闪**，绝不自动删旧备份），随后切换 USB1 到 Host 模式。
+2. **本地自检（不碰相机）**：检查 `fastboot.bin`（缺文件立即 **3 闪**）、运行时二进制/串口设备（异常立即 **5 闪**）与可用空间（默认 `BACKUP_SCOPE="full"` 需预留约 `2.1 GiB`，`minimal` 模式为 `64 MiB`，不足立即 **4 闪**，绝不自动删旧备份），随后切换 USB1 到 Host 模式。
 3. **标准接线与上电顺序（务必遵守）**：
    - 先确认 **Milk-V Duo 本体 Type-C 已彻底拔空**（不可与底板 `USB1` 同时插线，哪怕另一头悬空也不行）；
    - 在相机**关机状态**下插好 **Multi 后排 1.8V 串口线**（经电平隔离接至 Duo）与 **底板 `USB1` 到相机侧面 USB Type-C 线**（若编译时显式指定 `USB_PORT=multi`，则接 Multi 前排 USB 2.0 引脚 `A1/A2/A3/A5`）；
@@ -183,17 +183,19 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 ## 脱机备份产物与校验文件
 
-每次成功完成脱机备份（蓝灯常亮，耗时约 20 秒）后，SD 卡上 `/mnt/sd/r5-duo/backups/seq_NNNN_YYYYMMDD-HHMMSS/` 会保存一套只读、零覆写、经过传输与清缓存冷重读双哈希校验的完整镜像，同时在 `/mnt/sd/r5-duo/LAST_STATUS.txt`（及 `/boot/r5-duo/LAST_STATUS.txt`）记录最终状态：
+每次成功完成脱机备份（蓝灯常亮；默认全盘模式 `BACKUP_SCOPE="full"` 约 **4~6 分钟**、总计约 `1.95 GiB`，可在 `r5-duo.conf` 设 `BACKUP_SCOPE="minimal"` 切回约 20 秒快速模式）后，SD 卡上 `/mnt/sd/r5-duo/backups/seq_NNNN_YYYYMMDD-HHMMSS/` 会保存一套只读、零覆写、经过传输与清缓存冷重读双哈希校验的完整镜像，同时在 `/mnt/sd/r5-duo/LAST_STATUS.txt`（及 `/boot/r5-duo/LAST_STATUS.txt`）记录最终状态：
 
 | 文件 | 说明 |
 |---|---|
-| `darwin.txt` | Darwin 看门狗静默校验记录（`counters` / `reloads`） |
-| `partitions.txt` | 相机 `oem partition` 完整分区表（A7R V 共 18 个分区） |
+| `darwin.txt` / `cetus.txt` / `partitions.txt` | Darwin 看门狗静默校验、Cetus OSPI-NOR JEDEC ID 与完整 18 分区表 |
 | `sdm2_partition_table.raw.bin` | eMMC 前 4 扇区（2 KiB）原始 SDM2 分区表 |
-| `bootrom.bin` | 相机 CXD90057 48 KiB Mask BootROM 镜像 |
+| `bootrom.bin` / `cetus_bootrom.bin` | Mira (`CXD90057`) 与 Cetus (`CXD90058`) 各 48 KiB Mask BootROM（含 `0xFFFFB800` 安全信息窗） |
 | `emmc_xts_key.bin` / `emmc_xts_key.hex` | 相机内存动态推导出的 64 字节 eMMC AES-256-XTS 密钥（权限 `0600`） |
-| `nflasha2.bin` | 解密后的 20 MiB `nflasha2` FAT12 逻辑镜像（已验证 `0x55AA` 引导签名，含 `/backup.bin` 与 `/backup.bak`） |
-| `nflasha2.raw.bin` | 未解密的 20 MiB `nflasha2` 原始密文镜像（可配合 `emmc_xts_key.bin` 离线复现解密） |
+| `cetus_ospi_nor.bin` | 整颗 Cetus OSPI-NOR 镜像（默认 `full` 模式，通常 `64 MiB`） |
+| `emmc_boot0.bin` / `emmc_boot1.bin` | eMMC 硬件引导区 `nflashaB0`（Mira AP `EXBL`/`loader_emmc`）与 `nflashaB1`（按 `EXT_CSD[226]` 精确读取） |
+| `nflasha2.bin` / `nflasha2.raw.bin` | 解密后的 20 MiB `nflasha2` FAT12 逻辑镜像（已验 `0x55AA`）与原始密文 |
+| `emmc_user_part0..3_*.raw.bin` | 整颗 eMMC 用户区 100% 无损原始镜像（约 `1.74 GiB`，覆盖全部 `nflasha1..nflasha30`，配合 `emmc_xts_key.bin` 可离线秒解任意分区） |
+| `coldboot_uart.log` | 备份完成后重启相机被动捕获的 20 秒原厂冷启 Multi 串口日志（`115200 8N1`） |
 | `SHA256SUMS.txt` / `SHA512SUMS.txt` | 上述全部产物的双哈希校验清单（USB 线速流式哈希与落盘清缓存冷重读哈希逐字节一致） |
 
 ---

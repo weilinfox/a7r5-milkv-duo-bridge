@@ -39,6 +39,7 @@ int      r5_darwin_read_vwdt(uint8_t counters[4], uint8_t reloads[3]);
 /* emmc_sdhci.c */
 int      r5_mmc_init(void);
 int      r5_mmc_is_ready(void);
+uint32_t r5_mmc_boot_sectors(void);
 int      r5_mmc_select_part(uint32_t part_access);
 int      r5_mmc_read_sectors(uint32_t lba, void *dst, uint32_t count);
 

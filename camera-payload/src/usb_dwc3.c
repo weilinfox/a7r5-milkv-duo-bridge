@@ -835,7 +835,7 @@ int r5_usb_bulk_send(const void *buf, uint32_t len)
         if (!g_bulk_ready) {
             return -2;
         }
-        if ((uint32_t)(r5_timer_now() - t0) > (R5_TIMER0_HZ * 10u)) {
+        if ((uint32_t)(r5_timer_now() - t0) > (R5_TIMER0_HZ * 120u)) {
             ep_end_xfer(EP_BULK_IN_PHYS, g_bulk_in_rsc);
             uint32_t de;
             while ((de = poll_dwc3_event()) != 0u) {

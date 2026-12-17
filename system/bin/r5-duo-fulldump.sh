@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # ==============================================================================
 # Milk-V Duo One-Shot Complete Read-Only Camera Dump (Sony A7R V / CXD90057)
 # ==============================================================================
@@ -40,8 +41,10 @@ R5_FASTBOOT_CLI_BIN="/opt/r5-duo/bin/r5_fastboot_cli"
 DUO_USB_HOST_BIN="/opt/r5-duo/bin/duo-usb-host.sh"
 DUO_LED_BIN="/opt/r5-duo/bin/duo-led.sh"
 PAYLOAD_PATH="/mnt/sd/r5-duo/fastboot.bin"
+BOOT_PAYLOAD_PATH="/boot/r5-duo/fastboot.bin"
 SD_DATA_DIR="/mnt/sd/r5-duo"
 UNLOCK_CODE=""
+COLDBOOT_CAT_PID=""
 
 log_msg() {
     printf '[r5-duo-fulldump] %s\n' "$*" >&2
@@ -103,9 +106,16 @@ if [ -n "$CONF_OVERRIDE" ]; then
     load_conf "$CONF_OVERRIDE"
 else
     load_conf "$CONF_DEFAULT"
-    load_conf "$CONF_BOOT"
     load_conf "$CONF_SD"
+    load_conf "$CONF_BOOT"
 fi
+
+case "$UART_DEV" in
+    /dev/ttyS0) log_msg "ERROR: Refusing Debug UART0 console device ${UART_DEV}"; exit 1 ;;
+esac
+case "$MULTI_EN_GPIO" in
+    ''|*[!0-9]*|496|497|508|509) log_msg "ERROR: Refusing unsafe MULTI_EN_GPIO=${MULTI_EN_GPIO}"; exit 1 ;;
+esac
 
 if [ -n "${R5_UNLOCK_CODE:-}" ] && [ -z "$UNLOCK_CODE" ]; then
     UNLOCK_CODE="$R5_UNLOCK_CODE"
@@ -119,6 +129,11 @@ set_multi_en_low() {
 }
 
 cleanup() {
+    if [ -n "$COLDBOOT_CAT_PID" ] && kill -0 "$COLDBOOT_CAT_PID" 2>/dev/null; then
+        kill "$COLDBOOT_CAT_PID" 2>/dev/null || true
+        wait "$COLDBOOT_CAT_PID" 2>/dev/null || true
+        COLDBOOT_CAT_PID=""
+    fi
     set_multi_en_low
     rm -f "/tmp/r5-fulldump-cfg.$$.sh"
 }
@@ -153,15 +168,22 @@ record_verified_hash() {
     log_file="$1"
     fname="$2"
     line="$(grep '^VERIFIED_DUAL_HASH ' "$log_file" | tail -n 1 || true)"
-    [ -n "$line" ] || return 0
+    case "$line" in
+        *'readback=ok'*) ;;
+        *)
+            log_msg "ERROR: Missing VERIFIED_DUAL_HASH readback=ok for ${fname}"
+            return 1
+            ;;
+    esac
     s256="$(printf '%s\n' "$line" | sed -n 's/.*sha256=\([0-9a-fA-F]*\).*/\1/p')"
     s512="$(printf '%s\n' "$line" | sed -n 's/.*sha512=\([0-9a-fA-F]*\).*/\1/p')"
-    if [ -n "$s256" ]; then
-        printf '%s  %s\n' "$s256" "$fname" >> "${OUT_DIR}/SHA256SUMS.txt"
+    if [ -z "$s256" ] || [ -z "$s512" ]; then
+        log_msg "ERROR: Incomplete dual-hash line for ${fname}"
+        return 1
     fi
-    if [ -n "$s512" ]; then
-        printf '%s  %s\n' "$s512" "$fname" >> "${OUT_DIR}/SHA512SUMS.txt"
-    fi
+    printf '%s  %s\n' "$s256" "$fname" >> "${OUT_DIR}/SHA256SUMS.txt"
+    printf '%s  %s\n' "$s512" "$fname" >> "${OUT_DIR}/SHA512SUMS.txt"
+    return 0
 }
 
 dump_one() {
@@ -190,7 +212,7 @@ dump_one() {
         tail -n 12 "$logf" >&2 || true
         return "$rc"
     fi
-    record_verified_hash "$logf" "$fname"
+    record_verified_hash "$logf" "$fname" || return 5
     rm -f "$logf"
     sz="$(wc -c < "$dest" | tr -d ' ')"
     log_msg "OK: ${fname} (${sz} bytes, dual-hash cold-readback verified)"
@@ -214,7 +236,9 @@ fi
 if [ -x /etc/init.d/S99z-r5-duo-bridge ]; then
     /etc/init.d/S99z-r5-duo-bridge stop >/dev/null 2>&1 || true
 fi
-killall -9 r5-duo-runner.sh duo_uart_boot 2>/dev/null || true
+killall r5-duo-runner.sh duo_uart_boot r5_fastboot_cli 2>/dev/null || true
+sleep 1
+killall -9 r5-duo-runner.sh duo_uart_boot r5_fastboot_cli 2>/dev/null || true
 sleep 1
 
 # 2. Pre-flight space check (>= 2.4 GiB free)
@@ -232,6 +256,9 @@ log_msg "Storage OK: $((free_kb / 1024)) MiB free on ${SD_DATA_DIR}"
 
 # 4. Boot camera into Fastboot (unless --skip-inject)
 if [ "$SKIP_INJECT" -eq 0 ] && ! check_fastboot_usb; then
+    if [ ! -r "$PAYLOAD_PATH" ] && [ -r "$BOOT_PAYLOAD_PATH" ]; then
+        PAYLOAD_PATH="$BOOT_PAYLOAD_PATH"
+    fi
     [ -r "$PAYLOAD_PATH" ] || { log_msg "ERROR: Missing payload: $PAYLOAD_PATH"; exit 1; }
     if [ -z "$UNLOCK_CODE" ]; then
         log_msg "ERROR: UNLOCK_CODE is empty in r5-duo.conf (required for A7R V BootROM)."
@@ -284,10 +311,8 @@ dump_one "Cetus Mask BootROM (48 KiB)" "oem cetus dumpbrom" "cetus_bootrom.bin" 
 dump_one "Cetus OSPI-NOR Flash (full chip)" "oem cetus dumpnor" "cetus_ospi_nor.bin" 0
 
 # 8. Dump eMMC Hardware Boot Partitions boot0 (nflashaB0) & boot1 (nflashaB1)
-dump_one "eMMC boot0 [0..2 MiB]" "oem partition dump nflashaB0 0 1000" "emmc_boot0_0_2M.bin" 0
-dump_one "eMMC boot0 [2..4 MiB]" "oem partition dump nflashaB0 1000 1000" "emmc_boot0_2M_4M.bin" 1
-dump_one "eMMC boot1 [0..2 MiB]" "oem partition dump nflashaB1 0 1000" "emmc_boot1_0_2M.bin" 0
-dump_one "eMMC boot1 [2..4 MiB]" "oem partition dump nflashaB1 1000 1000" "emmc_boot1_2M_4M.bin" 1
+dump_one "eMMC boot0 (nflashaB0, exact EXT_CSD size)" "oem partition dump nflashaB0" "emmc_boot0.bin" 0
+dump_one "eMMC boot1 (nflashaB1, exact EXT_CSD size)" "oem partition dump nflashaB1" "emmc_boot1.bin" 0
 
 # 9. Dump 100% of eMMC User Data Area (nflasha) in <= 512 MiB (0x100000 sector) chunks
 total_hex="$(awk '/INFO.*nflasha[[:space:]]/ && $2 == "nflasha" { print $4; exit } /^REPLY INFOnflasha / { print $4; exit }' "${OUT_DIR}/partitions.txt")"
@@ -340,13 +365,20 @@ if [ "$SKIP_COLDBOOT" -eq 0 ] && [ "$COLDBOOT_SEC" -gt 0 ]; then
         echo high > "/sys/class/gpio/gpio${MULTI_EN_GPIO}/direction" 2>/dev/null || true
     fi
     cat "$UART_DEV" > "${OUT_DIR}/coldboot_uart.log" 2>/dev/null &
-    cat_pid=$!
+    COLDBOOT_CAT_PID=$!
     "$R5_FASTBOOT_CLI_BIN" --wait-ms 5000 reboot >/dev/null 2>&1 || true
     log_msg "Passively capturing stock cold-boot UART log for ${COLDBOOT_SEC}s..."
     sleep "$COLDBOOT_SEC"
-    kill "$cat_pid" 2>/dev/null || true
-    wait "$cat_pid" 2>/dev/null || true
+    kill "$COLDBOOT_CAT_PID" 2>/dev/null || true
+    wait "$COLDBOOT_CAT_PID" 2>/dev/null || true
+    COLDBOOT_CAT_PID=""
     set_multi_en_low
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$OUT_DIR" && sha256sum coldboot_uart.log >> SHA256SUMS.txt)
+    fi
+    if command -v sha512sum >/dev/null 2>&1; then
+        (cd "$OUT_DIR" && sha512sum coldboot_uart.log >> SHA512SUMS.txt)
+    fi
     sync
     cb_sz="$(wc -c < "${OUT_DIR}/coldboot_uart.log" | tr -d ' ')"
     log_msg "Captured coldboot_uart.log (${cb_sz} bytes)"

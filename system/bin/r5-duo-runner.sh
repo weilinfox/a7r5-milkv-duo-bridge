@@ -86,6 +86,7 @@ R5_FASTBOOT_CLI_EXTRA_ARGS=""
 LOG_FILE=""
 LOCK_HELD=0
 BRIDGE_PID=""
+COLDBOOT_CAT_PID=""
 
 usage() {
     cat <<'EOF'
@@ -339,6 +340,11 @@ acquire_lock() {
 }
 
 cleanup() {
+    if [ -n "$COLDBOOT_CAT_PID" ] && kill -0 "$COLDBOOT_CAT_PID" 2>/dev/null; then
+        kill "$COLDBOOT_CAT_PID" 2>/dev/null || true
+        wait "$COLDBOOT_CAT_PID" 2>/dev/null || true
+        COLDBOOT_CAT_PID=""
+    fi
     if [ -n "$BRIDGE_PID" ] && kill -0 "$BRIDGE_PID" 2>/dev/null; then
         kill "$BRIDGE_PID" 2>/dev/null || true
         wait "$BRIDGE_PID" 2>/dev/null || true
@@ -469,6 +475,11 @@ write_last_status() {
 }
 
 select_backend() {
+    if [ "$BACKUP_SCOPE" = "full" ] && [ "$R5_BACKEND" != "c" ]; then
+        log_msg "INFO: BACKUP_SCOPE=full requires pure-C backend (using 'c' instead of '${R5_BACKEND}')" >&2
+        printf 'c'
+        return 0
+    fi
     case "$R5_BACKEND" in
         python)
             printf 'python'
@@ -651,7 +662,7 @@ parse_partition_kb_from_table() {
     if [ "$sectors_dec" -le 0 ]; then
         return 1
     fi
-    printf '%s' $(( (sectors_dec * 512 + 1023) / 1024 ))
+    printf '%s' $(( (sectors_dec + 1) / 2 ))
     return 0
 }
 
@@ -837,7 +848,7 @@ run_readonly_pure_c_dump() {
         log_msg "[dry-run] step 5: ${R5_FASTBOOT_CLI_BIN} \"oem partition dump ${DUMP_PARTITION}\" \"upload:${out_dir}/${DUMP_PARTITION}.bin\" (+ FAT 0x55AA check + raw ${DUMP_PARTITION}.raw.bin)"
         if [ "$BACKUP_SCOPE" = "full" ]; then
             log_msg "[dry-run] step 5c (full): oem cetus + oem cetus dumpbrom -> cetus_bootrom.bin + oem cetus dumpnor -> cetus_ospi_nor.bin"
-            log_msg "[dry-run] step 5d (full): oem partition dump nflashaB0/nflashaB1 (boot0 & boot1 2M+2M) + complete raw nflasha user area (<=512 MiB chunks)"
+            log_msg "[dry-run] step 5d (full): oem partition dump nflashaB0/nflashaB1 -> emmc_boot0.bin/emmc_boot1.bin + complete raw nflasha user area (<=512 MiB chunks)"
         fi
         log_msg "[dry-run] step 6: write verified dual-hash manifests ${out_dir}/SHA256SUMS.txt and ${out_dir}/SHA512SUMS.txt"
         if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
@@ -879,10 +890,10 @@ run_readonly_pure_c_dump() {
         log_msg "WARN: Could not parse ${DUMP_PARTITION} size from partitions.txt; relying on r5_fastboot_cli statvfs DATA-length guard"
     fi
     if [ "$BACKUP_SCOPE" = "full" ]; then
-        # Budget Cetus BootROM + 64 MiB OSPI-NOR + 8 MiB eMMC boot0/boot1 + full raw nflasha user area
-        need_kb=$((need_kb + 73792))
+        # Budget Cetus BootROM + 64 MiB OSPI-NOR + 8 MiB eMMC boot0/boot1 + 16 MiB ext4/log cushion + full raw nflasha
+        need_kb=$((need_kb + 90176))
         if raw_kb="$(parse_partition_kb_from_table "${out_dir}/partitions.txt" "nflasha")"; then
-            log_msg "Full backup budget includes complete eMMC user area (${raw_kb} KiB) + Cetus NOR (64 MiB) + eMMC boot0/boot1 (8 MiB)"
+            log_msg "Full backup budget includes complete eMMC user area (${raw_kb} KiB) + Cetus NOR (64 MiB) + eMMC boot0/boot1 (8 MiB) + 16 MiB ext4 cushion"
             need_kb=$((need_kb + raw_kb))
         else
             need_kb=$((need_kb + 1966080))
@@ -1074,23 +1085,13 @@ run_readonly_pure_c_dump() {
 
         log_msg "Step 5d/6 (full): Dumping eMMC hardware boot0 (nflashaB0) & boot1 (nflashaB1)..."
         dump_rc=0
-        dump_fastboot_artifact "$out_dir" "eMMC boot0 [0..2 MiB]" "oem partition dump nflashaB0 0 1000" \
-            "emmc_boot0_0_2M.bin" "dump_emmc_boot0_0_2M.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
+        dump_fastboot_artifact "$out_dir" "eMMC boot0 (nflashaB0, exact EXT_CSD size)" "oem partition dump nflashaB0" \
+            "emmc_boot0.bin" "dump_emmc_boot0.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
         [ "$dump_rc" -ne 0 ] && return "$dump_rc"
 
         dump_rc=0
-        dump_fastboot_artifact "$out_dir" "eMMC boot0 [2..4 MiB]" "oem partition dump nflashaB0 1000 1000" \
-            "emmc_boot0_2M_4M.bin" "dump_emmc_boot0_2M_4M.log" "$sha256_tmp" "$sha512_tmp" 1 || dump_rc=$?
-        [ "$dump_rc" -ne 0 ] && return "$dump_rc"
-
-        dump_rc=0
-        dump_fastboot_artifact "$out_dir" "eMMC boot1 [0..2 MiB]" "oem partition dump nflashaB1 0 1000" \
-            "emmc_boot1_0_2M.bin" "dump_emmc_boot1_0_2M.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
-        [ "$dump_rc" -ne 0 ] && return "$dump_rc"
-
-        dump_rc=0
-        dump_fastboot_artifact "$out_dir" "eMMC boot1 [2..4 MiB]" "oem partition dump nflashaB1 1000 1000" \
-            "emmc_boot1_2M_4M.bin" "dump_emmc_boot1_2M_4M.log" "$sha256_tmp" "$sha512_tmp" 1 || dump_rc=$?
+        dump_fastboot_artifact "$out_dir" "eMMC boot1 (nflashaB1, exact EXT_CSD size)" "oem partition dump nflashaB1" \
+            "emmc_boot1.bin" "dump_emmc_boot1.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
         [ "$dump_rc" -ne 0 ] && return "$dump_rc"
 
         raw_geom="$(parse_partition_geom_from_table "${out_dir}/partitions.txt" "nflasha")"
@@ -1138,32 +1139,34 @@ run_readonly_pure_c_dump() {
         done
     fi
 
-    # Step 6: Commit verified dual-hash manifests atomically
-    log_msg "Step 6/6: Finalizing dual-hash manifests -> ${out_dir}/SHA256SUMS.txt & SHA512SUMS.txt"
-    mv "$sha256_tmp" "${out_dir}/SHA256SUMS.txt" || return 5
-    mv "$sha512_tmp" "${out_dir}/SHA512SUMS.txt" || return 5
-
     if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
         if [ "$BACKUP_SCOPE" = "full" ] && [ "$CAPTURE_COLDBOOT_UART_SEC" -gt 0 ] && [ -c "$UART_DEV" ]; then
             log_msg "Rebooting camera and passively capturing ${CAPTURE_COLDBOOT_UART_SEC}s stock cold-boot UART log -> ${out_dir}/coldboot_uart.log"
             stty -F "$UART_DEV" 115200 raw -echo -parenb -cstopb cs8 2>/dev/null || true
             set_multi_en 1 || true
             cat "$UART_DEV" > "${out_dir}/coldboot_uart.log" 2>/dev/null &
-            cb_pid=$!
+            COLDBOOT_CAT_PID=$!
             # shellcheck disable=SC2086
             "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || log_msg "WARN: fastboot reboot returned non-zero"
             sleep "$CAPTURE_COLDBOOT_UART_SEC"
-            kill "$cb_pid" 2>/dev/null || true
-            wait "$cb_pid" 2>/dev/null || true
+            kill "$COLDBOOT_CAT_PID" 2>/dev/null || true
+            wait "$COLDBOOT_CAT_PID" 2>/dev/null || true
+            COLDBOOT_CAT_PID=""
             set_multi_en 0 || true
             cb_sz="$(wc -c < "${out_dir}/coldboot_uart.log" 2>/dev/null | tr -d ' ' || printf '0')"
             log_msg "Captured coldboot_uart.log (${cb_sz} bytes)"
+            append_text_file_dual_hash "$out_dir" "coldboot_uart.log" "$sha256_tmp" "$sha512_tmp" || true
         else
             log_msg "Rebooting camera cleanly via Fastboot..."
             # shellcheck disable=SC2086
             "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || log_msg "WARN: fastboot reboot returned non-zero"
         fi
     fi
+
+    # Step 6: Commit verified dual-hash manifests atomically
+    log_msg "Step 6/6: Finalizing dual-hash manifests -> ${out_dir}/SHA256SUMS.txt & SHA512SUMS.txt"
+    mv "$sha256_tmp" "${out_dir}/SHA256SUMS.txt" || return 5
+    mv "$sha512_tmp" "${out_dir}/SHA512SUMS.txt" || return 5
 
     sync 2>/dev/null || true
     log_msg "Read-only backup (scope=${BACKUP_SCOPE}) & dual-hash (SHA-256 + SHA-512) readback verification SUCCEEDED in ${out_dir}"
@@ -1279,8 +1282,12 @@ run_readonly_mode() {
             return 1
         fi
     fi
-    if ! check_storage_free_kb "$BACKUP_ROOT" "$MIN_FREE_KB" "pre-flight floor"; then
-        write_last_status "err_space" "err-space" "Free space below ${MIN_FREE_KB} KiB pre-flight floor"
+    preflight_kb="$MIN_FREE_KB"
+    if [ "$BACKUP_SCOPE" = "full" ] && [ "$preflight_kb" -lt 2202009 ]; then
+        preflight_kb=2202009
+    fi
+    if ! check_storage_free_kb "$BACKUP_ROOT" "$preflight_kb" "pre-flight floor (${BACKUP_SCOPE})"; then
+        write_last_status "err_space" "err-space" "Free space below ${preflight_kb} KiB pre-flight floor (${BACKUP_SCOPE})"
         set_led err-space
         return 1
     fi

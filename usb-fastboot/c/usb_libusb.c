@@ -59,6 +59,9 @@ static int lu_bulk_write(usb_transport_t *t, const uint8_t *buf, size_t len,
             return USB_ERR_TIMEOUT;
         }
         if (rc != 0 || actual <= 0) {
+            if (rc == LIBUSB_ERROR_PIPE) {
+                (void)libusb_clear_halt(ctx->handle, t->ep_out);
+            }
             if (transferred != NULL) {
                 *transferred = done + (size_t)(actual > 0 ? actual : 0);
             }
@@ -87,6 +90,9 @@ static int lu_bulk_read(usb_transport_t *t, uint8_t *buf, size_t len,
         return USB_ERR_TIMEOUT;
     }
     if (rc != 0) {
+        if (rc == LIBUSB_ERROR_PIPE) {
+            (void)libusb_clear_halt(ctx->handle, t->ep_in);
+        }
         if (transferred != NULL) {
             *transferred = 0U;
         }

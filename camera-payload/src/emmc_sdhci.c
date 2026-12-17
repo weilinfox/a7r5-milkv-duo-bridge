@@ -31,6 +31,7 @@
 #define TMO_BUSY                (R5_TIMER0_HZ)
 
 static int g_mmc_ready;
+static uint32_t g_boot_sectors;
 
 static void sdhci_sw_reset(uint8_t bits)
 {
@@ -141,6 +142,37 @@ static int mmc_ext_csd_write(uint8_t index, uint8_t value)
     return mmc_cmd(6u, arg, CMD_RESP_R1B | CMD_CRC_CHK | CMD_IDX_CHK, NULL);
 }
 
+static uint32_t mmc_read_ext_csd_boot_sectors(void)
+{
+    uint32_t words[128];
+    if (sdhci_wait_pstate(SDHCI_CMD_INHIBIT | SDHCI_DAT_INHIBIT) != 0) {
+        return 0u;
+    }
+    mmio_w16(R5_SDHCI_BLKSIZE, 512u);
+    mmio_w16(R5_SDHCI_BLKCNT, 1u);
+    mmio_w16(R5_SDHCI_XFERMODE, SDHCI_TRNS_READ);
+    r5_dsb();
+    uint16_t cflags = CMD_RESP_R1 | CMD_CRC_CHK | CMD_IDX_CHK | CMD_HAS_DATA;
+    if (sdhci_issue_cmd(8u, 0u, cflags, 1) != 0) {
+        sdhci_sw_reset(R5_BIT(1) | R5_BIT(2));
+        return 0u;
+    }
+    if (sdhci_wait_irq(SDHCI_INT_BUF_RD_RDY, TMO_CMD) != 0) {
+        sdhci_sw_reset(R5_BIT(1) | R5_BIT(2));
+        return 0u;
+    }
+    for (uint32_t w = 0; w < 128u; w++) {
+        words[w] = mmio_r32(R5_SDHCI_DATA);
+    }
+    if (sdhci_wait_irq(SDHCI_INT_XFER_DONE, TMO_BUSY) != 0) {
+        sdhci_sw_reset(R5_BIT(1) | R5_BIT(2));
+        return 0u;
+    }
+    /* EXT_CSD[226] = BOOT_SIZE_MULT in 128 KiB (256-sector) units */
+    uint32_t boot_mult = (words[226u / 4u] >> ((226u % 4u) * 8u)) & 0xFFu;
+    return boot_mult * 256u;
+}
+
 int r5_mmc_init(void)
 {
     uint16_t saved_clk = mmio_r16(R5_SDHCI_CLKCTL);
@@ -209,6 +241,7 @@ int r5_mmc_init(void)
     mmio_w16(R5_SDHCI_CLKCTL, saved_clk);
     r5_udelay(100u);
     g_mmc_ready = 1;
+    g_boot_sectors = mmc_read_ext_csd_boot_sectors();
     return 0;
 
 restore_err:
@@ -221,6 +254,14 @@ restore_err:
 int r5_mmc_is_ready(void)
 {
     return g_mmc_ready;
+}
+
+uint32_t r5_mmc_boot_sectors(void)
+{
+    if (!g_mmc_ready && r5_mmc_init() != 0) {
+        return 0u;
+    }
+    return g_boot_sectors;
 }
 
 int r5_mmc_select_part(uint32_t part_access)

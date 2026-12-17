@@ -418,11 +418,13 @@ static int ospi_ensure_init(void)
     uint32_t id = cp_r32(CP_OSPI_FLASHRDDLO) & 0x00FFFFFFu;
     uint32_t mfg = id & 0xFFu;
     uint32_t cap = (id >> 16) & 0xFFu;
-    if (mfg == 0x00u || mfg == 0xFFu || cap < 0x14u || cap > 0x1Bu) {
+    /* Macronix 1.8V octal NOR (e.g. MX25UM51245G: C2 80 3A) encodes capacity +0x20 */
+    uint32_t shift = (mfg == 0xC2u && cap >= 0x34u && cap <= 0x3Cu) ? (cap - 0x20u) : cap;
+    if (mfg == 0x00u || mfg == 0xFFu || shift < 0x14u || shift > 0x1Cu) {
         return -1;
     }
     g_nor_jedec = id;
-    g_nor_size = 1u << cap;
+    g_nor_size = 1u << shift;
     g_nor_inited = 1;
     return 0;
 }
@@ -460,7 +462,9 @@ static void cmd_nor_read(const uint8_t *cmd)
         uint32_t fill = cp_r32(CP_OSPI_SRAMFILL) & 0xFFFFu;
         if (fill == 0u) {
             if (++guard > CP_POLL_MAX) {
-                cp_w32(CP_OSPI_INDRD, CP_BIT(5));
+                cp_w32(CP_OSPI_INDRD, CP_BIT(1) | CP_BIT(5));
+                cp_dsb();
+                g_nor_inited = 0;
                 spi_reply_hdr(CP_RES_ERR, 0u);
                 return;
             }

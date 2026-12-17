@@ -262,13 +262,18 @@ static int usbfs_bulk_write(usb_transport_t *t, const uint8_t *buf, size_t len,
         int r = ioctl(ctx->fd, USBDEVFS_BULK, &xfer);
 
         if (r < 0) {
+            int err = errno;
             if (transferred != NULL) {
                 *transferred = done;
             }
-            if (errno == ETIMEDOUT || errno == EAGAIN) {
+            if (err == EPIPE) {
+                unsigned int ep = t->ep_out;
+                (void)ioctl(ctx->fd, USBDEVFS_CLEAR_HALT, &ep);
+            }
+            if (err == ETIMEDOUT || err == EAGAIN) {
                 return USB_ERR_TIMEOUT;
             }
-            fprintf(stderr, "USBDEVFS_BULK write failed: %s\n", strerror(errno));
+            fprintf(stderr, "USBDEVFS_BULK write failed: %s\n", strerror(err));
             return USB_ERR_IO;
         }
         if (r == 0) {
@@ -308,13 +313,18 @@ static int usbfs_bulk_read(usb_transport_t *t, uint8_t *buf, size_t len,
     int r = ioctl(ctx->fd, USBDEVFS_BULK, &xfer);
 
     if (r < 0) {
+        int err = errno;
         if (transferred != NULL) {
             *transferred = 0U;
         }
-        if (errno == ETIMEDOUT || errno == EAGAIN) {
+        if (err == EPIPE) {
+            unsigned int ep = t->ep_in;
+            (void)ioctl(ctx->fd, USBDEVFS_CLEAR_HALT, &ep);
+        }
+        if (err == ETIMEDOUT || err == EAGAIN) {
             return USB_ERR_TIMEOUT;
         }
-        fprintf(stderr, "USBDEVFS_BULK read failed: %s\n", strerror(errno));
+        fprintf(stderr, "USBDEVFS_BULK read failed: %s\n", strerror(err));
         return USB_ERR_IO;
     }
 

@@ -324,6 +324,30 @@ static void cmd_oem_partition_dump(const char *args)
     }
 
     if (raw_device || boot_hw_part != 0) {
+        if (boot_hw_part != 0) {
+            uint32_t bsec = r5_mmc_boot_sectors();
+            if (!has_off && !has_cnt) {
+                if (bsec == 0u) {
+                    fb_fail("boot partition size unknown");
+                    return;
+                }
+                opt_off = 0u;
+                opt_cnt = bsec;
+                has_off = 1;
+                has_cnt = 1;
+            } else if (has_off && !has_cnt) {
+                if (bsec == 0u || opt_off >= bsec) {
+                    fb_fail("boot partition out of range");
+                    return;
+                }
+                opt_cnt = bsec - opt_off;
+                has_cnt = 1;
+            }
+            if (bsec > 0u && (opt_off >= bsec || opt_cnt > bsec - opt_off)) {
+                fb_fail("boot partition out of range");
+                return;
+            }
+        }
         if (!has_off || !has_cnt || opt_cnt == 0u || opt_cnt > 0x100000u) {
             fb_fail("raw dump needs offset and count");
             return;
@@ -578,7 +602,9 @@ void r5_fastboot_on_command(const uint8_t *raw, uint32_t len)
                 char msg[56];
                 uint32_t pos = 0u;
                 pos = append_str(msg, pos, sizeof(msg), "cetus nor: jedec=");
-                pos = append_hex(msg, pos, sizeof(msg), jedec, 6);
+                pos = append_hex(msg, pos, sizeof(msg), jedec & 0xFFu, 2);
+                pos = append_hex(msg, pos, sizeof(msg), (jedec >> 8) & 0xFFu, 2);
+                pos = append_hex(msg, pos, sizeof(msg), (jedec >> 16) & 0xFFu, 2);
                 pos = append_str(msg, pos, sizeof(msg), " size=0x");
                 pos = append_hex(msg, pos, sizeof(msg), nor_sz, 8);
                 msg[pos] = '\0';
