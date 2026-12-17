@@ -117,7 +117,7 @@ sh system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries
 # 方式 B：离线写入本地挂载的 Milk-V Duo rootfs / boot 分区
 sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path/to/boot --require-binaries
 ```
-如需启用 32 位 BootROM 解锁码或外接带 10 kΩ 上拉的 `GP7/SW1` 模式按键，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `UNLOCK_CODE="0x..."` 或 `ENABLE_MODE_BUTTON="1"`（裸板默认 `ENABLE_MODE_BUTTON="0"`，避免 `GP7` 内部下拉误入桥接模式）。部署完成后直接断电重启（不插 Multi 线即可看到 **1 Hz 慢闪待机**），完成硬件安全检查后再连接相机。
+默认开启 `SW1`（`GP7`）开机按键检测（`ENABLE_MODE_BUTTON="1"`，按下进 Debug/Bridge 模式保留 RNDIS SSH，松开进 `readonly` 工作模式；若在无外部 10 kΩ 上拉电阻的裸板上使用，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `ENABLE_MODE_BUTTON="0"`）。如需配置 32 位 BootROM 解锁码，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `UNLOCK_CODE="0x..."`。部署完成后直接断电重启（不插 Multi 线即可看到 **1 Hz 慢闪待机**），完成硬件安全检查后再连接相机。
 
 ---
 

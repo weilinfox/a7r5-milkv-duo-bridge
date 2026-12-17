@@ -34,7 +34,7 @@ BACKEND_OVERRIDE=""
 
 # Defaults (overridden by /etc/r5-duo.conf, /mnt/sd/r5-duo/r5-duo.conf, /boot/r5-duo/r5-duo.conf)
 R5_MODE="readonly"
-ENABLE_MODE_BUTTON="0"
+ENABLE_MODE_BUTTON="1"
 BUTTON_HELD_MODE="bridge"
 MANUAL_BUTTON_TRIGGER="1"
 BRIDGE_ENABLE_USB_HOST="0"
