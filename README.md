@@ -7,9 +7,10 @@
 > 2. **底板 `USB1` 与 Duo 本体 Type-C 严禁同时插线（哪怕空线也不行）**：在载板 `sony-injector` 上，`USB1` 的 `D+/D-` 与 Milk-V Duo 本体 Type-C 并联；**哪怕空闲口只插了一根另一头悬空的线缆**，也会形成高速开路短截线破坏信号完整性：
 >    - **Debug 模式（接电脑用 RNDIS / USB-NCM SSH `192.168.42.1`）**：必须**彻底拔空底板 `USB1`**（连悬空线都不能插），否则电脑端**不会出现 RNDIS / USB 网卡**；
 >    - **相机工作模式（`USB1` 接相机）**：必须**彻底拔空 Duo 本体 Type-C**（连悬空线都不能插），否则相机 USB 枚举会报 `device descriptor read/64, error -71`。
-> 3. **相机开机前必须先连好 `USB1` 与 Multi 线，且 Fastboot 走 Multi 15 针前排 USB 2.0**：
->    - 裸机 Fastboot（`18d1:4ee0`）连接在相机的 **Multi 15 针接口前排 USB 2.0 引脚（`A1=5V, A2=D-, A3=D+, A5=GND`）**，**不是**相机侧面的 USB-C 口（冷复位阶段相机 USB-C 口仅枚举 `054C:0D68` / `054C:096F`）。
->    - 请先在相机**关机状态**下插好底板 `USB1`（接相机 Multi 前排 USB 2.0）与 `Multi` 串口线，再将相机电源打到 **ON**；不要等相机开机进入正常拍照模式后再插 `USB1`。
+> 3. **相机开机前必须先连好 `USB1` 与 Multi 线（支持 Multi 前排 USB 2.0 与机身侧面 Type-C 双路由，均已实机验证）**：
+>    - **默认编译（`USB_PORT=multi`）**：裸机 Fastboot（`18d1:4ee0`）走相机 **Multi 15 针前排 USB 2.0 引脚（`A1=5V, A2=D-, A3=D+, A5=GND`）**；
+>    - **Type-C 编译（`make build-fastboot USB_PORT=typec`，或在 [camera-payload/include/r5_config.h](camera-payload/include/r5_config.h) 中设 `R5_USB_PORT_TYPEC 1`）**：通过 A7R V 实机验证的 `GPIO(17,16)` 切口开关与 `GPIO(13,1)` 正反插 CC1/CC2 自动翻转，让 Fastboot（`18d1:4ee0`）直接走**机身侧面 USB Type-C 口**（480 Mbps High-Speed），此时 Multi 只需接 4 根串口线，底板 `USB1` 直接用普通双头 Type-C 线连相机侧面 Type-C 口即可；
+>    - 无论哪种路由，都请先在相机**关机状态**下插好底板 `USB1` 与 `Multi` 串口线，再将相机电源打到 **ON**；不要等相机开机进入正常拍照模式后再插 `USB1`。
 > 4. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
 > 5. **零硬编码密钥与必填 `UNLOCK_CODE`**：
 >    - `camera-payload/`（独立 `GPL-2.0-only` 目录，无硬编码索尼密钥、无原厂固件）可由本仓库直接编译产出 `fastboot.bin`，运行时在相机内存动态推导 eMMC 解密密钥，并随 `install-to-duo.sh` 一键部署到 Milk-V Duo；
@@ -109,7 +110,10 @@ make check
   ```sh
   make -C uart-boot/linux clean all CC="zig cc -target riscv64-linux-musl" LDFLAGS="-pthread -static -s"
   make -C usb-fastboot/c clean linux CC="zig cc -target riscv64-linux-musl" LDFLAGS="-static -s"
-  make build-fastboot
+  make build-fastboot                   # 默认走 Multi 前排 USB 2.0
+  # 如需让 Fastboot (18d1:4ee0) 走相机侧面 USB Type-C 口（自动翻转 CC1/CC2）：
+  # make build-fastboot USB_PORT=typec
+  # 也可直接修改 camera-payload/include/r5_config.h 中的 R5_USB_PORT_TYPEC 为 1
   ```
 编译产物全部零外部动态库依赖：
 - `uart-boot/linux/duo_uart_boot`（Milk-V Duo RISC-V 静态二进制）

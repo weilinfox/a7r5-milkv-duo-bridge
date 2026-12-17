@@ -37,6 +37,9 @@ void r5_main(void)
     }
 
     /* Bring up USB 2.0 HS DWC3 gadget (18d1:4ee0) */
+#if R5_USB_PORT_TYPEC
+    r5_cetus_log("usb port typec");
+#endif
     rc = r5_usb_init_and_connect();
     if (rc != 0) {
         r5_cetus_log_hex("usb init failed", (uint32_t)(-rc));

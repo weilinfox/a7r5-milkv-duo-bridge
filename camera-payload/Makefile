@@ -7,6 +7,13 @@
 
 BUILD       := build
 TOOLCHAIN   ?= auto
+# USB physical port for Fastboot 18d1:4ee0:
+#   auto  = Use R5_USB_PORT_TYPEC from include/r5_config.h (default: 0 = Multi)
+#   multi = Force Multi 15-pin front-row USB 2.0 (A1/A2/A3/A5)
+#   typec = Force Camera side USB Type-C port (USB 2.0 HS 480 Mbps, CC1/CC2 auto-flip)
+USB_PORT    ?= auto
+# Optional Type-C CC orientation override when USB_PORT=typec: auto | cc1 | cc2
+TYPEC_CC    ?= auto
 
 ifeq ($(TOOLCHAIN),auto)
   ifneq ($(shell command -v zig 2>/dev/null),)
@@ -33,11 +40,27 @@ else
   ARCH_FLAGS := -march=armv8-a+nofp+nosimd -mbranch-protection=none
 endif
 
+PORT_CFLAGS :=
+ifeq ($(USB_PORT),typec)
+  PORT_CFLAGS += -DR5_USB_PORT_TYPEC=1
+  ifeq ($(TYPEC_CC),cc1)
+    PORT_CFLAGS += -DR5_USB_TYPEC_CC_INIT=0u -DR5_USB_TYPEC_AUTO_FLIP=0
+  else ifeq ($(TYPEC_CC),cc2)
+    PORT_CFLAGS += -DR5_USB_TYPEC_CC_INIT=1u -DR5_USB_TYPEC_AUTO_FLIP=0
+  else ifneq ($(TYPEC_CC),auto)
+    $(error Invalid TYPEC_CC='$(TYPEC_CC)' (expected auto, cc1, or cc2))
+  endif
+else ifeq ($(USB_PORT),multi)
+  PORT_CFLAGS += -DR5_USB_PORT_TYPEC=0
+else ifneq ($(USB_PORT),auto)
+  $(error Invalid USB_PORT='$(USB_PORT)' (expected auto, multi, or typec))
+endif
+
 CFLAGS := $(ARCH_FLAGS) -mgeneral-regs-only -mstrict-align \
           -ffreestanding -fno-builtin -fno-stack-protector \
           -fno-asynchronous-unwind-tables -fno-unwind-tables \
           -fno-pic -fno-common -ffunction-sections -fdata-sections \
-          -Os -std=gnu11 -Wall -Wextra -Werror -Iinclude
+          -Os -std=gnu11 -Wall -Wextra -Werror -Iinclude $(PORT_CFLAGS)
 
 LDFLAGS_BASE := -nostdlib -Wl,--gc-sections -Wl,--build-id=none
 
@@ -82,7 +105,7 @@ $(BUILD)/cetus_blob.o: $(BUILD)/cetus_blob.S $(BUILD)/cetus_agent.bin
 $(BUILD)/mira_entry.o: src/entry.S | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD)/%.o: src/%.c include/r5_hw.h include/r5_payload.h | $(BUILD)
+$(BUILD)/%.o: src/%.c include/r5_config.h include/r5_hw.h include/r5_payload.h | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD)/fastboot.elf: $(MIRA_OBJS) mira.ld
@@ -119,7 +142,7 @@ verify: $(BUILD)/fastboot.elf $(BUILD)/cetus_agent.elf $(BUILD)/fastboot.bin
 	 done; \
 	 LC_ALL=C grep -q 'fastboot ready' $(BUILD)/fastboot.bin || { echo "ERROR: missing fastboot ready banner"; exit 1; }; \
 	 LC_ALL=C grep -q '\[cetus\] hello uart!' $(BUILD)/fastboot.bin || { echo "ERROR: missing cetus banner"; exit 1; }; \
-	 echo "Built $(BUILD)/fastboot.bin ($$sz bytes <= 65536 B eSRAM, 0 FP/NEON insns, AArch64 entry 0xFE020000, toolchain=$(ACTIVE_TC))"
+	 echo "Built $(BUILD)/fastboot.bin ($$sz bytes <= 65536 B eSRAM, 0 FP/NEON insns, AArch64 entry 0xFE020000, usb_port=$(USB_PORT), toolchain=$(ACTIVE_TC))"
 
 clean:
 	rm -rf $(BUILD)

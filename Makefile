@@ -4,6 +4,8 @@
 CROSS_COMPILE ?= riscv64-unknown-linux-musl-
 HOST_CC       ?= clang
 STATIC        ?= 1
+USB_PORT      ?= auto
+TYPEC_CC      ?= auto
 
 .PHONY: all help check test-uart test-fastboot test-system test-payload \
         build-duo build-duo-libusb build-fastboot build-rtos clean
@@ -12,7 +14,7 @@ help:
 	@echo "Milk-V Duo Sony A7R V Bridge — Targets:"
 	@echo "  make check             Run ALL offline host verifications (UART C, Fastboot C/Python, system scripts, camera-payload build)"
 	@echo "  make build-duo         Cross-compile static RISC-V binaries for Milk-V Duo (zero-dep usbdevfs + uart_boot)"
-	@echo "  make build-fastboot    Cross-compile AArch64 bare-metal camera-payload/build/fastboot.bin (GPL-2.0-only, 0 hardcoded keys)"
+	@echo "  make build-fastboot    Cross-compile AArch64 bare-metal camera-payload/build/fastboot.bin (USB_PORT=multi|typec, TYPEC_CC=auto|cc1|cc2)"
 	@echo "  make build-duo-libusb  Cross-compile RISC-V binaries using libusb-1.0 backend"
 	@echo "  make build-rtos        Cross-compile C906 small-core FreeRTOS/bare-metal serialboot object (requires RISC-V bare-metal toolchain)"
 	@echo "  make clean             Clean build artifacts across all subdirectories"
@@ -49,8 +51,8 @@ build-duo:
 	$(MAKE) -C usb-fastboot/c clean linux CROSS_COMPILE=$(CROSS_COMPILE) STATIC=$(STATIC)
 
 build-fastboot:
-	@echo "=== Cross-compiling AArch64 camera-payload (camera-payload/build/fastboot.bin) ==="
-	$(MAKE) -C camera-payload clean all
+	@echo "=== Cross-compiling AArch64 camera-payload (USB_PORT=$(USB_PORT), TYPEC_CC=$(TYPEC_CC)) ==="
+	$(MAKE) -C camera-payload clean all USB_PORT=$(USB_PORT) TYPEC_CC=$(TYPEC_CC)
 
 build-duo-libusb:
 	@echo "=== Cross-compiling for Milk-V Duo ($(CROSS_COMPILE)gcc, libusb) ==="

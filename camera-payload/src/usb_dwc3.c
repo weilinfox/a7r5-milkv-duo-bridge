@@ -97,6 +97,11 @@ static const uint8_t g_str3[] = {
 /* Controller & EP0 state */
 static uint32_t g_evt_pos;
 static int g_is_usb31;
+#if R5_USB_PORT_TYPEC
+static uint32_t g_typec_cc = (R5_USB_TYPEC_CC_INIT != 0u) ? 1u : 0u;
+static int g_usb_host_seen;
+static uint32_t g_typec_wait_t0;
+#endif
 static int g_configured;
 static int g_enable_bulk_pending;
 static int g_bulk_ready;
@@ -429,6 +434,10 @@ static void handle_disconnect(void)
     g_bulk_ready = 0;
     g_ep0_tx_ptr = NULL;
     g_ep0_tx_len = 0u;
+#if R5_USB_PORT_TYPEC
+    g_usb_host_seen = 0;
+    g_typec_wait_t0 = r5_timer_now();
+#endif
     r5_fastboot_on_reset();
 }
 
@@ -473,8 +482,14 @@ static void dispatch_event(uint32_t evt)
         if (devt == 0u) {
             handle_disconnect();
         } else if (devt == 1u) {
+#if R5_USB_PORT_TYPEC
+            g_usb_host_seen = 1;
+#endif
             handle_bus_reset();
         } else if (devt == 2u) {
+#if R5_USB_PORT_TYPEC
+            g_usb_host_seen = 1;
+#endif
             /* CONNECT_DONE: adapt EP0 and Bulk MPS to actual negotiated speed */
             uint32_t spd = mmio_r32(R5_DWC3_DSTS) & 7u;
             uint32_t ep0_mps = (spd == 2u) ? 8u : EP0_MPS;
@@ -590,8 +605,78 @@ static void usb_tca_setup(void)
     }
 }
 
+#if R5_USB_PORT_TYPEC
+static void usb_gpio_out_set(uint32_t port, uint32_t bit, uint32_t level)
+{
+    uint32_t mask = R5_BIT(bit);
+    /* Pre-load latch before enabling GPIO output (zero glitch, atomic SET/CLR) */
+    mmio_w32(level ? R5_GPIO_WDATA_SET(port) : R5_GPIO_WDATA_CLR(port), mask);
+    mmio_w32(R5_GPIO_FUNC_SET(port), mask);
+    mmio_w32(R5_GPIO_DIR_SET(port), mask);
+    r5_dsb();
+}
+
+static void usb_route_typec_init(void)
+{
+    /* Switch Mira USB 2.0 D+/D- mux from Multi (0) to Side Type-C (1) */
+    usb_gpio_out_set(R5_USB_MUX_GPIO_PORT, R5_USB_MUX_GPIO_BIT, 1u);
+#if R5_USB_DPDM_FLIP_EN
+    usb_gpio_out_set(R5_USB_DPDM_FLIP_GPIO_PORT, R5_USB_DPDM_FLIP_GPIO_BIT, g_typec_cc);
+#endif
+    r5_mdelay(10u);
+}
+
+#if R5_USB_DPDM_FLIP_EN && R5_USB_TYPEC_AUTO_FLIP
+static void usb_typec_try_auto_flip(void)
+{
+    if (g_usb_host_seen || g_configured) {
+        return;
+    }
+    uint32_t wait_ticks = (R5_TIMER0_HZ / 1000u) * (uint32_t)R5_USB_TYPEC_FLIP_MS;
+    if ((uint32_t)(r5_timer_now() - g_typec_wait_t0) < wait_ticks) {
+        return;
+    }
+
+    /* Cleanly disconnect pull-up, wait for DSTS.DEVCTRLHLT, flip CC1 <-> CC2, reconnect */
+    mmio_clr32(R5_DWC3_DCTL, R5_BIT(31));
+    r5_dsb();
+    for (uint32_t i = 0; i < 250u; i++) {
+        if (mmio_r32(R5_DWC3_DSTS) & R5_BIT(22)) {
+            break;
+        }
+        r5_udelay(100u);
+    }
+    r5_mdelay(25u);
+
+    g_typec_cc ^= 1u;
+    mmio_w32(g_typec_cc ? R5_GPIO_WDATA_SET(R5_USB_DPDM_FLIP_GPIO_PORT)
+                        : R5_GPIO_WDATA_CLR(R5_USB_DPDM_FLIP_GPIO_PORT),
+             R5_BIT(R5_USB_DPDM_FLIP_GPIO_BIT));
+    r5_dsb();
+    r5_mdelay(10u);
+
+    uint32_t dctl = mmio_r32(R5_DWC3_DCTL);
+    dctl = (dctl & ~R5_BIT(19)) | R5_BIT(31);
+    mmio_w32(R5_DWC3_DCTL, dctl);
+    r5_dsb();
+    for (uint32_t i = 0; i < 250u; i++) {
+        if (!(mmio_r32(R5_DWC3_DSTS) & R5_BIT(22))) {
+            break;
+        }
+        r5_udelay(100u);
+    }
+
+    g_typec_wait_t0 = r5_timer_now();
+    r5_cetus_log(g_typec_cc ? "usb typec cc2" : "usb typec cc1");
+}
+#endif
+#endif /* R5_USB_PORT_TYPEC */
+
 int r5_usb_init_and_connect(void)
 {
+#if R5_USB_PORT_TYPEC
+    usb_route_typec_init();
+#endif
     usb_phy_powerup();
 
     uint32_t id = mmio_r32(R5_DWC3_GSNPSID) & 0xFFFF0000u;
@@ -664,6 +749,10 @@ int r5_usb_init_and_connect(void)
 
     for (uint32_t i = 0; i < 500u; i++) {
         if (!(mmio_r32(R5_DWC3_DSTS) & R5_BIT(22))) {
+#if R5_USB_PORT_TYPEC
+            g_usb_host_seen = 0;
+            g_typec_wait_t0 = r5_timer_now();
+#endif
             return 0;
         }
         r5_udelay(100u);
@@ -799,6 +888,9 @@ void r5_usb_poll_loop(void)
                 bulk_arm_rx(g_cmd_rx_buf, g_bulk_mps);
             }
         }
+#if R5_USB_PORT_TYPEC && R5_USB_DPDM_FLIP_EN && R5_USB_TYPEC_AUTO_FLIP
+        usb_typec_try_auto_flip();
+#endif
         r5_led_tick_activity();
     }
 }

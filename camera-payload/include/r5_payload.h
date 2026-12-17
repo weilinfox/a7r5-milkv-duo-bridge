@@ -6,6 +6,7 @@
 #ifndef R5_PAYLOAD_H
 #define R5_PAYLOAD_H
 
+#include "r5_config.h"
 #include "r5_hw.h"
 
 /* soc_basic.c */
