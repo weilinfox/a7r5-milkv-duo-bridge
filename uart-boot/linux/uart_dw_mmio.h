@@ -82,15 +82,16 @@ int duo_dw_uart_set_mode(duo_dw_uart_t *dw, uint32_t target_baud, bool odd_parit
 int duo_dw_uart_wait_temt(duo_dw_uart_t *dw, uint32_t timeout_ms);
 
 /*
- * Ensure 4 kHz carrier mode is active and top up the 64-byte TX FIFO to at
- * least `target_level` bytes (clamped to 1..60) of 0xF0 with zero gap.
+ * Ensure 4 kHz carrier mode is active and top up the TX FIFO (depth detected
+ * from DW_CPR, e.g. 32 bytes on CV1800B) to at least `target_level` bytes
+ * (clamped to 1..(fifo_depth - 2)) of 0xF0 with zero gap.
  */
 int duo_dw_uart_prime_carrier(duo_dw_uart_t *dw, uint32_t target_level);
 
 /*
  * Stream continuous 4.000 kHz carrier (0xF0 @ 40000 baud 8N1) for `duration_ms`.
- * When `leave_primed` is true, keeps ~24 bytes (6 ms cushion) in the TX FIFO
- * upon return so subsequent GPIO RESET toggles never underflow the carrier.
+ * When `leave_primed` is true, keeps up to (fifo_depth - 4) bytes buffered in
+ * the TX FIFO upon return so subsequent GPIO RESET toggles never underflow.
  */
 int duo_dw_uart_run_carrier_ms(duo_dw_uart_t *dw, uint32_t duration_ms,
                                bool leave_primed,

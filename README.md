@@ -1,6 +1,6 @@
 # Milk-V Duo — Sony A7R V 脱机引导与备份套件（`milkv-duo-r5-bridge`）
 
-本独立项目专为 **Milk-V Duo（CV1800B / Duo 256M）** 设计，利用板载 **40-pin 排针 + 板载 Type-C（USB Host）+ 板载 MicroSD 卡槽 + 蓝色状态 LED + 双核异构 RISC-V（Linux 大核 + C906 实时小核）**，实现针对 **Sony A7R V（ILCE-7RM5）** 的 BootROM 底层串口 RAM 注入与高速 USB Fastboot 脱机只读备份、校验及开机自启动。
+本独立项目专为 **Milk-V Duo（CV1800B / Duo 256M）** 设计，利用板载 **40-pin 排针 + USB Host（底板 `USB1` 接相机 Multi 前排 USB 2.0）+ 板载 MicroSD 卡槽 + 蓝色状态 LED + 双核异构 RISC-V（Linux 大核 + C906 实时小核）**，实现针对 **Sony A7R V（ILCE-7RM5）** 的 BootROM 底层串口 RAM 注入与 480 Mbps 高速 USB Fastboot 脱机只读备份、校验及开机自启动。
 
 > **安全与硬件连接硬性规则（实机验证）**
 > 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
@@ -154,7 +154,7 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 | 闪烁模式 | 含义 |
 |---|---|
-| **慢闪（1 Hz）** | 待机就绪：等待插入相机 Multi + USB-C（`GP8=0` 隔离态，随时可插线） |
+| **慢闪（1 Hz）** | 待机就绪：等待相机开机与 Multi 15 针接入（含前排 USB 2.0 接底板 `USB1`，`GP8=0` 隔离态） |
 | **快闪（5 Hz）** | 已识别相机，正在备份并执行传输/冷重读双哈希校验（请勿拔线） |
 | **常亮** | 只读备份与 SHA-256 + SHA-512 双哈希冷重读校验全部通过，相机已安全重启，可断电拔线 |
 | **2 闪 + 停顿** | Debug / 桥接模式（开机时 `SW1` 按下，USB 保持 RNDIS SSH） |

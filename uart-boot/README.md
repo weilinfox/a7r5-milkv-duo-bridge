@@ -34,18 +34,18 @@ All Milk-V Duo 40-pin header GPIOs operate in a **3.3V I/O domain**, whereas the
 2. **Enable Isolation Shifter + Reset / Carrier Entry**:
    - Assert `MULTI_EN` (`GP8 = 1`) for the duration of the session.
    - Pulse `RESET` (`GP6`) low then release to Hi-Z, and start the `48000 baud` **`8O1` (odd parity)** carrier window (`--carrier-before-reset` supported).
-3. **Wait `TRANSMIT_START`** (`500 ms` default) for BootROM serial-boot detection.
+3. **Wait `TRANSMIT_START`** (`1200 ms` default, verified on Sony A7R V) for BootROM serial-boot detection.
 4. **Stream BootROM Records (`<IHI` + IEEE CRC-32)**:
-   - Emits `END_MARKER (0x0123)`, chunked `MEM_WRITE (0x0001)` records targeting eSRAM (`0xFE020000` default), `SET_ENTRY (0xFFFF)`, optional `SET_UNLOCK (0x0000)` if `--unlock-code` is supplied, and closing `END_MARKER (0x0123)`, spaced by `RECORD_GAP` (`15 ms` default).
+   - Emits `END_MARKER (0x0123)`, chunked `MEM_WRITE (0x0001)` records targeting eSRAM (`0xFE020000` default), `SET_ENTRY (0xFFFF)`, `SET_UNLOCK (0x0000)` via `--unlock-code` (or `R5_UNLOCK_CODE` env), and closing `END_MARKER (0x0123)`, spaced by `RECORD_GAP` (`15 ms` default) plus a mandatory `5 ms` trailing 4 kHz carrier after the final record.
 5. **Switch to Fastboot Console (`115200 baud 8N1`)**: Stop carrier, switch UART to `115200 8N1`, and monitor camera Multi TX for `[mira] fastboot ready` (optionally logging to `--log-out`), then drop `MULTI_EN` back to `0` on exit.
 
 ---
 
 ## 3. Execution Backends on Milk-V Duo
 
-### Backend A: Linux `termios2` Hardware UART (`--backend linux`)
-- Uses Linux `TCGETS2` / `TCSETSW2` (`BOTHER`, `PARENB | PARODD`) in `linux/uart_termios2.c` to configure exact **`20000 baud 8N1` (`30 × 0xF0` = `250.0 µs` LOW / `250.0 µs` HIGH = 30-cycle 2.000 kHz preamble)**, **`48000 baud 8O1`** (BootROM records), and **`115200 baud 8N1`** (fastboot console) on stock Milk-V Duo Linux images without kernel patching.
-- Pauses the carrier worker thread cleanly during each record transmission so carrier bursts never interleave with record bytes.
+### Backend A: Linux Hardware UART (`--backend linux`, DW-APB MMIO + `termios2`)
+- On Milk-V Duo (`CV1800B`), `linux/uart_dw_mmio.c` maps Synopsys DW-APB UART2 (`0x04160000`) directly via `/dev/mem` under `SCHED_FIFO`, auto-detects the 32-byte FIFO from `DW_CPR (0xF4)`, and achieves `< 3 us` preamble-to-record baud transitions (`20000 8N1` → `48000 8O1`) with zero TX underflows and zero Linux RT throttling.
+- Falls back cleanly to Linux `TCGETS2` / `TCSETSW2` (`BOTHER`, `PARENB | PARODD`) in `linux/uart_termios2.c` when MMIO is unavailable, and uses `/dev/ttyS2` at `115200 8N1` for post-injection `[mira] fastboot ready` monitoring.
 
 ### Backend B: C906 Small-Core Mailbox Real-Time Engine (`--backend rtos`)
 - Uses the Milk-V Duo's second core (**RISC-V C906 @ 700 MHz**) via a clean-room 8-byte mailbox ABI descriptor (`duo_mbox_msg_t`) over `/dev/cvi-rtos-cmdqu`.

@@ -192,7 +192,7 @@ for s in duo-pinmux-setup.sh duo-led.sh duo-usb-host.sh r5-duo-runner.sh; do
 done
 
 # 5. Dry-run checks: duo-usb-host.sh
-for act in host device status; do
+for act in host reset-host device status; do
     run_test "duo-usb-host.sh --dry-run ${act}" \
         "${SYSTEM_DIR}/bin/duo-usb-host.sh" --dry-run --config "$CONF_FILE" "$act"
 done

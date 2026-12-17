@@ -156,7 +156,7 @@ static void *linux_carrier_worker(void *arg)
             pthread_mutex_lock(&hw->tx_lock);
             if (hw->carrier_enabled && !hw->tx_paused) {
                 if (hw->use_dw_mmio && hw->dw.active) {
-                    /* Keep 48 B (~12 ms) buffered in 64 B FIFO -> zero gap, <5% CPU */
+                    /* Keep TX FIFO topped up (clamped to fifo_depth - 2) -> zero gap, <5% CPU */
                     (void)duo_dw_uart_prime_carrier(&hw->dw, 48U);
                     paced_mmio = true;
                 } else {
@@ -220,6 +220,9 @@ static int hw_init(duo_hw_ctx_t *hw,
                 return -1;
             }
             hw->uart_lock_fd = lfd;
+        } else {
+            fprintf(stderr, "[duo] warning: cannot open /tmp/r5-duo-uart.lock (%s); continuing without flock\n",
+                    strerror(errno));
         }
     }
 
@@ -884,7 +887,7 @@ static int cmd_inject(int argc, char **argv)
 
     if (hw.use_dw_mmio && hw.dw.active) {
         if (carrier_before_reset) {
-            /* Leave 24 carrier bytes (~6 ms) buffered across RESET GPIO syscalls */
+            /* Leave carrier FIFO primed (up to fifo_depth - 4 bytes) across RESET GPIO syscalls */
             if (duo_dw_uart_run_carrier_ms(&hw.dw, 50U, true, &g_stop) < 0) {
                 fprintf(stderr, "[duo] error: pre-reset carrier failed: %s\n", strerror(errno));
                 goto cleanup;

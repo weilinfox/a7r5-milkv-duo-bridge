@@ -1083,6 +1083,10 @@ run_readonly_mode() {
         return 1
     fi
 
+    if [ -z "$UNLOCK_CODE" ] && [ -z "${R5_UNLOCK_CODE:-}" ]; then
+        log_msg "WARN: UNLOCK_CODE is empty! Sony A7R V (CXD90057) BootROM requires a valid 32-bit UNLOCK_CODE in /mnt/sd/r5-duo/r5-duo.conf (see https://github.com/DavidBuchanan314/ILCE-7M4-RE)."
+    fi
+
     backend="$(select_backend)"
     log_msg "Selected execution backend: ${backend} (configured R5_BACKEND=${R5_BACKEND})"
 
@@ -1141,8 +1145,13 @@ run_readonly_mode() {
         fi
 
         if [ "$attempt" -eq 1 ]; then
-            log_msg "No camera detected yet; entering standby (LED slow 1 Hz, GP8=0 isolated). Plug Multi + USB-C into camera anytime."
-            write_last_status "standby" "slow" "Waiting for camera (plug Multi + USB-C anytime)"
+            if [ -z "$UNLOCK_CODE" ] && [ -z "${R5_UNLOCK_CODE:-}" ]; then
+                log_msg "No camera detected yet; entering standby (LED slow 1 Hz, GP8=0 isolated). NOTE: UNLOCK_CODE is empty in r5-duo.conf."
+                write_last_status "standby" "slow" "Waiting for camera (WARN: UNLOCK_CODE not set in r5-duo.conf)"
+            else
+                log_msg "No camera detected yet; entering standby (LED slow 1 Hz, GP8=0 isolated). Plug Multi (UART + front-row USB 2.0 on USB1) into camera."
+                write_last_status "standby" "slow" "Waiting for camera (Multi UART + USB1 front-row USB 2.0)"
+            fi
         fi
         if [ "$ONCE_MODE" -eq 1 ]; then
             log_msg "One-shot mode: no camera detected; staying isolated (GP8=0)."

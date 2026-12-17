@@ -314,7 +314,7 @@ static int dw_write_bytes_fifo(duo_dw_uart_t *dw, const uint8_t *buf, size_t len
          * and NEVER trips Linux RT throttling (950 ms cap). Tail tight-spins.
          */
         if (allow_pacing_sleep && dw->hires_sleep_ok && dw->has_fifo_stat &&
-            pace_thresh > 0U && (len - i) > 8U) {
+            dw->cur_baud <= 115200U && pace_thresh > 0U && (len - i) > 8U) {
             uint32_t tfl = dw_r32(dw, DW_TFL) & 0xFFU;
             if (tfl >= pace_thresh) {
                 uint64_t st0 = mono_us();
@@ -612,9 +612,9 @@ int duo_dw_uart_tx_record(duo_dw_uart_t *dw, const uint8_t *rec, size_t rec_len,
     if (dw_write_bytes_fifo(dw, preamble, sizeof(preamble), false, stop_flag) < 0) {
         return -1;
     }
-    /* Pace-sleep through bulk of 15 ms preamble (leave last >=6 B = 3 ms for tight TEMT poll) */
+    /* Pace-sleep through bulk of 15 ms preamble (leave last >=10 B = 5 ms for tight TEMT poll) */
     if (dw->hires_sleep_ok && dw->has_fifo_stat) {
-        while ((dw_r32(dw, DW_TFL) & 0xFFU) > 6U) {
+        while ((dw_r32(dw, DW_TFL) & 0xFFU) > 10U) {
             if (stop_flag && *stop_flag) {
                 errno = EINTR;
                 return -1;

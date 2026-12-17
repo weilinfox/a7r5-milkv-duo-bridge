@@ -96,7 +96,6 @@ static const uint8_t g_str3[] = {
 
 /* Controller & EP0 state */
 static uint32_t g_evt_pos;
-static int g_tca_acked;
 static int g_is_usb31;
 static int g_configured;
 static int g_enable_bulk_pending;
@@ -190,6 +189,7 @@ static void ep_end_xfer(uint32_t ep, uint32_t rsc)
     uint32_t cmd = DEPCMD_ENDXFER | R5_BIT(11) | R5_BIT(8) | ((rsc & 0x7Fu) << 16);
     (void)depcmd(ep, cmd, 0u, 0u, 0u);
     r5_dsb();
+    r5_udelay(100u);
 }
 
 static void bulk_abort_transfers(void)
@@ -581,10 +581,8 @@ static void usb_tca_setup(void)
     v = (v & ~(0x3u | R5_BIT(2) | R5_BIT(3))) | R5_BIT(0) | R5_BIT(4);
     mmio_w32(R5_TCA_TCPC, v);
 
-    g_tca_acked = 0;
     for (uint32_t i = 0; i < 1000u; i++) {
         if (mmio_r32(R5_TCA_INTR_STS) & R5_BIT(0)) {
-            g_tca_acked = 1;
             mmio_set32(R5_TCA_SYNC_CFG0, R5_BIT(0));
             return;
         }

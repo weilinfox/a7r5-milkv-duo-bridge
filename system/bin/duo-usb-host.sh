@@ -380,7 +380,7 @@ switch_to_device() {
     fi
 
     if has_bound_udc; then
-        log_msg "USB Device (RNDIS) active (OTG role: $(read_otg_role), UDC bound). SSH IP: 192.168.42.1."
+        log_msg "USB Device (NCM/RNDIS) active (OTG role: $(read_otg_role), UDC bound). SSH IP: 192.168.42.1."
     else
         log_msg "WARN: USB Device mode requested (OTG role: $(read_otg_role)) but UDC is not bound yet."
     fi
