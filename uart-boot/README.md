@@ -2,7 +2,7 @@
 
 Standalone BootROM serial-boot injector and `"uart_boot 1"` 3-byte framed bridge server built specifically for **Milk-V Duo (CV1800B)** and **Milk-V Duo 256M (SG2002)** to boot a user-supplied Sony A7R V RAM payload over the camera's 1.8V Multi-port UART.
 
-> **Proprietary Payload Policy:** This repository does **not** distribute any Sony firmware, BootROM dumps, or RAM `fastboot.bin` binaries. Supply your own `--payload /path/to/fastboot.bin` and optionally pin its integrity digest with `--expected-sha256 <64hex>`.
+> **Clean-Room Policy & Required Local `--unlock-code`:** This repository builds its own clean-room `GPL-2.0-only` `camera-payload/build/fastboot.bin` (zero hardcoded Sony keys or firmware), and intentionally does **not** hardcode the 32-bit CXD90057 BootROM `SET_UNLOCK` value. On Sony A7R V (`ILCE-7RM5`), passing a valid `--unlock-code <u32>` (or setting `UNLOCK_CODE="0xXXXXXXXX"` in your local `/boot/r5-duo/r5-duo.conf` for headless autostart) is **required** for the BootROM to jump to `0xFE020000`. Obtain the value for your camera from the upstream reference repository [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE). You may also pin payload integrity with `--expected-sha256 <64hex>`.
 
 ---
 
@@ -85,10 +85,13 @@ make -C rtos-c906 host-check
   --uart /dev/ttyS2 \
   --reset-gpio 375 \
   --multi-en-gpio 373 \
+  --unlock-code 0xXXXXXXXX \
+  --transmit-start-ms 1200 \
   --payload /mnt/sd/r5-duo/fastboot.bin \
   --backend linux \
   --log-out /mnt/sd/r5-duo/logs/uart.log
 ```
+> Replace `0xXXXXXXXX` with the 32-bit BootROM unlock code from [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE). For headless autostart without typing CLI flags, set `UNLOCK_CODE="0xXXXXXXXX"` in your local `/boot/r5-duo/r5-duo.conf` (or `/mnt/sd/r5-duo/r5-duo.conf`).
 
 ### `"uart_boot 1"` 3-Byte Framed Bridge Server (`bridge`)
 Implements the 3-byte header `[type(1B), len_le16(2B)]` `"uart_boot 1"` wire protocol (`CMD_PING=0x01`, `CMD_RESET=0x02`, `CMD_CARRIER=0x03`, `CMD_BLOB=0x04`, `CMD_BAUD=0x05`, `CMD_UART=0x06`, `EVT_ACK=0x81`, `EVT_ERR=0x82`, `EVT_UART=0x83`) over TCP or serial/PTY:

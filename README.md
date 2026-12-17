@@ -2,10 +2,18 @@
 
 本独立项目专为 **Milk-V Duo（CV1800B / Duo 256M）** 设计，利用板载 **40-pin 排针 + 板载 Type-C（USB Host）+ 板载 MicroSD 卡槽 + 蓝色状态 LED + 双核异构 RISC-V（Linux 大核 + C906 实时小核）**，实现针对 **Sony A7R V（ILCE-7RM5）** 的 BootROM 底层串口 RAM 注入与高速 USB Fastboot 脱机只读备份、校验及开机自启动。
 
-> **安全原则**
+> **安全与硬件连接硬性规则（实机验证）**
 > 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
-> 2. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
-> 3. **完整内置且合规的相机载荷**：`camera-payload/`（独立 `GPL-2.0-only` 目录，无硬编码索尼密钥、无原厂固件）可由本仓库直接编译产出 `fastboot.bin`，运行时在相机内存动态推导 eMMC 解密密钥，并随 `install-to-duo.sh` 一键部署到 Milk-V Duo；如在配置中设置了 `PAYLOAD_SHA256` 或 `UNLOCK_CODE`，启动前会自动校验（兼容 Windows CRLF 换行）。
+> 2. **底板 `USB1` 与 Duo 本体 Type-C 严禁同时插线（哪怕空线也不行）**：在载板 `sony-injector` 上，`USB1` 的 `D+/D-` 与 Milk-V Duo 本体 Type-C 并联；**哪怕空闲口只插了一根另一头悬空的线缆**，也会形成高速开路短截线破坏信号完整性：
+>    - **Debug 模式（接电脑用 RNDIS / USB-NCM SSH `192.168.42.1`）**：必须**彻底拔空底板 `USB1`**（连悬空线都不能插），否则电脑端**不会出现 RNDIS / USB 网卡**；
+>    - **相机工作模式（`USB1` 接相机）**：必须**彻底拔空 Duo 本体 Type-C**（连悬空线都不能插），否则相机 USB 枚举会报 `device descriptor read/64, error -71`。
+> 3. **相机开机前必须先连好 `USB1` 与 Multi 线，且 Fastboot 走 Multi 15 针前排 USB 2.0**：
+>    - 裸机 Fastboot（`18d1:4ee0`）连接在相机的 **Multi 15 针接口前排 USB 2.0 引脚（`A1=5V, A2=D-, A3=D+, A5=GND`）**，**不是**相机侧面的 USB-C 口（冷复位阶段相机 USB-C 口仅枚举 `054C:0D68` / `054C:096F`）。
+>    - 请先在相机**关机状态**下插好底板 `USB1`（接相机 Multi 前排 USB 2.0）与 `Multi` 串口线，再将相机电源打到 **ON**；不要等相机开机进入正常拍照模式后再插 `USB1`。
+> 4. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
+> 5. **零硬编码密钥与必填 `UNLOCK_CODE`**：
+>    - `camera-payload/`（独立 `GPL-2.0-only` 目录，无硬编码索尼密钥、无原厂固件）可由本仓库直接编译产出 `fastboot.bin`，运行时在相机内存动态推导 eMMC 解密密钥，并随 `install-to-duo.sh` 一键部署到 Milk-V Duo；
+>    - **重要**：出于合规原则，本仓库**绝不内置** CXD90057 BootROM 的 32 位解锁码（模板 [r5-duo.conf](system/init/r5-duo.conf) 中默认留空 `UNLOCK_CODE=""`），但 A7R V BootROM 在缺少合法 `SET_UNLOCK` 时不会跳转执行 `fastboot.bin`（不填无法启动）。请用户自行参考上游仓库 [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE) 获取对应机型的 32 位解锁码，并填写到本地 Duo SD 卡的 `/boot/r5-duo/r5-duo.conf`（或 `/mnt/sd/r5-duo/r5-duo.conf`）中 `UNLOCK_CODE="0x..."`（写一次即可，脱机开机自启会自动读取，无需每次在命令行传参；支持 Windows CRLF 换行）。
 
 ---
 
@@ -63,17 +71,17 @@ milkv-duo-r5-bridge/
 |  | GP8 (Pin11) OE   (GPIO373)|                         |                      |
 |  +-------------+-------------+                         |                      |
 +----------------|---------------------------------------|----------------------+
-                 | 3.3V Logic                            | USB-C OTG + A-to-C
+                 | 3.3V Logic                            | Carrier USB1 (Host)
                  v                                       | (Fastboot 18d1:4ee0)
     +-------------------------+                          |
     | 1.8V Open-Drain / Level |  (Plan A: BAT54S+MOSFET  |
     |   Isolation Circuit     |   or Plan B: TXS0104E)   |
     +------------+------------+                          |
-                 | 1.8V Open-Drain (RX/TX/RESET/GND)     |
+                 | 1.8V Open-Drain (RX/TX/RESET/GND)     | USB 2.0 (A1/A2/A3/A5)
                  v                                       v
 +-------------------------------------------------------------------------------+
 |                         Sony A7R V (ILCE-7RM5)                                |
-|  [MULTI 15-Pin Port] BootROM 48000 baud RAM Entry    [USB-C Port] Fastboot    |
+|  [MULTI 15-Pin Rear Row] BootROM 48000 baud UART  [Front Row] USB 2.0 Fastboot|
 +-------------------------------------------------------------------------------+
 ```
 
@@ -117,7 +125,16 @@ sh system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries
 # 方式 B：离线写入本地挂载的 Milk-V Duo rootfs / boot 分区
 sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path/to/boot --require-binaries
 ```
-默认开启 `SW1`（`GP7`）开机按键检测（`ENABLE_MODE_BUTTON="1"`，按下进 Debug/Bridge 模式保留 RNDIS SSH，松开进 `readonly` 工作模式；若在无外部 10 kΩ 上拉电阻的裸板上使用，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `ENABLE_MODE_BUTTON="0"`）。如需配置 32 位 BootROM 解锁码，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `UNLOCK_CODE="0x..."`。部署完成后直接断电重启（不插 Multi 线即可看到 **1 Hz 慢闪待机**），完成硬件安全检查后再连接相机。
+默认开启 `SW1`（`GP7`）开机按键检测（`ENABLE_MODE_BUTTON="1"`，按下进 Debug/Bridge 模式保留 RNDIS/NCM SSH，松开进 `readonly` 工作模式；若在无外部 10 kΩ 上拉电阻的裸板上使用，可在 `/boot/r5-duo/r5-duo.conf` 中设置 `ENABLE_MODE_BUTTON="0"`）。
+
+> **部署后必做：填写本地 `UNLOCK_CODE`**
+> 本仓库不内置索尼 BootROM 解锁码，不填写 `UNLOCK_CODE` 相机 BootROM 不会跳转执行 `fastboot.bin`。请参考上游仓库 [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE) 获取对应机型的 32 位解锁码，写入 Milk-V Duo 上的 `/boot/r5-duo/r5-duo.conf`（或 `/mnt/sd/r5-duo/r5-duo.conf`）：
+> ```sh
+> UNLOCK_CODE="0xXXXXXXXX"
+> ```
+> 写好后保存并 `sync`，之后脱机开机自启会自动读取该配置，无需再从命令行传入 `--unlock-code`。
+
+部署并填好 `UNLOCK_CODE` 后直接断电重启（不插 Multi 线即可看到 **1 Hz 慢闪待机**），完成硬件安全检查后再连接相机。
 
 ---
 
@@ -125,9 +142,10 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 1. **开机隔离与自动扩容**：上电瞬间 `GP8 (MULTI_EN) = 0`（1.8V 转换器高阻隔离）、`GP6 (RESET)` 输入高阻；随后自动运行 `duo-expand-rootfs.sh --auto`，新烧录的大容量 SD 卡首次开机自动在线扩满 `/dev/mmcblk0p2`（已扩过则毫秒级跳过，全程无需 SSH）。
 2. **本地自检（不碰相机）**：检查 `fastboot.bin`（缺文件立即 **3 闪**）、运行时二进制/串口设备（异常立即 **5 闪**）与可用空间（自动扩容后仍不足 `64 MiB` 立即 **4 闪**，绝不自动删旧备份），随后切换 USB1 到 Host 模式。
-3. **插线顺序无关**：
-   - **先插相机再通电**：首次探测即捕获相机进入备份；
-   - **先通电再插相机**：未插相机时**不报错**，保持 `GP8=0` 隔离与 **1 Hz 慢闪待机**，每 4 秒温和探测一次，随时插上 Multi + USB-C 即可自动触发。
+3. **标准接线与上电顺序（务必遵守）**：
+   - 先确认 **Milk-V Duo 本体 Type-C 已彻底拔空**（不可与底板 `USB1` 同时插线，哪怕另一头悬空也不行）；
+   - 在相机**关机状态**下插好 **Multi 15 针线**（其中前排 USB 2.0 引脚 `A1/A2/A3/A5` 接至底板 `USB1`，后排 1.8V 串口经电平隔离接至 Duo）；
+   - 给 Milk-V Duo 上电（待机呈 **1 Hz 慢闪**，`GP8=0` 隔离），再把相机电源开关打到 **ON**（不要等相机进入拍照模式后再插 `USB1`），系统即自动复位注入并进入 Fastboot 备份。
 4. **双哈希冷重读校验与安全收尾**：检测到 `18d1:4ee0` 后切到 **5 Hz 快闪** → 检查看门狗并解析 `oem partition` 精确容量复检空间（不足则先安全重启相机再 **4 闪**）→ 以 `.part` 临时文件写入并同步流式计算 **SHA-256 + SHA-512** → `fsync` + 清页缓存后从 SD 卡冷重读复算双哈希 → 逐字节一致且收到 `OKAY` 才原子提交并生成 `SHA256SUMS.txt` / `SHA512SUMS.txt` / `LAST_STATUS.txt` → 自动重启相机、`GP8=0` 隔离、蓝灯**常亮**并停止探测。
 
 ---

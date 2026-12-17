@@ -22,7 +22,8 @@ endif
 
 TARGET        := duo_uart_boot
 HOST_TARGET   := duo_uart_boot.host
-SRCS          := duo_uart_boot.c uart_termios2.c gpio_ctrl.c rtos_mailbox.c sha256.c
+SRCS          := duo_uart_boot.c uart_termios2.c uart_dw_mmio.c gpio_ctrl.c rtos_mailbox.c sha256.c
+HDRS          := ../protocol.h uart_dw_mmio.h uart_termios2.h gpio_ctrl.h rtos_mailbox.h sha256.h
 OBJS          := $(SRCS:.c=.o)
 
 TEST_TARGET   := ../tests/test_uart_protocol
@@ -35,10 +36,10 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-$(HOST_TARGET): $(SRCS) ../protocol.h
+$(HOST_TARGET): $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LDFLAGS)
 
-%.o: %.c ../protocol.h
+%.o: %.c $(HDRS)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 selfcheck: $(HOST_TARGET)

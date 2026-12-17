@@ -109,11 +109,16 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
 /opt/r5-duo/bin/duo-usb-host.sh device
 ```
 
-**Important Hardware Note for Milk-V Duo USB Host:**
-- Provide 5V VBUS power to the USB-A Host port (for example via the Milk-V Duo IOB expansion board or an external 5V VBUS supply) when connecting the camera USB-C cable.
-- If you ever lock yourself out of RNDIS SSH while Milk-V Duo is in `readonly` / USB Host mode, either:
-  1. Connect to the **Debug UART0 console** (`GP12`/`GP13`, 115200 8N1) and run `/opt/r5-duo/bin/duo-usb-host.sh device`, **or**
-  2. Hold **`GP7` (Pin 10) LOW** during boot to enter `bridge` mode (which keeps RNDIS SSH enabled at `192.168.42.1`), **or**
+**Important Hardware Notes for Milk-V Duo & Carrier PCB (`sony-injector`):**
+- **NEVER plug cables into both carrier `USB1` and Milk-V Duo's onboard Type-C port at the same time — not even an unplugged/open-ended cable!** On the carrier PCB, `USB1` `D+/D-` is wired directly in parallel with Duo's onboard Type-C `D+/D-` pads (`CN1`/`CN2`). Leaving even an open-ended cable plugged into the unused port creates a high-speed stub / capacitive load that breaks USB signaling:
+  - **Debug / SSH mode (RNDIS / CDC-NCM `192.168.42.1`)**: Unplug `USB1` completely (not even an open-ended cable) before connecting Duo's onboard Type-C to your computer; otherwise RNDIS / USB-NCM Ethernet will **not appear** on the host PC.
+  - **Camera Host / Backup mode**: Unplug Duo's onboard Type-C completely before connecting `USB1` to the camera; otherwise camera enumeration fails with `usb 1-1: device descriptor read/64, error -71`.
+- **Fastboot (`18d1:4ee0`) runs over the Multi 15-pin front-row USB 2.0 pins (`A1=5V, A2=D-, A3=D+, A5=GND`), NOT the camera's side USB-C port**: During bare-metal BootROM/Fastboot startup, the camera's side USB-C port only exposes `054C:0D68` / `054C:096F` (HID), while Mira's DWC3 (`18d1:4ee0`) is wired directly to the Multi 15-pin front-row USB 2.0 pins (see [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)). Connect carrier `USB1` to the Multi front-row USB 2.0 breakout.
+- **Connect `USB1` (Multi front-row USB 2.0) and Multi UART BEFORE turning the camera power ON**: Plug the cables while the camera is powered OFF, then switch the camera ON. Hot-plugging `USB1` after the camera has already booted into shooting mode is unreliable and unsupported.
+- Provide 5V VBUS power to the USB Host port when connecting the camera Multi USB 2.0 cable.
+- If you ever lock yourself out of USB-NCM/RNDIS SSH while Milk-V Duo is in `readonly` / USB Host mode, either:
+  1. Connect to the **Debug UART0 console** (`USB2` onboard CH343G / `GP12`/`GP13`, 115200 8N1) and run `/opt/r5-duo/bin/duo-usb-host.sh device`, **or**
+  2. Hold **`SW1` / `GP7` (Pin 10) LOW** during boot to enter `bridge` mode (which keeps USB-NCM SSH enabled at `192.168.42.1`), **or**
   3. Edit `/mnt/sd/r5-duo/r5-duo.conf` on a computer to set `R5_MODE="bridge"`.
 
 ---
@@ -123,7 +128,7 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
 ```text
 /mnt/sd/r5-duo/
 ├── r5-duo.conf              # Optional user override config (editable on PC)
-├── fastboot.bin             # User-supplied Sony A7R V RAM payload (NEVER bundled)
+├── fastboot.bin             # Built from camera-payload/ (GPL-2.0-only, 0 hardcoded keys)
 ├── LAST_STATUS.txt          # Flat summary of most recent run (STATE, LED, FREE_MIB, BACKUP_DIR)
 ├── backups/
 │   └── seq_0001_YYYYMMDD-HHMMSS/ # Collision-free read-only backup folder
@@ -140,7 +145,9 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
     └── r5-duo-*.log         # Timestamped orchestrator logs
 ```
 
-> **Payload & Optional Config Policy:** `make build-fastboot` compiles `camera-payload/build/fastboot.bin` directly from this repository's `camera-payload/` (`GPL-2.0-only`, zero hardcoded Sony keys), and `install-to-duo.sh` automatically deploys it to `/mnt/sd/r5-duo/fastboot.bin` (and `/boot/r5-duo/fastboot.bin` when writable). If missing at boot in `readonly` mode, Milk-V Duo immediately flashes **3 blinks + 1.5s pause (`err-payload`)** and mirrors `LAST_STATUS.txt` to both `/mnt/sd/r5-duo/LAST_STATUS.txt` and `/boot/r5-duo/LAST_STATUS.txt`. Optional `PAYLOAD_SHA256` (64-hex pin), `UNLOCK_CODE` (32-bit BootROM unlock code such as `0x12345678`), and `ENABLE_MODE_BUTTON="0"` (if using a bare Duo without external pull-up on `GP7`) can be set in `/boot/r5-duo/r5-duo.conf` (CRLF-safe for macOS/Windows editing).
+> **Payload & Required Local `UNLOCK_CODE` Policy:** `make build-fastboot` compiles `camera-payload/build/fastboot.bin` directly from this repository's `camera-payload/` (`GPL-2.0-only`, zero hardcoded Sony keys), and `install-to-duo.sh` automatically deploys it to `/mnt/sd/r5-duo/fastboot.bin` (and `/boot/r5-duo/fastboot.bin` when writable). If missing at boot in `readonly` mode, Milk-V Duo immediately flashes **3 blinks + 1.5s pause (`err-payload`)** and mirrors `LAST_STATUS.txt` to both `/mnt/sd/r5-duo/LAST_STATUS.txt` and `/boot/r5-duo/LAST_STATUS.txt`.
+>
+> **Required on A7R V (`UNLOCK_CODE`):** Because this clean-room repository intentionally omits proprietary Sony constants, `UNLOCK_CODE=""` is blank in the template. However, the CXD90057 BootROM requires a valid 32-bit `SET_UNLOCK` record before jumping to `fastboot.bin` (`0xFE020000`) — leaving it blank will not boot Fastboot. Obtain the 32-bit unlock code for your camera model from the upstream reference repository [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE) and set `UNLOCK_CODE="0xXXXXXXXX"` once in your local `/boot/r5-duo/r5-duo.conf` (or `/mnt/sd/r5-duo/r5-duo.conf`, CRLF-safe for macOS/Windows editing). Optional `PAYLOAD_SHA256` (64-hex pin) and `ENABLE_MODE_BUTTON="0"` (if using a bare Duo without external pull-up on `GP7`) can also be configured in the same file.
 
 ---
 

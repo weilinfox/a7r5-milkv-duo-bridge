@@ -72,7 +72,7 @@ static const uint8_t g_dev_desc[18] = {
     1                   /* 1 configuration */
 };
 
-static const uint8_t g_cfg_desc[32] = {
+static uint8_t g_cfg_desc[32] = {
     9, 0x02, 32, 0, 1, 1, 0, 0x80, 0xFA,
     9, 0x04, 0, 0, 2, 0xFF, 0x42, 0x03, 0,
     7, 0x05, 0x01, 0x02, (BULK_MPS & 0xFF), (BULK_MPS >> 8), 0,
@@ -96,12 +96,15 @@ static const uint8_t g_str3[] = {
 
 /* Controller & EP0 state */
 static uint32_t g_evt_pos;
+static int g_tca_acked;
 static int g_is_usb31;
 static int g_configured;
 static int g_enable_bulk_pending;
 static int g_bulk_ready;
+static uint32_t g_bulk_mps = BULK_MPS;
 static int g_bulk_out_armed;
 static int g_bulk_out_done;
+static uint32_t g_bulk_out_req;
 static uint32_t g_bulk_out_got;
 static uint32_t g_bulk_out_rsc;
 static int g_bulk_in_busy;
@@ -205,10 +208,11 @@ static void bulk_abort_transfers(void)
 
 static void ep0_abort_transfers(void)
 {
-    if (g_ep0_out_active) {
+    /* Avoid ENDXFER on an idle EP0 SETUP TRB during USBRst (can stall DEPCMD) */
+    if (g_ep0_out_active && g_ep0_state != EP0_ST_SETUP) {
         ep_end_xfer(EP0_OUT_PHYS, g_ep0_out_rsc);
-        g_ep0_out_active = 0;
     }
+    g_ep0_out_active = 0;
     if (g_ep0_in_active) {
         ep_end_xfer(EP0_IN_PHYS, g_ep0_in_rsc);
         g_ep0_in_active = 0;
@@ -293,6 +297,7 @@ static void bulk_arm_rx(void *buf, uint32_t len)
     g_bulk_trb[0].size = len & 0x00FFFFFFu;
     g_bulk_trb[0].ctrl = TRB_NORMAL | TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI;
     g_bulk_out_done = 0;
+    g_bulk_out_req = len;
     g_bulk_out_got = 0u;
     g_bulk_out_armed = (ep_start_trb(EP_BULK_OUT_PHYS, &g_bulk_trb[0], &g_bulk_out_rsc) == 0);
 }
@@ -304,17 +309,17 @@ static void bulk_enable_now(void)
     if (depcmd(EP0_OUT_PHYS, DEPCMD_STARTCFG | (2u << 16), 0u, 0u, 0u) != 0) {
         return;
     }
-    if (ep_configure(EP_BULK_OUT_PHYS, 2u, BULK_MPS, 0) != 0) {
+    if (ep_configure(EP_BULK_OUT_PHYS, 2u, g_bulk_mps, 0) != 0) {
         return;
     }
-    if (ep_configure(EP_BULK_IN_PHYS, 2u, BULK_MPS, 0) != 0) {
+    if (ep_configure(EP_BULK_IN_PHYS, 2u, g_bulk_mps, 0) != 0) {
         return;
     }
     (void)depcmd(EP_BULK_OUT_PHYS, DEPCMD_CLEARSTALL, 0u, 0u, 0u);
     (void)depcmd(EP_BULK_IN_PHYS, DEPCMD_CLEARSTALL, 0u, 0u, 0u);
     mmio_set32(R5_DWC3_DALEPENA, R5_BIT(EP_BULK_OUT_PHYS) | R5_BIT(EP_BULK_IN_PHYS));
     g_bulk_ready = 1;
-    bulk_arm_rx(g_cmd_rx_buf, BULK_MPS);
+    bulk_arm_rx(g_cmd_rx_buf, g_bulk_mps);
 }
 
 static int parse_std_setup(void)
@@ -438,21 +443,51 @@ static void handle_bus_reset(void)
     g_ep0_tx_ptr = NULL;
     g_ep0_tx_len = 0u;
     r5_fastboot_on_reset();
-    (void)ep0_init();
+    /*
+     * Per Synopsys DWC3 Databook §8.1.2, EP0 stays configured across USB bus
+     * resets: never issue DEPSTARTCFG/DEPCFG(INIT) on top of an active EP0
+     * SETUP transfer (which wedges EP0 on subsequent enumerations/replugs).
+     * Abort only in-flight DATA/STATUS phases and re-arm SETUP if idle.
+     */
+    if (g_ep0_in_active) {
+        ep_end_xfer(EP0_IN_PHYS, g_ep0_in_rsc);
+        g_ep0_in_active = 0;
+    }
+    if (g_ep0_out_active && g_ep0_state != EP0_ST_SETUP) {
+        ep_end_xfer(EP0_OUT_PHYS, g_ep0_out_rsc);
+        g_ep0_out_active = 0;
+    }
+    if (!g_ep0_out_active) {
+        ep0_arm_setup();
+    }
 }
 
 static void dispatch_event(uint32_t evt)
 {
     if (evt & 1u) {
-        uint32_t devt = (evt >> 1) & 0x7Fu;
+        /* DWC3 Non-EP event: bits[7:1]=0 is DEVT; bits[11:8]=event type */
+        if (((evt >> 1) & 0x7Fu) != 0u) {
+            return;
+        }
+        uint32_t devt = (evt >> 8) & 0x0Fu;
         if (devt == 0u) {
             handle_disconnect();
         } else if (devt == 1u) {
             handle_bus_reset();
         } else if (devt == 2u) {
-            /* CONNECT_DONE: refresh EP0 MPS */
-            (void)ep_configure(EP0_OUT_PHYS, 0u, EP0_MPS, 1);
-            (void)ep_configure(EP0_IN_PHYS, 0u, EP0_MPS, 1);
+            /* CONNECT_DONE: adapt EP0 and Bulk MPS to actual negotiated speed */
+            uint32_t spd = mmio_r32(R5_DWC3_DSTS) & 7u;
+            uint32_t ep0_mps = (spd == 2u) ? 8u : EP0_MPS;
+            g_bulk_mps = (spd == 0u) ? BULK_MPS : 64u;
+            g_cfg_desc[22] = (uint8_t)(g_bulk_mps & 0xFFu);
+            g_cfg_desc[23] = (uint8_t)(g_bulk_mps >> 8);
+            g_cfg_desc[29] = (uint8_t)(g_bulk_mps & 0xFFu);
+            g_cfg_desc[30] = (uint8_t)(g_bulk_mps >> 8);
+            (void)ep_configure(EP0_OUT_PHYS, 0u, ep0_mps, 1);
+            (void)ep_configure(EP0_IN_PHYS, 0u, ep0_mps, 1);
+            if (!g_ep0_out_active) {
+                ep0_arm_setup();
+            }
         }
         return;
     }
@@ -502,9 +537,9 @@ static void dispatch_event(uint32_t evt)
     if (ep == EP_BULK_OUT_PHYS && (type == 1u || type == 2u)) {
         r5_dsb();
         uint32_t rem = g_bulk_trb[0].size & 0x00FFFFFFu;
-        uint32_t req = (g_bulk_trb[0].bpl == (uint32_t)(uintptr_t)g_cmd_rx_buf) ? BULK_MPS : 0u;
+        uint32_t req = g_bulk_out_req;
         g_bulk_out_armed = 0;
-        g_bulk_out_got = (req >= rem) ? (req - rem) : rem;
+        g_bulk_out_got = (req >= rem) ? (req - rem) : 0u;
         g_bulk_out_done = 1;
         r5_led_blink_activity();
     } else if (ep == EP_BULK_IN_PHYS && (type == 1u || type == 2u)) {
@@ -546,8 +581,10 @@ static void usb_tca_setup(void)
     v = (v & ~(0x3u | R5_BIT(2) | R5_BIT(3))) | R5_BIT(0) | R5_BIT(4);
     mmio_w32(R5_TCA_TCPC, v);
 
+    g_tca_acked = 0;
     for (uint32_t i = 0; i < 1000u; i++) {
         if (mmio_r32(R5_TCA_INTR_STS) & R5_BIT(0)) {
+            g_tca_acked = 1;
             mmio_set32(R5_TCA_SYNC_CFG0, R5_BIT(0));
             return;
         }
@@ -694,7 +731,8 @@ int r5_usb_bulk_send(const void *buf, uint32_t len)
 
 int r5_usb_bulk_recv(void *buf, uint32_t max_len, uint32_t *out_len)
 {
-    uint32_t aligned = (max_len + BULK_MPS - 1u) & ~(BULK_MPS - 1u);
+    uint32_t mps = (g_bulk_mps > 0u) ? g_bulk_mps : BULK_MPS;
+    uint32_t aligned = (max_len + mps - 1u) & ~(mps - 1u);
     if (!g_bulk_ready) {
         return -1;
     }
@@ -704,6 +742,7 @@ int r5_usb_bulk_recv(void *buf, uint32_t max_len, uint32_t *out_len)
     g_bulk_trb[0].size = aligned & 0x00FFFFFFu;
     g_bulk_trb[0].ctrl = TRB_NORMAL | TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI;
     g_bulk_out_done = 0;
+    g_bulk_out_req = aligned;
     g_bulk_out_armed = 1;
     if (ep_start_trb(EP_BULK_OUT_PHYS, &g_bulk_trb[0], &g_bulk_out_rsc) != 0) {
         g_bulk_out_armed = 0;
@@ -759,7 +798,7 @@ void r5_usb_poll_loop(void)
                 r5_fastboot_on_command(g_cmd_rx_buf, n);
             }
             if (g_bulk_ready && !g_bulk_out_armed) {
-                bulk_arm_rx(g_cmd_rx_buf, BULK_MPS);
+                bulk_arm_rx(g_cmd_rx_buf, g_bulk_mps);
             }
         }
         r5_led_tick_activity();

@@ -22,6 +22,7 @@
 #include "gpio_ctrl.h"
 #include "rtos_mailbox.h"
 #include "sha256.h"
+#include "uart_dw_mmio.h"
 #include "uart_termios2.h"
 
 #include <arpa/inet.h>
@@ -38,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -127,8 +129,11 @@ typedef struct {
     bool               reset_open;
     bool               reset_allowed;
     bool               multi_en_open;
+    int                uart_lock_fd;
 
-    /* Linux backend continuous 48000-baud 8O1 carrier worker */
+    /* Linux backend continuous BootROM carrier worker + optional DW-APB MMIO */
+    duo_dw_uart_t      dw;
+    bool               use_dw_mmio;
     pthread_mutex_t    tx_lock;
     pthread_t          carrier_thread;
     _Atomic bool       carrier_thread_running;
@@ -147,13 +152,22 @@ static void *linux_carrier_worker(void *arg)
 
     while (hw->carrier_thread_running && !g_stop) {
         if (hw->carrier_enabled && !hw->tx_paused && hw->uart_open) {
+            bool paced_mmio = false;
             pthread_mutex_lock(&hw->tx_lock);
             if (hw->carrier_enabled && !hw->tx_paused) {
-                (void)duo_uart_write_all(&hw->uart, burst, sizeof(burst));
-                (void)duo_uart_drain(&hw->uart);
+                if (hw->use_dw_mmio && hw->dw.active) {
+                    /* Keep 48 B (~12 ms) buffered in 64 B FIFO -> zero gap, <5% CPU */
+                    (void)duo_dw_uart_prime_carrier(&hw->dw, 48U);
+                    paced_mmio = true;
+                } else {
+                    (void)duo_uart_write_all(&hw->uart, burst, sizeof(burst));
+                    (void)duo_uart_drain(&hw->uart);
+                }
             }
             pthread_mutex_unlock(&hw->tx_lock);
-            if (hw->tx_paused) {
+            if (paced_mmio) {
+                msleep(2);
+            } else if (hw->tx_paused) {
                 msleep(1);
             }
         } else {
@@ -181,6 +195,8 @@ static int hw_init(duo_hw_ctx_t *hw,
     memset(hw, 0, sizeof(*hw));
     hw->kind = kind;
     hw->uart.fd = -1;
+    hw->uart_lock_fd = -1;
+    hw->dw.mem_fd = -1;
     hw->reset_gpio.gpio_num = -1;
     hw->reset_allowed = (reset_gpio >= 0);
     hw->multi_en_gpio.gpio_num = -1;
@@ -189,6 +205,22 @@ static int hw_init(duo_hw_ctx_t *hw,
 
     if (kind == BACKEND_DRYRUN) {
         return 0;
+    }
+
+    /* Acquire exclusive lock BEFORE touching MULTI_EN, RESET, or opening /dev/ttyS2 */
+    {
+        int lfd = open("/tmp/r5-duo-uart.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (lfd >= 0) {
+            if (flock(lfd, LOCK_EX | LOCK_NB) < 0) {
+                fprintf(stderr,
+                        "[duo] error: UART %s is busy (another duo_uart_boot is running; stop S99z-r5-duo-bridge first)\n",
+                        uart_dev ? uart_dev : DUO_DEFAULT_UART_DEV);
+                close(lfd);
+                errno = EBUSY;
+                return -1;
+            }
+            hw->uart_lock_fd = lfd;
+        }
     }
 
     if (multi_en_gpio >= 0) {
@@ -223,6 +255,10 @@ static int hw_init(duo_hw_ctx_t *hw,
                 duo_multi_en_deinit(&hw->multi_en_gpio);
                 hw->multi_en_open = false;
             }
+            if (hw->uart_lock_fd >= 0) {
+                close(hw->uart_lock_fd);
+                hw->uart_lock_fd = -1;
+            }
             return -1;
         }
         fprintf(stderr,
@@ -242,6 +278,10 @@ static int hw_init(duo_hw_ctx_t *hw,
             duo_multi_en_deinit(&hw->multi_en_gpio);
             hw->multi_en_open = false;
         }
+        if (hw->uart_lock_fd >= 0) {
+            close(hw->uart_lock_fd);
+            hw->uart_lock_fd = -1;
+        }
         return -1;
     }
     hw->uart_open = true;
@@ -258,6 +298,10 @@ static int hw_init(duo_hw_ctx_t *hw,
                 duo_multi_en_deinit(&hw->multi_en_gpio);
                 hw->multi_en_open = false;
             }
+            if (hw->uart_lock_fd >= 0) {
+                close(hw->uart_lock_fd);
+                hw->uart_lock_fd = -1;
+            }
             return -1;
         }
         hw->reset_open = true;
@@ -273,6 +317,10 @@ static int hw_init(duo_hw_ctx_t *hw,
         if (hw->multi_en_open) {
             duo_multi_en_deinit(&hw->multi_en_gpio);
             hw->multi_en_open = false;
+        }
+        if (hw->uart_lock_fd >= 0) {
+            close(hw->uart_lock_fd);
+            hw->uart_lock_fd = -1;
         }
         return -1;
     }
@@ -297,6 +345,10 @@ static void hw_cleanup(duo_hw_ctx_t *hw)
         (void)duo_rtos_mbox_set_baud(&hw->mbox, 0);
         duo_rtos_mbox_close(&hw->mbox);
     }
+    if (hw->use_dw_mmio || hw->dw.active) {
+        duo_dw_uart_release(&hw->dw);
+        hw->use_dw_mmio = false;
+    }
     if (hw->reset_open) {
         duo_reset_deinit(&hw->reset_gpio);
         hw->reset_open = false;
@@ -308,6 +360,10 @@ static void hw_cleanup(duo_hw_ctx_t *hw)
     if (hw->multi_en_open) {
         duo_multi_en_deinit(&hw->multi_en_gpio);
         hw->multi_en_open = false;
+    }
+    if (hw->uart_lock_fd >= 0) {
+        close(hw->uart_lock_fd);
+        hw->uart_lock_fd = -1;
     }
     pthread_mutex_destroy(&hw->tx_lock);
 }
@@ -354,14 +410,28 @@ static int hw_set_carrier(duo_hw_ctx_t *hw, bool enable)
 
     hw->tx_paused = true;
     pthread_mutex_lock(&hw->tx_lock);
-    if (enable && (hw->active_baud != BROM_BAUD_RATE || !hw->active_odd_parity)) {
-        if (duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true) < 0) {
-            pthread_mutex_unlock(&hw->tx_lock);
-            hw->tx_paused = false;
-            return -1;
+    if (enable) {
+        if (!hw->dw.active && duo_dw_uart_acquire(&hw->dw, hw->uart.dev_path) == 0) {
+            hw->use_dw_mmio = true;
         }
-        hw->active_baud = BROM_BAUD_RATE;
-        hw->active_odd_parity = true;
+        if (hw->use_dw_mmio && hw->dw.active) {
+            if (duo_dw_uart_prime_carrier(&hw->dw, 24U) < 0) {
+                duo_dw_uart_release(&hw->dw);
+                hw->use_dw_mmio = false;
+            }
+        }
+        if (!hw->use_dw_mmio && (hw->active_baud != BROM_BAUD_RATE || !hw->active_odd_parity)) {
+            if (duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true) < 0) {
+                pthread_mutex_unlock(&hw->tx_lock);
+                hw->tx_paused = false;
+                return -1;
+            }
+            hw->active_baud = BROM_BAUD_RATE;
+            hw->active_odd_parity = true;
+        }
+    } else if (hw->use_dw_mmio || hw->dw.active) {
+        duo_dw_uart_release(&hw->dw);
+        hw->use_dw_mmio = false;
     }
     hw->carrier_enabled = enable;
     hw->carrier_last_activity_ms = monotonic_ms();
@@ -384,24 +454,32 @@ static int hw_tx_blob(duo_hw_ctx_t *hw, const uint8_t *data, size_t len)
         return rc;
     }
 
-    /*
-     * Pause linux_carrier_worker before locking so carrier bursts never starve
-     * or interleave with the BootROM record. Emit the mandatory 30-cycle 2 kHz
-     * preamble using exact 20000 baud 8N1 0xF0 (5 bits LOW = 250.0 us,
-     * 5 bits HIGH = 250.0 us), then switch back to 48000 8O1 for the record.
-     */
+    hw->tx_paused = true;
+    pthread_mutex_lock(&hw->tx_lock);
+
+    if (hw->use_dw_mmio && hw->dw.active) {
+        int rc = duo_dw_uart_tx_record(&hw->dw, data, len, &g_stop);
+        if (rc == 0) {
+            hw->carrier_last_activity_ms = monotonic_ms();
+            if (hw->carrier_enabled) {
+                (void)duo_dw_uart_prime_carrier(&hw->dw, 32U);
+            }
+        }
+        pthread_mutex_unlock(&hw->tx_lock);
+        hw->tx_paused = false;
+        return rc;
+    }
+
+    /* Fallback Linux termios2 path (non-CV1800B hosts / dry-run environments) */
     uint8_t preamble[BROM_PREAMBLE_BYTES];
     memset(preamble, BROM_PREAMBLE_BYTE, sizeof(preamble));
 
-    hw->tx_paused = true;
-    pthread_mutex_lock(&hw->tx_lock);
     int rc = duo_uart_set_config(&hw->uart, BROM_PREAMBLE_BAUD_RATE, false);
     if (rc == 0) {
         hw->active_baud = BROM_PREAMBLE_BAUD_RATE;
         hw->active_odd_parity = false;
         rc = duo_uart_write_all(&hw->uart, preamble, sizeof(preamble));
     }
-    /* TCSETSW2 inside duo_uart_set_config drains preamble TX once before switching baud */
     if (rc == 0) {
         rc = duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true);
     }
@@ -415,7 +493,6 @@ static int hw_tx_blob(duo_hw_ctx_t *hw, const uint8_t *data, size_t len)
         hw->carrier_last_activity_ms = monotonic_ms();
     } else if (hw->carrier_enabled &&
                (hw->active_baud != BROM_BAUD_RATE || !hw->active_odd_parity)) {
-        /* Never leave hardware UART stuck at 20000 8N1 after a partial TX error */
         if (duo_uart_set_config(&hw->uart, BROM_BAUD_RATE, true) == 0) {
             hw->active_baud = BROM_BAUD_RATE;
             hw->active_odd_parity = true;
@@ -450,7 +527,12 @@ static int hw_set_baud(duo_hw_ctx_t *hw, uint32_t baud)
     hw->tx_paused = true;
     pthread_mutex_lock(&hw->tx_lock);
     hw->carrier_enabled = false;
-    (void)duo_uart_drain(&hw->uart);
+    if (hw->use_dw_mmio || hw->dw.active) {
+        duo_dw_uart_release(&hw->dw);
+        hw->use_dw_mmio = false;
+    } else {
+        (void)duo_uart_drain(&hw->uart);
+    }
     int rc = duo_uart_set_config(&hw->uart, baud, false);
     if (rc == 0) {
         hw->active_baud = baud;
@@ -577,6 +659,7 @@ static int cmd_inject(int argc, char **argv)
     uint32_t load_addr = BROM_DEFAULT_ESRAM_LOAD_ADDR;
     uint32_t entry_addr = BROM_DEFAULT_ESRAM_LOAD_ADDR;
     uint32_t unlock_code = 0U;
+    uint32_t brom_baud = BROM_BAUD_RATE;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--uart") == 0 && i + 1 < argc) {
@@ -649,6 +732,11 @@ static int cmd_inject(int argc, char **argv)
                 return 2;
             }
             has_unlock_code = true;
+        } else if (strcmp(argv[i], "--brom-baud") == 0 && i + 1 < argc) {
+            if (parse_u32_strict(argv[++i], &brom_baud) < 0 || brom_baud < 9600U || brom_baud > 230400U) {
+                fprintf(stderr, "error: invalid --brom-baud '%s'\n", argv[i]);
+                return 2;
+            }
         } else {
             fprintf(stderr, "Unknown or incomplete inject option: %s\n", argv[i]);
             return 2;
@@ -657,6 +745,17 @@ static int cmd_inject(int argc, char **argv)
 
     if (!has_entry_addr) {
         entry_addr = load_addr;
+    }
+
+    if (!has_unlock_code) {
+        const char *env_unlock = getenv("R5_UNLOCK_CODE");
+        if (env_unlock != NULL && env_unlock[0] != '\0') {
+            if (parse_u32_strict(env_unlock, &unlock_code) < 0) {
+                fprintf(stderr, "error: invalid R5_UNLOCK_CODE '%s'\n", env_unlock);
+                return 2;
+            }
+            has_unlock_code = true;
+        }
     }
 
     if (!payload_path) {
@@ -749,6 +848,7 @@ static int cmd_inject(int argc, char **argv)
 
     int exit_code = 4;
     FILE *log_fp = NULL;
+
     if (log_out_path) {
         log_fp = fopen(log_out_path, "wb");
         if (!log_fp) {
@@ -758,30 +858,20 @@ static int cmd_inject(int argc, char **argv)
         }
     }
 
-    fprintf(stderr, "[duo] sequence: %s (48000 baud -> 115200 baud)\n",
-            carrier_before_reset ? "carrier_before_reset" : "reset_before_carrier");
-
-    if (carrier_before_reset) {
-        if (hw_set_carrier(&hw, true) < 0) {
-            fprintf(stderr, "[duo] error: carrier(1) failed: %s\n", strerror(errno));
-            goto cleanup;
-        }
-        if (hw_reset_pulse(&hw, reset_ms) < 0) {
-            fprintf(stderr, "[duo] error: reset() failed: %s\n", strerror(errno));
-            goto cleanup;
-        }
-    } else {
-        if (hw_reset_pulse(&hw, reset_ms) < 0) {
-            fprintf(stderr, "[duo] error: reset() failed: %s\n", strerror(errno));
-            goto cleanup;
-        }
-        if (hw_set_carrier(&hw, true) < 0) {
-            fprintf(stderr, "[duo] error: carrier(1) failed: %s\n", strerror(errno));
-            goto cleanup;
-        }
+    if (hw.kind == BACKEND_LINUX && duo_dw_uart_acquire(&hw.dw, uart_dev) == 0) {
+        hw.use_dw_mmio = true;
+        hw.dw.brom_baud = brom_baud;
+        fprintf(stderr,
+                "[duo] DW-APB UART MMIO real-time TX active (0x%08x, base_baud=%u, fifo=%u, dlf_bits=%u, data_baud=%u)\n",
+                (unsigned)hw.dw.phys_base,
+                (unsigned)hw.dw.base_baud,
+                (unsigned)hw.dw.fifo_depth,
+                (unsigned)hw.dw.dlf_size,
+                (unsigned)brom_baud);
     }
 
-    msleep(transmit_start_ms);
+    fprintf(stderr, "[duo] sequence: %s (48000 baud -> 115200 baud)\n",
+            carrier_before_reset ? "carrier_before_reset" : "reset_before_carrier");
 
     brom_script_iter_t it;
     brom_script_iter_init(&it, payload, payload_len, load_addr, entry_addr,
@@ -792,19 +882,123 @@ static int cmd_inject(int argc, char **argv)
     uint8_t rec_buf[BROM_MAX_RECORD_SIZE];
     size_t rec_len = 0;
 
-    while (!g_stop && (rec_len = brom_script_iter_next(&it, rec_buf, sizeof(rec_buf))) > 0) {
-        if (hw_tx_blob(&hw, rec_buf, rec_len) < 0) {
-            fprintf(stderr, "[duo] error: blob tx failed at record %zu/%zu: %s\n",
-                    sent_recs + 1U, total_recs, strerror(errno));
+    if (hw.use_dw_mmio && hw.dw.active) {
+        if (carrier_before_reset) {
+            /* Leave 24 carrier bytes (~6 ms) buffered across RESET GPIO syscalls */
+            if (duo_dw_uart_run_carrier_ms(&hw.dw, 50U, true, &g_stop) < 0) {
+                fprintf(stderr, "[duo] error: pre-reset carrier failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+            if (!hw.reset_open) {
+                errno = ENODEV;
+                fprintf(stderr, "[duo] error: reset assert failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+            if (duo_reset_assert_low(&hw.reset_gpio) < 0) {
+                fprintf(stderr, "[duo] error: reset assert failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+            if (duo_dw_uart_run_carrier_ms(&hw.dw,
+                                           reset_ms > 0U ? reset_ms : BROM_DEFAULT_RESET_MS,
+                                           true, &g_stop) < 0) {
+                (void)duo_reset_release_hiz(&hw.reset_gpio);
+                fprintf(stderr, "[duo] error: carrier during reset failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+            if (duo_reset_release_hiz(&hw.reset_gpio) < 0) {
+                fprintf(stderr, "[duo] error: reset release failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+        } else {
+            /* Pre-configure 4 kHz carrier mode BEFORE reset so TX starts < 1 us after release */
+            if (duo_dw_uart_set_mode(&hw.dw, DW_CARRIER_BAUD_HZ, false) < 0) {
+                fprintf(stderr, "[duo] error: carrier mode setup failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+            if (hw_reset_pulse(&hw, reset_ms) < 0) {
+                fprintf(stderr, "[duo] error: reset() failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+        }
+
+        if (duo_dw_uart_run_carrier_ms(&hw.dw, transmit_start_ms, false, &g_stop) < 0) {
+            fprintf(stderr, "[duo] error: boot carrier failed: %s\n", strerror(errno));
             goto cleanup;
         }
-        sent_recs++;
-        if (record_gap_ms > 0) {
-            msleep(record_gap_ms);
+
+        while (!g_stop && (rec_len = brom_script_iter_next(&it, rec_buf, sizeof(rec_buf))) > 0) {
+            if (duo_dw_uart_tx_record(&hw.dw, rec_buf, rec_len, &g_stop) < 0) {
+                fprintf(stderr, "[duo] error: mmio blob tx failed at record %zu/%zu: %s\n",
+                        sent_recs + 1U, total_recs, strerror(errno));
+                goto cleanup;
+            }
+            sent_recs++;
+            /*
+             * Emit trailing 4 kHz carrier after EVERY record, INCLUDING the final
+             * END_MARKER record! The serial receiver checks for a trailing falling
+             * edge within ~91 us after the stop bit of each record's final byte
+             * (matching serialboot.pio `jmp carrier` and ram_boot.py `RECORD_GAP`).
+             */
+            uint32_t gap_ms = (sent_recs < total_recs) ? record_gap_ms : 5U;
+            if (gap_ms > 0U) {
+                if (duo_dw_uart_run_carrier_ms(&hw.dw, gap_ms, false, &g_stop) < 0) {
+                    fprintf(stderr, "[duo] error: inter-record carrier failed: %s\n", strerror(errno));
+                    goto cleanup;
+                }
+            }
+        }
+
+        fprintf(stderr,
+                "[duo] mmio stats: fifo=%u max_switch_us=%u sleep_probe_us=%u max_sleep_us=%u pace_sleeps=%u tx_underflows=%u hires=%u busy_hits=%u srr_resets=%u\n",
+                (unsigned)hw.dw.fifo_depth,
+                (unsigned)hw.dw.max_switch_us,
+                (unsigned)hw.dw.sleep_probe_us,
+                (unsigned)hw.dw.max_sleep_us,
+                (unsigned)hw.dw.pace_sleeps,
+                (unsigned)hw.dw.tx_underflows,
+                hw.dw.hires_sleep_ok ? 1U : 0U,
+                (unsigned)hw.dw.busy_hits,
+                (unsigned)hw.dw.srr_resets);
+        duo_dw_uart_release(&hw.dw);
+        hw.use_dw_mmio = false;
+    } else {
+        if (carrier_before_reset) {
+            if (hw_set_carrier(&hw, true) < 0) {
+                fprintf(stderr, "[duo] error: carrier(1) failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+            if (hw_reset_pulse(&hw, reset_ms) < 0) {
+                fprintf(stderr, "[duo] error: reset() failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+        } else {
+            if (hw_reset_pulse(&hw, reset_ms) < 0) {
+                fprintf(stderr, "[duo] error: reset() failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+            if (hw_set_carrier(&hw, true) < 0) {
+                fprintf(stderr, "[duo] error: carrier(1) failed: %s\n", strerror(errno));
+                goto cleanup;
+            }
+        }
+
+        msleep(transmit_start_ms);
+
+        while (!g_stop && (rec_len = brom_script_iter_next(&it, rec_buf, sizeof(rec_buf))) > 0) {
+            if (hw_tx_blob(&hw, rec_buf, rec_len) < 0) {
+                fprintf(stderr, "[duo] error: blob tx failed at record %zu/%zu: %s\n",
+                        sent_recs + 1U, total_recs, strerror(errno));
+                goto cleanup;
+            }
+            sent_recs++;
+            if (record_gap_ms > 0) {
+                msleep(record_gap_ms);
+            }
         }
     }
 
     if (g_stop) {
+        exit_code = 130;
         goto cleanup;
     }
 
@@ -876,6 +1070,9 @@ static int cmd_inject(int argc, char **argv)
     }
 
 cleanup:
+    if (g_stop && exit_code != 0) {
+        exit_code = 130;
+    }
     if (log_fp) {
         fclose(log_fp);
     }
@@ -1390,7 +1587,7 @@ static void print_usage(const char *prog)
             "            [--backend linux|rtos|dry-run] [--fallback-linux]\n"
             "            [--carrier-before-reset] [--log-out uart.log]\n"
             "            [--wait-button] [--button-gpio 374]\n"
-            "            [--reset-ms 10] [--transmit-start-ms 500] [--record-gap-ms 15]\n"
+            "            [--reset-ms 10] [--transmit-start-ms 1200] [--record-gap-ms 15]\n"
             "            [--ready-timeout-ms 15000] [--load-addr 0xFE020000]\n"
             "            [--entry-addr 0xFE020000] [--unlock-code <u32>]\n"
             "  %s bridge [--listen-tcp 192.168.42.1:4800 | --listen-serial /dev/ttyGS0]\n"

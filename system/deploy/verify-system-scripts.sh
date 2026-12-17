@@ -256,10 +256,37 @@ else
     pass_check "install-to-duo.sh rejects >64 KiB file passed to --payload"
 fi
 
+if "${SYSTEM_DIR}/bin/duo-usb-host.sh" --dry-run reset-host 2>&1 | grep -q 'unbind/bind'; then
+    pass_check "duo-usb-host.sh --dry-run reset-host rebinds dwc2 host"
+else
+    fail_check "duo-usb-host.sh --dry-run reset-host rebinds dwc2 host"
+fi
+
+if "${SYSTEM_DIR}/bin/duo-usb-host.sh" --dry-run host 2>&1 | grep -q 'tear down any bound configfs gadget'; then
+    pass_check "duo-usb-host.sh --dry-run host always tears down configfs gadget"
+else
+    fail_check "duo-usb-host.sh --dry-run host always tears down configfs gadget"
+fi
+
 if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode readonly --backend c --once 2>&1 | grep -q 'oem dumpkey'; then
     pass_check "r5-duo-runner.sh --dry-run includes oem dumpkey"
 else
     fail_check "r5-duo-runner.sh --dry-run includes oem dumpkey"
+fi
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode bridge --once 2>&1 | grep -q 'UDC bound'; then
+    pass_check "r5-duo-runner.sh --mode bridge actively ensures USB Device (RNDIS) mode"
+else
+    fail_check "r5-duo-runner.sh --mode bridge actively ensures USB Device (RNDIS) mode"
+fi
+if "${SYSTEM_DIR}/bin/duo-usb-host.sh" --dry-run --config "$CONF_FILE" device 2>&1 | grep -q '/sys/class/udc'; then
+    pass_check "duo-usb-host.sh device checks UDC binding instead of stale usb0 presence"
+else
+    fail_check "duo-usb-host.sh device checks UDC binding instead of stale usb0 presence"
+fi
+if grep -q 'probe ncm' "${SYSTEM_DIR}/bin/duo-usb-host.sh"; then
+    pass_check "duo-usb-host.sh device prefers CDC-NCM (macOS/Linux/Win compatible) over RNDIS"
+else
+    fail_check "duo-usb-host.sh device prefers CDC-NCM (macOS/Linux/Win compatible) over RNDIS"
 fi
 rm -rf "$TMP_PAY_DIR"
 

@@ -1046,13 +1046,19 @@ probe_camera_into_fastboot() {
         log_msg "ERROR: duo_uart_boot rejected payload (rc=3): ${LAST_DUMP_ERR}"
         return 3
     elif [ "$inj_rc" -eq 0 ]; then
-        # Camera confirmed '[mira] fastboot ready' over UART -> wait full FASTBOOT_WAIT_SEC;
-        # do NOT repeatedly hard-reset if USB-C cable is missing/faulty!
-        log_msg "Camera reported '[mira] fastboot ready' on Multi UART; waiting up to ${FASTBOOT_WAIT_SEC}s for USB ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID}..."
+        # Camera confirmed '[mira] fastboot ready' over UART -> wait briefly; if dwc2
+        # port was powered down by a previous attempt-power-cycle, rebind dwc2 once.
+        log_msg "Camera reported '[mira] fastboot ready' on Multi UART; waiting for USB ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID}..."
+        if wait_for_fastboot_usb 4; then
+            return 0
+        fi
+        log_msg "USB ${FASTBOOT_USB_VID}:${FASTBOOT_USB_PID} not yet visible; resetting Milk-V Duo dwc2 Host controller..."
+        usb_bin="$(find_helper duo-usb-host.sh)"
+        run_helper "$usb_bin" reset-host || true
         if wait_for_fastboot_usb "$FASTBOOT_WAIT_SEC"; then
             return 0
         fi
-        LAST_DUMP_ERR="Camera booted fastboot on UART but USB 18d1:4ee0 did not enumerate (check USB-C cable)"
+        LAST_DUMP_ERR="Camera booted fastboot on UART but USB 18d1:4ee0 did not enumerate (check Multi front-row USB 2.0 cable to USB1)"
         log_msg "ERROR: ${LAST_DUMP_ERR}"
         return 5
     elif [ "$inj_rc" -ne 1 ]; then
@@ -1183,16 +1189,17 @@ run_readonly_mode() {
 
 run_bridge_mode() {
     log_msg "=== Starting UART BRIDGE mode (uart_boot 1) ==="
+    usb_bin="$(find_helper duo-usb-host.sh)"
     if [ "$BRIDGE_ENABLE_USB_HOST" = "1" ]; then
         log_msg "BRIDGE_ENABLE_USB_HOST=1: switching USB to Host mode as requested"
-        usb_bin="$(find_helper duo-usb-host.sh)"
         run_helper "$usb_bin" host || {
             log_msg "ERROR: Failed to enable USB Host in bridge mode"
             set_led err-io
             return 1
         }
     else
-        log_msg "Leaving Milk-V Duo USB unchanged (RNDIS SSH remains available if active)"
+        log_msg "Debug/Bridge mode: ensuring USB Device (RNDIS SSH) mode is active..."
+        run_helper "$usb_bin" device || log_msg "WARN: duo-usb-host.sh device returned non-zero; continuing bridge startup"
     fi
 
     set_led double
@@ -1206,6 +1213,21 @@ run_bridge_mode() {
         log_msg "ERROR: duo_uart_boot binary not found or not executable: ${DUO_UART_BOOT_BIN}"
         set_led err-io
         return 1
+    fi
+
+    # If BRIDGE_LISTEN_TCP binds a specific IP (e.g. 192.168.42.1:4800), wait briefly
+    # for usb0 to finish acquiring it so bind() does not fail with EADDRNOTAVAIL.
+    listen_ip="${BRIDGE_LISTEN_TCP%:*}"
+    if [ -n "$listen_ip" ] && [ "$listen_ip" != "0.0.0.0" ] && [ "$listen_ip" != "127.0.0.1" ]; then
+        wait_ip=0
+        while [ "$wait_ip" -lt 5 ]; do
+            if ip -4 addr show 2>/dev/null | grep -q "inet ${listen_ip}/" || \
+               ifconfig 2>/dev/null | grep -q "inet addr:${listen_ip} "; then
+                break
+            fi
+            sleep 1
+            wait_ip=$((wait_ip + 1))
+        done
     fi
 
     # Keep MULTI_EN=0 while idle; duo_uart_boot asserts MULTI_EN=1 only during active client commands
