@@ -121,7 +121,7 @@ make check
 编译产物全部零外部动态库依赖：
 - `uart-boot/linux/duo_uart_boot`（Milk-V Duo RISC-V 静态二进制）
 - `usb-fastboot/c/r5_fastboot_cli`（Milk-V Duo RISC-V 静态二进制）
-- `camera-payload/build/fastboot.bin`（相机侧 AArch64 裸机只读 Fastboot RAM 载荷，默认 Type-C 版约 `21.2 KiB`，Multi 版约 `20.6 KiB`）
+- `camera-payload/build/fastboot.bin`（相机侧 AArch64 裸机只读 Fastboot RAM 载荷，默认 Type-C 版约 `24.8 KiB`，Multi 版约 `24.2 KiB`）
 
 #### Fastboot USB 端口编译选项速查
 
@@ -183,7 +183,7 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 ## 脱机备份产物与校验文件
 
-每次成功完成脱机备份（蓝灯常亮；默认全盘模式 `BACKUP_SCOPE="full"` 约 **4~6 分钟**、总计约 `1.95 GiB`，可在 `r5-duo.conf` 设 `BACKUP_SCOPE="minimal"` 切回约 20 秒快速模式）后，SD 卡上 `/mnt/sd/r5-duo/backups/seq_NNNN_YYYYMMDD-HHMMSS/` 会保存一套只读、零覆写、经过传输与清缓存冷重读双哈希校验的完整镜像，同时在 `/mnt/sd/r5-duo/LAST_STATUS.txt`（及 `/boot/r5-duo/LAST_STATUS.txt`）记录最终状态：
+每次成功完成脱机备份（蓝灯常亮；默认全盘模式 `BACKUP_SCOPE="full"` 实测约 **20 分钟**、总计约 `1.95 GiB`——含 1.85 GiB 传输与 MicroSD 冷重读双哈希校验，建议保证相机电量 `>= 25%`；若只需日常快速备份，可在 `r5-duo.conf` 设 `BACKUP_SCOPE="minimal"` 切回约 **20 秒** 模式）后，SD 卡上 `/mnt/sd/r5-duo/backups/seq_NNNN_YYYYMMDD-HHMMSS/` 会保存一套只读、零覆写、经过传输与清缓存冷重读双哈希校验的完整镜像，同时在 `/mnt/sd/r5-duo/LAST_STATUS.txt`（及 `/boot/r5-duo/LAST_STATUS.txt`）记录最终状态：
 
 | 文件 | 说明 |
 |---|---|
@@ -208,7 +208,9 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 - **常见现象速查**：
   - **Debug 模式下电脑看不到 RNDIS / USB 网卡**：检查底板 `USB1` 是否还插着线（包括悬空线），必须完全拔空后重新上电；
   - **相机一直慢闪不进备份 / 相机红灯闪 12 下**：检查 `/mnt/sd/r5-duo/r5-duo.conf` 中是否已填写有效的 `UNLOCK_CODE="0x..."`（留空时 `LAST_STATUS.txt` 会记录 `WARN: UNLOCK_CODE not set`）；
-  - **`fastboot ready` 已打印但 `18d1:4ee0` 未枚举**：确认 `USB1` 接在相机**侧面 Type-C**（若编译了 `USB_PORT=multi` 则应接 Multi 前排 USB 2.0），且是在**相机开机前**已插好线、同时 Duo 本体 Type-C 已彻底拔空。
+  - **`fastboot ready` 已打印但 `18d1:4ee0` 未枚举**：确认 `USB1` 接在相机**侧面 Type-C**（若编译了 `USB_PORT=multi` 则应接 Multi 前排 USB 2.0），且是在**相机开机前**已插好线、同时 Duo 本体 Type-C 已彻底拔空；
+  - **首次亮 `MULTI_EN` 未开始、第二次亮时串口闪过 `usb 1-1: error -71` 后才进入快闪备份**：属正常自动容错（相机刚开机撞上首次轮询瞬态后走原厂引导，第二轮复位打断原厂 USB 触发 `error -71`，脚本随后自动执行 `reset-host` 恢复端口供电并进入高速备份）；
+  - **中途若发生空间不足（4 闪）或传输/校验异常（5 闪）**：脚本会自动发送 `reboot` 重启相机回原厂系统并拉低 `GP8=0` 隔离停机，绝不会循环复位或写入机内闪存。
 
 更完整的系统脚本、引脚定义、部署参数与排障说明见 [system/README.md](system/README.md)、[uart-boot/README.md](uart-boot/README.md)、[usb-fastboot/README.md](usb-fastboot/README.md) 与 [camera-payload/README.md](camera-payload/README.md)。
 
