@@ -165,8 +165,9 @@ Connect Milk-V Duo to your computer over USB (RNDIS SSH active), then run:
 # Preview deployment without modifying Milk-V Duo
 ./system/deploy/install-to-duo.sh --dry-run
 
-# Deploy scripts, compiled binaries, config, SysVinit service, and /mnt/system/auto.sh
-./system/deploy/install-to-duo.sh --host root@192.168.42.1
+# Deploy scripts, compiled binaries (including camera-payload/build/fastboot.bin),
+# config, SysVinit service, and /mnt/system/auto.sh
+./system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries
 ```
 
 ### Option B — Deploy Directly to a Mounted Milk-V Duo SD Card
@@ -206,7 +207,7 @@ Run the syntax, BusyBox POSIX compliance, safety-guard, and `--dry-run` verifica
 
 | Symptom | Likely Cause | Resolution |
 |---|---|---|
-| LED blinks **3× + pause** (`err-payload`) right after boot | Missing `/mnt/sd/r5-duo/fastboot.bin` | Place your own `fastboot.bin` at `/mnt/sd/r5-duo/fastboot.bin`. |
+| LED blinks **3× + pause** (`err-payload`) right after boot | Missing `/mnt/sd/r5-duo/fastboot.bin` | Build with `make build-fastboot` and deploy via `install-to-duo.sh` (or copy `camera-payload/build/fastboot.bin` to `/mnt/sd/r5-duo/fastboot.bin`). |
 | LED blinks **4× + pause** (`err-space`) | SD card full even after automatic boot-time rootfs expansion | Move old backups off `/mnt/sd/r5-duo/backups/` (existing backups are never auto-deleted). |
 | LED blinks **5× + pause** (`err-io`) | USB drop mid-backup, missing runtime binary/UART, or SD card cold-readback dual-hash mismatch | Re-seat USB/Multi cables, inspect SD card health, or check `/mnt/sd/r5-duo/LAST_STATUS.txt`. |
 | LED stays in **slow 1 Hz blink** (`slow`) | Standby: no camera `18d1:4ee0` enumerated yet (`GP8=0` isolated), or `UNLOCK_CODE` is blank in `r5-duo.conf` | Verify `UNLOCK_CODE="0x..."` is set in `/mnt/sd/r5-duo/r5-duo.conf`, unplug Duo onboard Type-C completely, connect Multi UART + camera side USB Type-C on `USB1` (or Multi front-row USB 2.0 if built with `USB_PORT=multi`) while camera is OFF, then turn camera ON. |

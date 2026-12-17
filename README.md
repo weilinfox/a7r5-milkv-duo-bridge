@@ -36,6 +36,7 @@ milkv-duo-r5-bridge/
 │   ├── python/                     # r5_duo_workflow.py（可选 Python 工作流，默认使用纯 C 后端）
 │   └── tests/test_fastboot_proto.c # Fastboot 协议、空间保护、双哈希与看门狗主机单元测试
 ├── camera-payload/                 # 相机侧 AArch64 裸机只读 Fastboot RAM 载荷源码（独立 GPL-2.0-only，0 硬编码密钥）
+│   ├── README.md                   # 相机载荷架构、侧面 Type-C / Multi 双路由配置与编译说明
 │   ├── LICENSE                     # GPL-2.0-only 独立许可声明
 │   ├── Makefile                    # 一键编译 camera-payload/build/fastboot.bin（支持 zig cc 与 aarch64-linux-gnu-gcc）
 │   ├── include/                    # 编译配置 r5_config.h（默认 Type-C 路由）、CXD90057 寄存器与内部接口
@@ -98,8 +99,8 @@ make check
 该命令依次完成：
 1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
 2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
-3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 60 项 `--dry-run`、CRLF 配置解析及安全负向测试；
-4. 编译并校验相机侧 AArch64 裸机载荷 `camera-payload/build/fastboot.bin`（入口 `0xFE020000`、体积 `<= 64 KiB`、内置 Mira/Cetus 标志）。
+3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 71 项 `--dry-run`、CRLF 配置解析及安全负向测试；
+4. 编译并校验相机侧 AArch64 裸机载荷 `camera-payload/build/fastboot.bin`（入口 `0xFE020000`、体积 `<= 64 KiB`、零 FP/NEON 指令、内置 Mira/Cetus 标志及实际编译 USB 端口一致性）。
 
 ### 2. 为 Milk-V Duo 与相机交叉编译全部产物
 - **Linux（Milk-V 官方工具链 + `aarch64-linux-gnu-gcc`）**：
@@ -120,7 +121,17 @@ make check
 编译产物全部零外部动态库依赖：
 - `uart-boot/linux/duo_uart_boot`（Milk-V Duo RISC-V 静态二进制）
 - `usb-fastboot/c/r5_fastboot_cli`（Milk-V Duo RISC-V 静态二进制）
-- `camera-payload/build/fastboot.bin`（相机侧 AArch64 裸机只读 Fastboot RAM 载荷）
+- `camera-payload/build/fastboot.bin`（相机侧 AArch64 裸机只读 Fastboot RAM 载荷，默认 Type-C 版约 `21.2 KiB`，Multi 版约 `20.6 KiB`）
+
+#### Fastboot USB 端口编译选项速查
+
+| 编译命令 / 宏配置 | Fastboot (`18d1:4ee0`) 物理端口 | 适用接线方式 |
+|---|---|---|
+| `make build-fastboot`（默认，`R5_USB_PORT_TYPEC=1`） | **相机机身侧面 USB Type-C**（480 Mbps HS，CC1/CC2 每 `1500 ms` 自动翻转） | Multi 只接后排 4 根 1.8V 串口线；底板 `USB1` 用普通双头 Type-C 线接相机侧面 Type-C 口（正反插均可） |
+| `make build-fastboot TYPEC_CC=cc1` 或 `cc2` | **相机机身侧面 USB Type-C**（固定极性，关闭自动翻转） | 同上，仅在需要固定单向极性调试时使用 |
+| `make build-fastboot USB_PORT=multi`（`R5_USB_PORT_TYPEC=0`） | **相机 Multi 15 针前排 USB 2.0**（`A1/A2/A3/A5`） | 使用同时引出 Multi 后排串口 + 前排 USB 2.0 的 15 针一体化线缆接底板 `USB1` |
+
+> 上述参数亦可直接编辑 [camera-payload/include/r5_config.h](camera-payload/include/r5_config.h)；`camera-payload/Makefile` 内置 `.cflags.stamp` 追踪，切换 `USB_PORT` / `TYPEC_CC` 无需手动 `clean` 即会自动全量重编并校验产物端口。更多细节见 [camera-payload/README.md](camera-payload/README.md)。
 
 ### 3. 一键部署到 Milk-V Duo（含 `fastboot.bin`）
 通过默认 USB-NCM / RNDIS SSH（`192.168.42.1`）或直接写入挂载的 TF 卡目录，`install-to-duo.sh` 会自动携带 `camera-payload/build/fastboot.bin` 一并部署到 `/mnt/sd/r5-duo/fastboot.bin`（及 `/boot/r5-duo/fastboot.bin`）：
@@ -167,6 +178,37 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 | **3 闪 + 停顿** | 缺少 `fastboot.bin`（`err-payload`） |
 | **4 闪 + 停顿** | SD 卡空间不足（自动扩容后仍不够，绝不自动删旧备份，`err-space`） |
 | **5 闪 + 停顿** | 相机传输失败或 SD 卡冷重读双哈希校验不匹配（`err-io`） |
+
+---
+
+## 脱机备份产物与校验文件
+
+每次成功完成脱机备份（蓝灯常亮，耗时约 20 秒）后，SD 卡上 `/mnt/sd/r5-duo/backups/seq_NNNN_YYYYMMDD-HHMMSS/` 会保存一套只读、零覆写、经过传输与清缓存冷重读双哈希校验的完整镜像，同时在 `/mnt/sd/r5-duo/LAST_STATUS.txt`（及 `/boot/r5-duo/LAST_STATUS.txt`）记录最终状态：
+
+| 文件 | 说明 |
+|---|---|
+| `darwin.txt` | Darwin 看门狗静默校验记录（`counters` / `reloads`） |
+| `partitions.txt` | 相机 `oem partition` 完整分区表（A7R V 共 18 个分区） |
+| `sdm2_partition_table.raw.bin` | eMMC 前 4 扇区（2 KiB）原始 SDM2 分区表 |
+| `bootrom.bin` | 相机 CXD90057 48 KiB Mask BootROM 镜像 |
+| `emmc_xts_key.bin` / `emmc_xts_key.hex` | 相机内存动态推导出的 64 字节 eMMC AES-256-XTS 密钥（权限 `0600`） |
+| `nflasha2.bin` | 解密后的 20 MiB `nflasha2` FAT12 逻辑镜像（已验证 `0x55AA` 引导签名，含 `/backup.bin` 与 `/backup.bak`） |
+| `nflasha2.raw.bin` | 未解密的 20 MiB `nflasha2` 原始密文镜像（可配合 `emmc_xts_key.bin` 离线复现解密） |
+| `SHA256SUMS.txt` / `SHA512SUMS.txt` | 上述全部产物的双哈希校验清单（USB 线速流式哈希与落盘清缓存冷重读哈希逐字节一致） |
+
+---
+
+## 日常模式切换与常见排障
+
+- **进入 Debug / SSH 模式（`root@192.168.42.1`）**：先**彻底拔空底板 `USB1`**（连另一头悬空的线也不能插），按住载板 **`SW1`（`GP7`）** 给 Milk-V Duo 本体 Type-C 上电（蓝灯呈 **2 闪 + 停顿**），即可通过 USB-NCM / RNDIS SSH 登录或更新文件。
+- **切回工作模式（自动备份）**：**彻底拔空 Duo 本体 Type-C**，确认相机处于**关机状态**，接好 **Multi 后排串口线**与**底板 `USB1` → 相机侧面 Type-C 线**，给 Milk-V Duo 上电看到 **1 Hz 慢闪** 后再打开相机电源。
+- **串口救砖（载板 `USB2` 板载 CH343G）**：任何时候均可通过载板 `USB2`（`GP12/GP13 UART0`，`115200 8N1`）进入 Milk-V Duo Linux 控制台，查看 `/mnt/sd/r5-duo/logs/latest.log`、执行 `/opt/r5-duo/bin/duo-usb-host.sh device` 临时切回 USB 网卡，或停止后台服务 `/etc/init.d/S99z-r5-duo-bridge stop` 进行手动调试。
+- **常见现象速查**：
+  - **Debug 模式下电脑看不到 RNDIS / USB 网卡**：检查底板 `USB1` 是否还插着线（包括悬空线），必须完全拔空后重新上电；
+  - **相机一直慢闪不进备份 / 相机红灯闪 12 下**：检查 `/mnt/sd/r5-duo/r5-duo.conf` 中是否已填写有效的 `UNLOCK_CODE="0x..."`（留空时 `LAST_STATUS.txt` 会记录 `WARN: UNLOCK_CODE not set`）；
+  - **`fastboot ready` 已打印但 `18d1:4ee0` 未枚举**：确认 `USB1` 接在相机**侧面 Type-C**（若编译了 `USB_PORT=multi` 则应接 Multi 前排 USB 2.0），且是在**相机开机前**已插好线、同时 Duo 本体 Type-C 已彻底拔空。
+
+更完整的系统脚本、引脚定义、部署参数与排障说明见 [system/README.md](system/README.md)、[uart-boot/README.md](uart-boot/README.md)、[usb-fastboot/README.md](usb-fastboot/README.md) 与 [camera-payload/README.md](camera-payload/README.md)。
 
 ---
 

@@ -1,6 +1,6 @@
 # Milk-V Duo BootROM UART Bridge (`uart-boot`)
 
-Standalone BootROM serial-boot injector and `"uart_boot 1"` 3-byte framed bridge server built specifically for **Milk-V Duo (CV1800B)** and **Milk-V Duo 256M (SG2002)** to boot a user-supplied Sony A7R V RAM payload over the camera's 1.8V Multi-port UART.
+Standalone BootROM serial-boot injector and `"uart_boot 1"` 3-byte framed bridge server built specifically for **Milk-V Duo (CV1800B)** and **Milk-V Duo 256M (SG2002)** to boot the Sony A7R V RAM payload (`camera-payload/build/fastboot.bin` or a custom payload) over the camera's 1.8V Multi-port UART.
 
 > **Clean-Room Policy & Required Local `--unlock-code`:** This repository builds its own clean-room `GPL-2.0-only` `camera-payload/build/fastboot.bin` (zero hardcoded Sony keys or firmware), and intentionally does **not** hardcode the 32-bit CXD90057 BootROM `SET_UNLOCK` value. On Sony A7R V (`ILCE-7RM5`), passing a valid `--unlock-code <u32>` (or setting `UNLOCK_CODE="0xXXXXXXXX"` in your local `/boot/r5-duo/r5-duo.conf` for headless autostart) is **required** for the BootROM to jump to `0xFE020000`. Obtain the value for your camera from the upstream reference repository [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE). You may also pin payload integrity with `--expected-sha256 <64hex>`.
 
@@ -25,6 +25,8 @@ All Milk-V Duo 40-pin header GPIOs operate in a **3.3V I/O domain**, whereas the
   - `duo_multi_en_init()` forces `GP8` (`GPIO 373`) LOW before enabling, and `duo_multi_en_deinit()` always returns it LOW on exit or signal termination.
   - UART0 console GPIO numbers (`496`, `497`, `508`, `509`) are rejected at runtime.
 - **C906 MMIO (`rtos-c906/c906_serialboot.c`)**: Clears the pin bit in `SWPORTA_DR` (`0x05021000 + 0x000`) to `0` at all times, toggling only `SWPORTA_DDR` (`0x05021000 + 0x004`) between `1` (drive LOW) and `0` (Hi-Z input).
+- **Process Mutual Exclusion (`linux/duo_uart_boot.c`)**: Acquires a non-blocking `flock()` on `/tmp/r5-duo-uart.lock` before touching `/dev/ttyS2` or GPIOs so concurrent invocations (e.g., manual tests vs. background `r5-duo-runner.sh`) fail fast instead of corrupting UART timing.
+- **Unlock Code Lookup**: `--unlock-code <u32>` takes precedence; if omitted, `duo_uart_boot` automatically reads `R5_UNLOCK_CODE` from the environment (populated by `r5-duo-runner.sh` from `/mnt/sd/r5-duo/r5-duo.conf`).
 
 ---
 

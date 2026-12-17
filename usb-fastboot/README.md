@@ -20,7 +20,7 @@ Minimal Buildroot Linux images on Milk-V Duo frequently omit `libusb-1.0` and Op
 
 ### `MODE_READONLY` (Default)
 All commands are validated against a strict allowlist before USB is opened:
-- **Allowed**: `getvar:*`, `oem help`, `oem partition`, `oem cetus`, `oem cetus dumpbrom`, `oem cetus dumpnor`, `oem cetus dumpnor:*`, `oem darwin`, `oem dumpbrom`, `oem dumpkey`, `oem partition dump nflasha*`, `upload:<path>`, `reboot`.
+- **Allowed**: `getvar:*`, `oem help`, `oem partition`, `oem cetus`, `oem cetus dumpbrom`, `oem cetus dumpnor`, `oem cetus dumpnor:*`, `oem darwin`, `oem dumpbrom`, `oem dumpkey`, `oem partition dump nflasha*`, `oem partition dump raw <lba> <count>`, `upload:<path>`, `reboot`.
 - **Rejected**: `download:*`, `flash:*`, `erase:*`, `oem poke*`, `oem peek*`, `oem wdt*`, `boot`, `continue`, and any control-character input.
 - Every `upload:<path>` enforces:
   1. **No overwrite**: refuses immediately if `<path>` already exists;
@@ -50,6 +50,10 @@ make -C c test
 ### 2. Static Cross-Compilation for Milk-V Duo (CV1800B / Duo 256M)
 Compiles a standalone static RISC-V binary with zero shared library dependencies using `usb_usbfs.c`:
 ```bash
+# Using zig cc (macOS or Linux):
+make -C c clean linux CC="zig cc -target riscv64-linux-musl" LDFLAGS="-static -s"
+
+# Or using Milk-V official Linux toolchain:
 CROSS_COMPILE=riscv64-unknown-linux-musl- STATIC=1 make -C c linux
 ```
 
@@ -64,7 +68,7 @@ make -C c linux-libusb
 
 ## Usage on Milk-V Duo
 
-Ensure the Milk-V Duo USB port is switched to USB Host mode (OTG host role enabled on CV1800B) and `/dev/bus/usb` is accessible (root or appropriate `udev`/`mdev` rules).
+Ensure the Milk-V Duo USB port is switched to USB Host mode (`/opt/r5-duo/bin/duo-usb-host.sh host`, or `reset-host` if `dwc2` port power was previously cycled) and `/dev/bus/usb` is accessible (root or appropriate `udev`/`mdev` rules). By default `camera-payload/build/fastboot.bin` enumerates `18d1:4ee0` on the camera's **side USB Type-C port** (connect carrier `USB1` to camera side Type-C while Duo's onboard Type-C is unplugged; or to Multi front-row USB 2.0 if built with `USB_PORT=multi`).
 
 ### Direct Fastboot CLI (`r5_fastboot_cli`)
 ```bash
@@ -72,10 +76,14 @@ Ensure the Milk-V Duo USB port is switched to USB Host mode (OTG host role enabl
 ./r5_fastboot_cli --configure-only --wait-ms 15000
 
 # Read-only probe + watchdog quiescent verification
-./r5_fastboot_cli --check-darwin -- getvar:max-download-size "oem partition"
+./r5_fastboot_cli --check-darwin -- getvar:version "oem partition"
 
-# Dump nflasha2 logical image and reboot cleanly
-./r5_fastboot_cli -- "oem partition dump nflasha2" "upload:/mnt/sd/nflasha2.logical.img" reboot
+# Dump runtime-derived XTS key, BootROM, and decrypted nflasha2, then reboot cleanly
+./r5_fastboot_cli -- \
+  "oem dumpkey" "upload:/mnt/sd/r5-duo/emmc_xts_key.bin" \
+  "oem dumpbrom" "upload:/mnt/sd/r5-duo/bootrom.bin" \
+  "oem partition dump nflasha2" "upload:/mnt/sd/r5-duo/nflasha2.bin" \
+  reboot
 ```
 
 ### Python Orchestrator (`python/r5_duo_workflow.py`)
@@ -87,8 +95,8 @@ python3 python/r5_duo_workflow.py selfcheck
 cp python/config.example.json /opt/r5-duo/python/config.json
 python3 python/r5_duo_workflow.py backup --config /opt/r5-duo/python/config.json
 
-# 3. Offline inspection of nflasha2.logical.img (FAT12 + BK4 banks + all 6 FL2/FL3 slots)
-python3 python/r5_duo_workflow.py inspect /mnt/sd/r5-duo/backups/<run>/nflasha2.logical.img
+# 3. Offline inspection of decrypted nflasha2.bin (FAT12 + BK4 banks + all 6 FL2/FL3 slots)
+python3 python/r5_duo_workflow.py inspect /mnt/sd/r5-duo/backups/<run>/nflasha2.bin
 ```
 
 The `inspect` subcommand reports BK4 bank integrity (`0x0` and `0xef000`) and all six FL2/FL3 LOOK slot property IDs (`02cf0b69`, `02cf0b6f`, `02cf0b93`, `02cf0b95`, `02cf0b97`, `02cf0b99`) for both `/backup.bin` and `/backup.bak`.

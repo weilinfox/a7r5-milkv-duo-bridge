@@ -102,8 +102,9 @@ The BK4 backup container structure parsed in
 - **Camera-Side Bare-Metal Payload (`camera-payload/`, GPL-2.0-only)**:
   Implements clean-room CXD90057/CXD90058 hardware bring-up following public
   Linux kernel device-tree and driver register interfaces (`cxd90057.dtsi`,
-  `usb_ss.dtsi`, `dwc3-of-cxd`, `cxd-phy`, `elpspacc`, `arasan sdhci`,
-  `sdm2_partition_table.h`, `pm_core.c`) and the Android Fastboot USB protocol.
+  `usb_ss.dtsi`, `usb_otgcore`, `dwc3-of-cxd`, `cxd-phy`, `elpspacc`,
+  `arasan sdhci`, `sdm2_partition_table.h`, `pm_core.c`) and the Android
+  Fastboot USB protocol.
   Compiles into an independent AArch64 binary (`camera-payload/build/fastboot.bin`)
   with zero hardcoded Sony keys or firmware.
 - **Linux UAPI Headers** (`<asm/ioctls.h>`, `<asm/termbits.h>`,
