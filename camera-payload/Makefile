@@ -8,12 +8,13 @@
 BUILD       := build
 TOOLCHAIN   ?= auto
 # USB physical port for Fastboot 18d1:4ee0:
-#   auto  = Use R5_USB_PORT_TYPEC from include/r5_config.h (default: 0 = Multi)
-#   multi = Force Multi 15-pin front-row USB 2.0 (A1/A2/A3/A5)
+#   auto  = Use R5_USB_PORT_TYPEC from include/r5_config.h (default: 1 = Side Type-C)
 #   typec = Force Camera side USB Type-C port (USB 2.0 HS 480 Mbps, CC1/CC2 auto-flip)
+#   multi = Force Multi 15-pin front-row USB 2.0 (A1/A2/A3/A5)
 USB_PORT    ?= auto
-# Optional Type-C CC orientation override when USB_PORT=typec: auto | cc1 | cc2
+# Optional Type-C CC orientation override when using Type-C: auto | cc1 | cc2
 TYPEC_CC    ?= auto
+EXTRA_CFLAGS ?=
 
 ifeq ($(TOOLCHAIN),auto)
   ifneq ($(shell command -v zig 2>/dev/null),)
@@ -43,24 +44,39 @@ endif
 PORT_CFLAGS :=
 ifeq ($(USB_PORT),typec)
   PORT_CFLAGS += -DR5_USB_PORT_TYPEC=1
-  ifeq ($(TYPEC_CC),cc1)
-    PORT_CFLAGS += -DR5_USB_TYPEC_CC_INIT=0u -DR5_USB_TYPEC_AUTO_FLIP=0
-  else ifeq ($(TYPEC_CC),cc2)
-    PORT_CFLAGS += -DR5_USB_TYPEC_CC_INIT=1u -DR5_USB_TYPEC_AUTO_FLIP=0
-  else ifneq ($(TYPEC_CC),auto)
-    $(error Invalid TYPEC_CC='$(TYPEC_CC)' (expected auto, cc1, or cc2))
-  endif
 else ifeq ($(USB_PORT),multi)
   PORT_CFLAGS += -DR5_USB_PORT_TYPEC=0
 else ifneq ($(USB_PORT),auto)
   $(error Invalid USB_PORT='$(USB_PORT)' (expected auto, multi, or typec))
 endif
 
+ifeq ($(TYPEC_CC),cc1)
+  PORT_CFLAGS += -DR5_USB_TYPEC_CC_INIT=0u -DR5_USB_TYPEC_AUTO_FLIP=0
+else ifeq ($(TYPEC_CC),cc2)
+  PORT_CFLAGS += -DR5_USB_TYPEC_CC_INIT=1u -DR5_USB_TYPEC_AUTO_FLIP=0
+else ifneq ($(TYPEC_CC),auto)
+  $(error Invalid TYPEC_CC='$(TYPEC_CC)' (expected auto, cc1, or cc2))
+endif
+
 CFLAGS := $(ARCH_FLAGS) -mgeneral-regs-only -mstrict-align \
           -ffreestanding -fno-builtin -fno-stack-protector \
           -fno-asynchronous-unwind-tables -fno-unwind-tables \
           -fno-pic -fno-common -ffunction-sections -fdata-sections \
-          -Os -std=gnu11 -Wall -Wextra -Werror -Iinclude $(PORT_CFLAGS)
+          -Os -std=gnu11 -Wall -Wextra -Werror -Iinclude $(PORT_CFLAGS) $(EXTRA_CFLAGS)
+
+BUILD_FLAGS_SIG := $(ACTIVE_TC)|$(USB_PORT)|$(TYPEC_CC)|$(CFLAGS)
+
+ifneq ($(MAKECMDGOALS),clean)
+_FLAGS_SYNC := $(shell \
+  if [ -f '$(BUILD)/.cflags.stamp' ]; then \
+    cur=$$(cat '$(BUILD)/.cflags.stamp'); \
+    if [ "$$cur" != '$(BUILD_FLAGS_SIG)' ]; then \
+      rm -f $(BUILD)/*.o $(BUILD)/cetus_agent.elf $(BUILD)/cetus_agent.bin \
+            $(BUILD)/cetus_blob.S $(BUILD)/fastboot.elf $(BUILD)/fastboot.bin \
+            $(BUILD)/.cflags.stamp; \
+    fi; \
+  fi)
+endif
 
 LDFLAGS_BASE := -nostdlib -Wl,--gc-sections -Wl,--build-id=none
 
@@ -82,10 +98,13 @@ check-toolchain:
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/cetus_entry.o: cetus/entry.S | $(BUILD)
+$(BUILD)/.cflags.stamp: | $(BUILD)
+	@printf '%s\n' '$(BUILD_FLAGS_SIG)' > $@
+
+$(BUILD)/cetus_entry.o: cetus/entry.S $(BUILD)/.cflags.stamp | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD)/cetus_agent.o: cetus/agent.c | $(BUILD)
+$(BUILD)/cetus_agent.o: cetus/agent.c $(BUILD)/.cflags.stamp | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD)/cetus_agent.elf: $(CETUS_OBJS) cetus/cetus.ld
@@ -102,10 +121,10 @@ $(BUILD)/cetus_blob.S: $(BUILD)/cetus_agent.bin
 $(BUILD)/cetus_blob.o: $(BUILD)/cetus_blob.S $(BUILD)/cetus_agent.bin
 	$(CC) -c -o $@ $<
 
-$(BUILD)/mira_entry.o: src/entry.S | $(BUILD)
+$(BUILD)/mira_entry.o: src/entry.S $(BUILD)/.cflags.stamp | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD)/%.o: src/%.c include/r5_config.h include/r5_hw.h include/r5_payload.h | $(BUILD)
+$(BUILD)/%.o: src/%.c include/r5_config.h include/r5_hw.h include/r5_payload.h $(BUILD)/.cflags.stamp | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD)/fastboot.elf: $(MIRA_OBJS) mira.ld
@@ -142,7 +161,20 @@ verify: $(BUILD)/fastboot.elf $(BUILD)/cetus_agent.elf $(BUILD)/fastboot.bin
 	 done; \
 	 LC_ALL=C grep -q 'fastboot ready' $(BUILD)/fastboot.bin || { echo "ERROR: missing fastboot ready banner"; exit 1; }; \
 	 LC_ALL=C grep -q '\[cetus\] hello uart!' $(BUILD)/fastboot.bin || { echo "ERROR: missing cetus banner"; exit 1; }; \
-	 echo "Built $(BUILD)/fastboot.bin ($$sz bytes <= 65536 B eSRAM, 0 FP/NEON insns, AArch64 entry 0xFE020000, usb_port=$(USB_PORT), toolchain=$(ACTIVE_TC))"
+	 if LC_ALL=C grep -q 'usb port typec' $(BUILD)/fastboot.bin; then \
+		actual_port=typec; \
+	 else \
+		actual_port=multi; \
+	 fi; \
+	 if [ "$(USB_PORT)" = "typec" ] && [ "$$actual_port" != "typec" ]; then \
+		echo "ERROR: USB_PORT=typec requested but $(BUILD)/fastboot.bin lacks Type-C marker"; exit 1; \
+	 fi; \
+	 if [ "$(USB_PORT)" = "multi" ] && [ "$$actual_port" != "multi" ]; then \
+		echo "ERROR: USB_PORT=multi requested but $(BUILD)/fastboot.bin contains Type-C marker"; exit 1; \
+	 fi; \
+	 port_info="usb_port=$$actual_port"; \
+	 if [ "$$actual_port" = "typec" ]; then port_info="$$port_info, typec_cc=$(TYPEC_CC)"; fi; \
+	 echo "Built $(BUILD)/fastboot.bin ($$sz bytes <= 65536 B eSRAM, 0 FP/NEON insns, AArch64 entry 0xFE020000, $$port_info, toolchain=$(ACTIVE_TC))"
 
 clean:
 	rm -rf $(BUILD)

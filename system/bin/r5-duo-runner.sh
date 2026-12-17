@@ -1058,7 +1058,7 @@ probe_camera_into_fastboot() {
         if wait_for_fastboot_usb "$FASTBOOT_WAIT_SEC"; then
             return 0
         fi
-        LAST_DUMP_ERR="Camera booted fastboot on UART but USB 18d1:4ee0 did not enumerate (check Multi front-row USB 2.0 cable to USB1)"
+        LAST_DUMP_ERR="Camera booted fastboot on UART but USB 18d1:4ee0 did not enumerate (check USB1 cable to camera side Type-C, or Multi front-row USB 2.0 if built with USB_PORT=multi)"
         log_msg "ERROR: ${LAST_DUMP_ERR}"
         return 5
     elif [ "$inj_rc" -ne 1 ]; then
@@ -1149,8 +1149,8 @@ run_readonly_mode() {
                 log_msg "No camera detected yet; entering standby (LED slow 1 Hz, GP8=0 isolated). NOTE: UNLOCK_CODE is empty in r5-duo.conf."
                 write_last_status "standby" "slow" "Waiting for camera (WARN: UNLOCK_CODE not set in r5-duo.conf)"
             else
-                log_msg "No camera detected yet; entering standby (LED slow 1 Hz, GP8=0 isolated). Plug Multi (UART + front-row USB 2.0 on USB1) into camera."
-                write_last_status "standby" "slow" "Waiting for camera (Multi UART + USB1 front-row USB 2.0)"
+                log_msg "No camera detected yet; entering standby (LED slow 1 Hz, GP8=0 isolated). Plug Multi UART + camera USB Type-C (or Multi front-row USB 2.0 if built with USB_PORT=multi) to USB1."
+                write_last_status "standby" "slow" "Waiting for camera (Multi UART + USB1 to camera Type-C)"
             fi
         fi
         if [ "$ONCE_MODE" -eq 1 ]; then

@@ -5,19 +5,19 @@
  *
  * Any option below can be edited directly in this header OR overridden from
  * the command line / Makefile, e.g.:
- *   make build-fastboot                 # default: Multi 15-pin front-row USB 2.0
- *   make build-fastboot USB_PORT=typec  # route Fastboot 18d1:4ee0 to side Type-C
+ *   make build-fastboot                 # default: Camera side USB Type-C (auto CC1/CC2)
+ *   make build-fastboot USB_PORT=multi  # optional: Multi 15-pin front-row USB 2.0
  */
 #ifndef R5_CONFIG_H
 #define R5_CONFIG_H
 
 /*
  * USB 2.0 High-Speed (480 Mbps) physical port selection for Fastboot 18d1:4ee0:
- *   0 = Multi 15-pin front-row USB 2.0 (A1=5V, A2=D-, A3=D+, A5=GND) [default]
- *   1 = Camera side USB Type-C port (switches D+/D- mux + CC1/CC2 polarity mux)
+ *   1 = Camera side USB Type-C port (switches D+/D- mux + CC1/CC2 polarity mux) [default]
+ *   0 = Multi 15-pin front-row USB 2.0 (A1=5V, A2=D-, A3=D+, A5=GND)
  */
 #ifndef R5_USB_PORT_TYPEC
-#define R5_USB_PORT_TYPEC           0
+#define R5_USB_PORT_TYPEC           1
 #endif
 
 /*

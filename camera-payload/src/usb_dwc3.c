@@ -97,10 +97,12 @@ static const uint8_t g_str3[] = {
 /* Controller & EP0 state */
 static uint32_t g_evt_pos;
 static int g_is_usb31;
-#if R5_USB_PORT_TYPEC
+#if R5_USB_PORT_TYPEC && R5_USB_DPDM_FLIP_EN
 static uint32_t g_typec_cc = (R5_USB_TYPEC_CC_INIT != 0u) ? 1u : 0u;
+#if R5_USB_TYPEC_AUTO_FLIP
 static int g_usb_host_seen;
 static uint32_t g_typec_wait_t0;
+#endif
 #endif
 static int g_configured;
 static int g_enable_bulk_pending;
@@ -434,7 +436,7 @@ static void handle_disconnect(void)
     g_bulk_ready = 0;
     g_ep0_tx_ptr = NULL;
     g_ep0_tx_len = 0u;
-#if R5_USB_PORT_TYPEC
+#if R5_USB_PORT_TYPEC && R5_USB_DPDM_FLIP_EN && R5_USB_TYPEC_AUTO_FLIP
     g_usb_host_seen = 0;
     g_typec_wait_t0 = r5_timer_now();
 #endif
@@ -482,12 +484,12 @@ static void dispatch_event(uint32_t evt)
         if (devt == 0u) {
             handle_disconnect();
         } else if (devt == 1u) {
-#if R5_USB_PORT_TYPEC
+#if R5_USB_PORT_TYPEC && R5_USB_DPDM_FLIP_EN && R5_USB_TYPEC_AUTO_FLIP
             g_usb_host_seen = 1;
 #endif
             handle_bus_reset();
         } else if (devt == 2u) {
-#if R5_USB_PORT_TYPEC
+#if R5_USB_PORT_TYPEC && R5_USB_DPDM_FLIP_EN && R5_USB_TYPEC_AUTO_FLIP
             g_usb_host_seen = 1;
 #endif
             /* CONNECT_DONE: adapt EP0 and Bulk MPS to actual negotiated speed */
@@ -606,6 +608,21 @@ static void usb_tca_setup(void)
 }
 
 #if R5_USB_PORT_TYPEC
+_Static_assert(R5_USB_MUX_GPIO_PORT <= 22u,
+               "R5_USB_MUX_GPIO_PORT out of CXD90057 GPIO port range (0..22)");
+_Static_assert(R5_USB_MUX_GPIO_BIT < 32u,
+               "R5_USB_MUX_GPIO_BIT must be < 32");
+#if R5_USB_DPDM_FLIP_EN
+_Static_assert(R5_USB_DPDM_FLIP_GPIO_PORT <= 22u,
+               "R5_USB_DPDM_FLIP_GPIO_PORT out of CXD90057 GPIO port range (0..22)");
+_Static_assert(R5_USB_DPDM_FLIP_GPIO_BIT < 32u,
+               "R5_USB_DPDM_FLIP_GPIO_BIT must be < 32");
+#if R5_USB_TYPEC_AUTO_FLIP
+_Static_assert(R5_USB_TYPEC_FLIP_MS >= 100u && R5_USB_TYPEC_FLIP_MS <= 60000u,
+               "R5_USB_TYPEC_FLIP_MS must be in [100, 60000] ms");
+#endif
+#endif
+
 static void usb_gpio_out_set(uint32_t port, uint32_t bit, uint32_t level)
 {
     uint32_t mask = R5_BIT(bit);
@@ -637,7 +654,16 @@ static void usb_typec_try_auto_flip(void)
         return;
     }
 
-    /* Cleanly disconnect pull-up, wait for DSTS.DEVCTRLHLT, flip CC1 <-> CC2, reconnect */
+    /* Drain any just-arrived events before tearing down pull-up */
+    uint32_t evt;
+    while ((evt = poll_dwc3_event()) != 0u) {
+        dispatch_event(evt);
+    }
+    if (g_usb_host_seen || g_configured) {
+        return;
+    }
+
+    /* Cleanly disconnect pull-up, wait for DSTS.DEVCTRLHLT, flip CC1 <-> CC2 */
     mmio_clr32(R5_DWC3_DCTL, R5_BIT(31));
     r5_dsb();
     for (uint32_t i = 0; i < 250u; i++) {
@@ -648,12 +674,20 @@ static void usb_typec_try_auto_flip(void)
     }
     r5_mdelay(25u);
 
+    /* Discard stale pre-flip events so the opposite CC lane starts clean */
+    while (poll_dwc3_event() != 0u) {
+    }
+    g_usb_host_seen = 0;
+
     g_typec_cc ^= 1u;
     mmio_w32(g_typec_cc ? R5_GPIO_WDATA_SET(R5_USB_DPDM_FLIP_GPIO_PORT)
                         : R5_GPIO_WDATA_CLR(R5_USB_DPDM_FLIP_GPIO_PORT),
              R5_BIT(R5_USB_DPDM_FLIP_GPIO_BIT));
     r5_dsb();
     r5_mdelay(10u);
+
+    /* Log before re-asserting pull-up so SPI/UART never stalls live enumeration */
+    r5_cetus_log(g_typec_cc ? "usb typec cc2" : "usb typec cc1");
 
     uint32_t dctl = mmio_r32(R5_DWC3_DCTL);
     dctl = (dctl & ~R5_BIT(19)) | R5_BIT(31);
@@ -667,7 +701,6 @@ static void usb_typec_try_auto_flip(void)
     }
 
     g_typec_wait_t0 = r5_timer_now();
-    r5_cetus_log(g_typec_cc ? "usb typec cc2" : "usb typec cc1");
 }
 #endif
 #endif /* R5_USB_PORT_TYPEC */
@@ -749,7 +782,7 @@ int r5_usb_init_and_connect(void)
 
     for (uint32_t i = 0; i < 500u; i++) {
         if (!(mmio_r32(R5_DWC3_DSTS) & R5_BIT(22))) {
-#if R5_USB_PORT_TYPEC
+#if R5_USB_PORT_TYPEC && R5_USB_DPDM_FLIP_EN && R5_USB_TYPEC_AUTO_FLIP
             g_usb_host_seen = 0;
             g_typec_wait_t0 = r5_timer_now();
 #endif

@@ -1,15 +1,15 @@
 # Milk-V Duo — Sony A7R V 脱机引导与备份套件（`milkv-duo-r5-bridge`）
 
-本独立项目专为 **Milk-V Duo（CV1800B / Duo 256M）** 设计，利用板载 **40-pin 排针 + USB Host（底板 `USB1` 接相机 Multi 前排 USB 2.0）+ 板载 MicroSD 卡槽 + 蓝色状态 LED + 双核异构 RISC-V（Linux 大核 + C906 实时小核）**，实现针对 **Sony A7R V（ILCE-7RM5）** 的 BootROM 底层串口 RAM 注入与 480 Mbps 高速 USB Fastboot 脱机只读备份、校验及开机自启动。
+本独立项目专为 **Milk-V Duo（CV1800B / Duo 256M）** 设计，利用板载 **40-pin 排针 + USB Host（底板 `USB1` 默认接相机侧面 USB Type-C，也支持编译切回 Multi 前排 USB 2.0）+ 板载 MicroSD 卡槽 + 蓝色状态 LED + 双核异构 RISC-V（Linux 大核 + C906 实时小核）**，实现针对 **Sony A7R V（ILCE-7RM5）** 的 BootROM 底层串口 RAM 注入与 480 Mbps 高速 USB Fastboot 脱机只读备份、校验及开机自启动。
 
 > **安全与硬件连接硬性规则（实机验证）**
 > 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
 > 2. **底板 `USB1` 与 Duo 本体 Type-C 严禁同时插线（哪怕空线也不行）**：在载板 `sony-injector` 上，`USB1` 的 `D+/D-` 与 Milk-V Duo 本体 Type-C 并联；**哪怕空闲口只插了一根另一头悬空的线缆**，也会形成高速开路短截线破坏信号完整性：
 >    - **Debug 模式（接电脑用 RNDIS / USB-NCM SSH `192.168.42.1`）**：必须**彻底拔空底板 `USB1`**（连悬空线都不能插），否则电脑端**不会出现 RNDIS / USB 网卡**；
 >    - **相机工作模式（`USB1` 接相机）**：必须**彻底拔空 Duo 本体 Type-C**（连悬空线都不能插），否则相机 USB 枚举会报 `device descriptor read/64, error -71`。
-> 3. **相机开机前必须先连好 `USB1` 与 Multi 线（支持 Multi 前排 USB 2.0 与机身侧面 Type-C 双路由，均已实机验证）**：
->    - **默认编译（`USB_PORT=multi`）**：裸机 Fastboot（`18d1:4ee0`）走相机 **Multi 15 针前排 USB 2.0 引脚（`A1=5V, A2=D-, A3=D+, A5=GND`）**；
->    - **Type-C 编译（`make build-fastboot USB_PORT=typec`，或在 [camera-payload/include/r5_config.h](camera-payload/include/r5_config.h) 中设 `R5_USB_PORT_TYPEC 1`）**：通过 A7R V 实机验证的 `GPIO(17,16)` 切口开关与 `GPIO(13,1)` 正反插 CC1/CC2 自动翻转，让 Fastboot（`18d1:4ee0`）直接走**机身侧面 USB Type-C 口**（480 Mbps High-Speed），此时 Multi 只需接 4 根串口线，底板 `USB1` 直接用普通双头 Type-C 线连相机侧面 Type-C 口即可；
+> 3. **相机开机前必须先连好 `USB1` 与 Multi 线（默认走机身侧面 USB Type-C，也支持编译切回 Multi 前排 USB 2.0，均已实机验证）**：
+>    - **默认编译（`USB_PORT=typec`，[camera-payload/include/r5_config.h](camera-payload/include/r5_config.h) 默认 `R5_USB_PORT_TYPEC 1`）**：通过 A7R V 实机验证的 `GPIO(17,16)` 切口开关与 `GPIO(13,1)` 正反插 CC1/CC2 自动翻转，让裸机 Fastboot（`18d1:4ee0`）直接走**机身侧面 USB Type-C 口**（480 Mbps High-Speed）。此时 Multi 只需接后排 4 根 1.8V 串口线，底板 `USB1` 用普通双头 Type-C 线直连相机侧面 Type-C 口即可（正反插均可）；
+>    - **可选切回 Multi 前排 USB 2.0（`make build-fastboot USB_PORT=multi`，或在 [camera-payload/include/r5_config.h](camera-payload/include/r5_config.h) 中设 `R5_USB_PORT_TYPEC 0`）**：保持冷复位默认路由，让 Fastboot（`18d1:4ee0`）走相机 **Multi 15 针前排 USB 2.0 引脚（`A1=5V, A2=D-, A3=D+, A5=GND`）**；
 >    - 无论哪种路由，都请先在相机**关机状态**下插好底板 `USB1` 与 `Multi` 串口线，再将相机电源打到 **ON**；不要等相机开机进入正常拍照模式后再插 `USB1`。
 > 4. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
 > 5. **零硬编码密钥与必填 `UNLOCK_CODE`**：
@@ -38,6 +38,7 @@ milkv-duo-r5-bridge/
 ├── camera-payload/                 # 相机侧 AArch64 裸机只读 Fastboot RAM 载荷源码（独立 GPL-2.0-only，0 硬编码密钥）
 │   ├── LICENSE                     # GPL-2.0-only 独立许可声明
 │   ├── Makefile                    # 一键编译 camera-payload/build/fastboot.bin（支持 zig cc 与 aarch64-linux-gnu-gcc）
+│   ├── include/                    # 编译配置 r5_config.h（默认 Type-C 路由）、CXD90057 寄存器与内部接口
 │   ├── src/                        # CXD90057 (Mira) DWC3 USB、Arasan SDHCI、动态密钥 SPACC、Darwin SIO、Fastboot 服务端
 │   └── cetus/                      # CXD90058 (Cetus) 协处理器 SPI/UART 代理
 └── system/                         # Milk-V Duo Buildroot 系统配置、USB Host 与开机自启动（MIT）
@@ -78,11 +79,11 @@ milkv-duo-r5-bridge/
     | 1.8V Open-Drain / Level |  (Plan A: BAT54S+MOSFET  |
     |   Isolation Circuit     |   or Plan B: TXS0104E)   |
     +------------+------------+                          |
-                 | 1.8V Open-Drain (RX/TX/RESET/GND)     | USB 2.0 (A1/A2/A3/A5)
+                 | 1.8V Open-Drain (RX/TX/RESET/GND)     | USB 2.0 HS (Side Type-C; optional Multi A1/A2/A3/A5)
                  v                                       v
 +-------------------------------------------------------------------------------+
 |                         Sony A7R V (ILCE-7RM5)                                |
-|  [MULTI 15-Pin Rear Row] BootROM 48000 baud UART  [Front Row] USB 2.0 Fastboot|
+|  [MULTI 15-Pin Rear Row] BootROM 48000 baud UART  [Side USB-C] USB Fastboot   |
 +-------------------------------------------------------------------------------+
 ```
 
@@ -110,10 +111,11 @@ make check
   ```sh
   make -C uart-boot/linux clean all CC="zig cc -target riscv64-linux-musl" LDFLAGS="-pthread -static -s"
   make -C usb-fastboot/c clean linux CC="zig cc -target riscv64-linux-musl" LDFLAGS="-static -s"
-  make build-fastboot                   # 默认走 Multi 前排 USB 2.0
-  # 如需让 Fastboot (18d1:4ee0) 走相机侧面 USB Type-C 口（自动翻转 CC1/CC2）：
-  # make build-fastboot USB_PORT=typec
-  # 也可直接修改 camera-payload/include/r5_config.h 中的 R5_USB_PORT_TYPEC 为 1
+  make build-fastboot                   # 默认走机身侧面 USB Type-C（自动翻转 CC1/CC2）
+  # 可选固定 Type-C 极性：make build-fastboot TYPEC_CC=cc1   （支持 auto | cc1 | cc2）
+  # 如需切回 Multi 15 针前排 USB 2.0：
+  # make build-fastboot USB_PORT=multi
+  # 也可直接修改 camera-payload/include/r5_config.h 中的 R5_USB_PORT_TYPEC（1=Type-C，0=Multi）
   ```
 编译产物全部零外部动态库依赖：
 - `uart-boot/linux/duo_uart_boot`（Milk-V Duo RISC-V 静态二进制）
@@ -148,7 +150,7 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 2. **本地自检（不碰相机）**：检查 `fastboot.bin`（缺文件立即 **3 闪**）、运行时二进制/串口设备（异常立即 **5 闪**）与可用空间（自动扩容后仍不足 `64 MiB` 立即 **4 闪**，绝不自动删旧备份），随后切换 USB1 到 Host 模式。
 3. **标准接线与上电顺序（务必遵守）**：
    - 先确认 **Milk-V Duo 本体 Type-C 已彻底拔空**（不可与底板 `USB1` 同时插线，哪怕另一头悬空也不行）；
-   - 在相机**关机状态**下插好 **Multi 15 针线**（其中前排 USB 2.0 引脚 `A1/A2/A3/A5` 接至底板 `USB1`，后排 1.8V 串口经电平隔离接至 Duo）；
+   - 在相机**关机状态**下插好 **Multi 后排 1.8V 串口线**（经电平隔离接至 Duo）与 **底板 `USB1` 到相机侧面 USB Type-C 线**（若编译时显式指定 `USB_PORT=multi`，则接 Multi 前排 USB 2.0 引脚 `A1/A2/A3/A5`）；
    - 给 Milk-V Duo 上电（待机呈 **1 Hz 慢闪**，`GP8=0` 隔离），再把相机电源开关打到 **ON**（不要等相机进入拍照模式后再插 `USB1`），系统即自动复位注入并进入 Fastboot 备份。
 4. **双哈希冷重读校验与安全收尾**：检测到 `18d1:4ee0` 后切到 **5 Hz 快闪** → 检查看门狗并解析 `oem partition` 精确容量复检空间（不足则先安全重启相机再 **4 闪**）→ 以 `.part` 临时文件写入并同步流式计算 **SHA-256 + SHA-512** → `fsync` + 清页缓存后从 SD 卡冷重读复算双哈希 → 逐字节一致且收到 `OKAY` 才原子提交并生成 `SHA256SUMS.txt` / `SHA512SUMS.txt` / `LAST_STATUS.txt` → 自动重启相机、`GP8=0` 隔离、蓝灯**常亮**并停止探测。
 
@@ -158,7 +160,7 @@ sh system/deploy/install-to-duo.sh --rootfs-dir /path/to/rootfs --boot-dir /path
 
 | 闪烁模式 | 含义 |
 |---|---|
-| **慢闪（1 Hz）** | 待机就绪：等待相机开机与 Multi 15 针接入（含前排 USB 2.0 接底板 `USB1`，`GP8=0` 隔离态） |
+| **慢闪（1 Hz）** | 待机就绪：等待相机开机与连线接入（Multi 串口 + 底板 `USB1` 接相机侧面 Type-C，`GP8=0` 隔离态） |
 | **快闪（5 Hz）** | 已识别相机，正在备份并执行传输/冷重读双哈希校验（请勿拔线） |
 | **常亮** | 只读备份与 SHA-256 + SHA-512 双哈希冷重读校验全部通过，相机已安全重启，可断电拔线 |
 | **2 闪 + 停顿** | Debug / 桥接模式（开机时 `SW1` 按下，USB 保持 RNDIS SSH） |

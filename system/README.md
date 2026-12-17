@@ -56,7 +56,7 @@ Milk-V Duo's factory Buildroot image sources `/mnt/system/blink.sh` from `/etc/i
 
 | Pattern (`duo-led.sh`) | Visual Signal | Meaning |
 |---|---|---|
-| `slow` | Slow blink (1 Hz) | Standby / Waiting for camera (`GP8=0` isolated; Multi UART + front-row USB 2.0 on `USB1`) |
+| `slow` | Slow blink (1 Hz) | Standby / Waiting for camera (`GP8=0` isolated; Multi UART + `USB1` to camera side Type-C, or Multi front-row USB 2.0 if built with `USB_PORT=multi`) |
 | `fast` | Fast blink (5 Hz) | Camera detected — dumping & dual-hash verifying (do not unplug) |
 | `on` | **Solid ON** | **Backup & SHA-256 + SHA-512 cold-readback verification SUCCEEDED** (safe to unplug) |
 | `double` | 2 blinks + 1.2s pause | Debug / UART Bridge mode (`SW1` held LOW at boot) |
@@ -73,7 +73,7 @@ Configured via `R5_MODE` in `/etc/r5-duo.conf` or overridden on the TF card at `
 
 1. **`readonly` (Default — Headless Safe Read-Only Backup & Verify)**
    - **Boot self-check & auto-expand**: Configures pinmux (`GP8=0` Hi-Z isolated, `GP6` RESET Hi-Z, `GP4`/`GP5` UART), runs `duo-expand-rootfs.sh --auto` (automatically expands `/dev/mmcblk0p2` online on fresh SD cards when >= 128 MiB unallocated space exists after the last partition; zero SSH required), verifies `/mnt/sd/r5-duo/fastboot.bin` (`3 blinks` if missing) and pre-flight free space (`4 blinks` if full; existing backups are never auto-deleted), then switches USB to **Host** mode.
-   - **Standby loop**: When no camera is detected yet, Milk-V Duo does **not** report an error — it holds `GP8=0` isolated with a **1 Hz slow blink** and probes periodically until `18d1:4ee0` enumerates over Multi front-row USB 2.0 (`USB1`). (Connect Multi + `USB1` while the camera is OFF, then turn the camera ON.)
+   - **Standby loop**: When no camera is detected yet, Milk-V Duo does **not** report an error — it holds `GP8=0` isolated with a **1 Hz slow blink** and probes periodically until `18d1:4ee0` enumerates over the camera's side USB Type-C port (`USB1`, default; or Multi front-row USB 2.0 if built with `USB_PORT=multi`). (Connect Multi UART + `USB1` while the camera is OFF, then turn the camera ON.)
    - **Active backup & dual-hash cold readback (`fast` 5 Hz)**: Once `18d1:4ee0` appears, queries `--check-darwin` + `oem partition`, validates exact partition bytes + 16 MiB headroom against `df` (`4 blinks` + clean camera reboot if insufficient), dumps BootROM and `nflasha2` via atomic `.part` files with unconditional **SHA-256 + SHA-512** wire-vs-cold-disk readback verification, writes `SHA256SUMS.txt`, `SHA512SUMS.txt`, and `/mnt/sd/r5-duo/LAST_STATUS.txt`, cleanly reboots the camera, drops `GP8=0`, turns the Blue LED **Solid ON**, and stops (never loop-resets the camera).
 2. **`bridge` (UART Bridge / Recovery Mode)**
    - Configures pinmux and launches `duo_uart_boot` in bridge mode (`uart_boot 1`).
@@ -93,7 +93,7 @@ Configured via `R5_MODE` in `/etc/r5-duo.conf` or overridden on the TF card at `
 
 ## 5. USB Host vs. RNDIS SSH Mode Switching
 
-Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **Device** mode (CDC-NCM/RNDIS USB Ethernet at `192.168.42.1`) for SSH development. Because Milk-V Duo has a single USB OTG controller, switching to **Host** mode to talk to the camera's Multi front-row USB 2.0 Fastboot interface (`18d1:4ee0`) disconnects USB SSH.
+Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **Device** mode (CDC-NCM/RNDIS USB Ethernet at `192.168.42.1`) for SSH development. Because Milk-V Duo has a single USB OTG controller, switching to **Host** mode to talk to the camera's USB Fastboot interface (`18d1:4ee0`, routed to the side USB Type-C port by default, or Multi front-row USB 2.0 with `USB_PORT=multi`) disconnects USB SSH.
 
 `duo-usb-host.sh` manages both directions cleanly:
 
@@ -114,10 +114,10 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
   - **Debug / SSH mode (RNDIS / CDC-NCM `192.168.42.1`)**: Unplug `USB1` completely (not even an open-ended cable) before connecting Duo's onboard Type-C to your computer; otherwise RNDIS / USB-NCM Ethernet will **not appear** on the host PC.
   - **Camera Host / Backup mode**: Unplug Duo's onboard Type-C completely before connecting `USB1` to the camera; otherwise camera enumeration fails with `usb 1-1: device descriptor read/64, error -71`.
 - **Fastboot (`18d1:4ee0`) USB port selection (both live-verified on A7R V)**:
-  - **Default (`USB_PORT=multi`)**: Mira's DWC3 (`18d1:4ee0`) routes to the **Multi 15-pin front-row USB 2.0 pins (`A1=5V, A2=D-, A3=D+, A5=GND`)** (cold-reset hardware default; see [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)).
-  - **Side USB Type-C (`make build-fastboot USB_PORT=typec`, or `R5_USB_PORT_TYPEC 1` in `camera-payload/include/r5_config.h`)**: Switches A7R V's USB 2.0 D+/D- mux (`GPIO Port 17 Bit 16`) and CC1/CC2 polarity flip mux (`GPIO Port 13 Bit 1`, auto-flip) so Fastboot `18d1:4ee0` enumerates directly over the **camera's side USB Type-C port** at 480 Mbps High-Speed (Multi only needs the 4 UART wires; connect carrier `USB1` to the camera's side Type-C port with a standard USB-C cable).
+  - **Default (`USB_PORT=typec`, `R5_USB_PORT_TYPEC 1` in `camera-payload/include/r5_config.h`)**: Switches A7R V's USB 2.0 D+/D- mux (`GPIO Port 17 Bit 16`) and CC1/CC2 polarity flip mux (`GPIO Port 13 Bit 1`, auto-flip; optional fixed `TYPEC_CC=cc1|cc2`) so Fastboot `18d1:4ee0` enumerates directly over the **camera's side USB Type-C port** at 480 Mbps High-Speed (Multi only needs the 4 UART wires; connect carrier `USB1` to the camera's side Type-C port with a standard USB-C cable).
+  - **Optional Multi front-row USB 2.0 (`make build-fastboot USB_PORT=multi`, or `R5_USB_PORT_TYPEC 0` in `camera-payload/include/r5_config.h`)**: Keeps Mira's cold-reset default so DWC3 (`18d1:4ee0`) routes to the **Multi 15-pin front-row USB 2.0 pins (`A1=5V, A2=D-, A3=D+, A5=GND`)** (see [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)).
 - **Connect `USB1` and Multi UART BEFORE turning the camera power ON**: Plug the cables while the camera is powered OFF, then switch the camera ON. Hot-plugging `USB1` after the camera has already booted into shooting mode is unreliable and unsupported.
-- Provide 5V VBUS power to the USB Host port when connecting the camera Multi USB 2.0 cable.
+- Provide 5V VBUS power to the USB Host port (`USB1`) when connecting the camera USB cable.
 - If you ever lock yourself out of USB-NCM/RNDIS SSH while Milk-V Duo is in `readonly` / USB Host mode, either:
   1. Connect to the **Debug UART0 console** (`USB2` onboard CH343G / `GP12`/`GP13`, 115200 8N1) and run `/opt/r5-duo/bin/duo-usb-host.sh device`, **or**
   2. Hold **`SW1` / `GP7` (Pin 10) LOW** during boot to enter `bridge` mode (which keeps USB-NCM SSH enabled at `192.168.42.1`), **or**
@@ -209,6 +209,6 @@ Run the syntax, BusyBox POSIX compliance, safety-guard, and `--dry-run` verifica
 | LED blinks **3× + pause** (`err-payload`) right after boot | Missing `/mnt/sd/r5-duo/fastboot.bin` | Place your own `fastboot.bin` at `/mnt/sd/r5-duo/fastboot.bin`. |
 | LED blinks **4× + pause** (`err-space`) | SD card full even after automatic boot-time rootfs expansion | Move old backups off `/mnt/sd/r5-duo/backups/` (existing backups are never auto-deleted). |
 | LED blinks **5× + pause** (`err-io`) | USB drop mid-backup, missing runtime binary/UART, or SD card cold-readback dual-hash mismatch | Re-seat USB/Multi cables, inspect SD card health, or check `/mnt/sd/r5-duo/LAST_STATUS.txt`. |
-| LED stays in **slow 1 Hz blink** (`slow`) | Standby: no camera `18d1:4ee0` enumerated yet (`GP8=0` isolated), or `UNLOCK_CODE` is blank in `r5-duo.conf` | Verify `UNLOCK_CODE="0x..."` is set in `/mnt/sd/r5-duo/r5-duo.conf`, unplug Duo onboard Type-C completely, connect Multi (UART + front-row USB 2.0 on `USB1`) while camera is OFF, then turn camera ON. |
+| LED stays in **slow 1 Hz blink** (`slow`) | Standby: no camera `18d1:4ee0` enumerated yet (`GP8=0` isolated), or `UNLOCK_CODE` is blank in `r5-duo.conf` | Verify `UNLOCK_CODE="0x..."` is set in `/mnt/sd/r5-duo/r5-duo.conf`, unplug Duo onboard Type-C completely, connect Multi UART + camera side USB Type-C on `USB1` (or Multi front-row USB 2.0 if built with `USB_PORT=multi`) while camera is OFF, then turn camera ON. |
 | LED flickers erratically / ignores patterns | Default `/mnt/system/blink.sh` still sourced by `S99user` | Rename it: `mv /mnt/system/blink.sh /mnt/system/blink.sh.disabled` and reboot (note: `chmod -x` does not stop `. /mnt/system/blink.sh`). |
 | Cannot SSH to `192.168.42.1` after installing | Milk-V Duo booted into `readonly` Work Mode (USB Host) | Push `SW1` (`GP7` Pin 10 LOW) before booting to enter Debug/Bridge mode (2 blinks, keeps RNDIS SSH), or use UART0 console (`GP12`/`GP13`). |
