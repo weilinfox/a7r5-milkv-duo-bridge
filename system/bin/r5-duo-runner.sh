@@ -71,6 +71,8 @@ RUN_DIR="/var/run/r5-duo"
 LOCK_FILE="/var/run/r5-duo/runner.lock"
 
 REBOOT_CAMERA_AFTER_BACKUP="1"
+BACKUP_SCOPE="full"
+CAPTURE_COLDBOOT_UART_SEC="20"
 DUMP_BOOTROM="1"
 DUMP_XTS_KEY="1"
 DUMP_PARTITION="nflasha2"
@@ -769,13 +771,58 @@ capture_last_err_line() {
     fi
 }
 
+dump_fastboot_artifact() {
+    # Dump a single read-only Fastboot artifact with dual-hash cold readback verification.
+    # Args: out_dir label fb_cmd fname log_name sha256_tmp sha512_tmp [optional=0|1]
+    _od="$1"
+    _lbl="$2"
+    _cmd="$3"
+    _fn="$4"
+    _lg="$5"
+    _s256="$6"
+    _s512="$7"
+    _opt="${8:-0}"
+
+    log_msg "Dumping ${_lbl} -> ${_od}/${_fn}"
+    cli_rc=0
+    # shellcheck disable=SC2086
+    "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "$_cmd" "upload:${_od}/${_fn}" > "${_od}/${_lg}" 2>&1 || cli_rc=$?
+    if [ "$cli_rc" -ne 0 ]; then
+        if [ "$_opt" = "1" ] && [ "$cli_rc" -ne 7 ]; then
+            log_msg "Note: optional ${_lbl} not present / beyond partition end (rc=${cli_rc}); skipping."
+            rm -f "${_od}/${_fn}" "${_od}/${_lg}"
+            return 0
+        fi
+        capture_last_err_line "${_od}/${_lg}"
+        if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+            # shellcheck disable=SC2086
+            "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+        fi
+        [ "$cli_rc" -eq 7 ] && return 4
+        return 5
+    fi
+    append_verified_dual_hash_from_log "${_od}/${_lg}" "$_fn" "$_s256" "$_s512" || return 5
+    return 0
+}
+
 run_readonly_pure_c_dump() {
     # Stage B: Camera Fastboot 18d1:4ee0 is already enumerated on USB1.
     # Return codes: 0 = verified success, 4 = out of space (err-space), 5 = I/O or hash failure (err-io)
     out_dir="$1"
     wait_ms=$((FASTBOOT_WAIT_SEC * 1000))
     LAST_DUMP_ERR=""
-    log_msg "Camera Fastboot active -> starting read-only dump & dual-hash verification in ${out_dir}"
+    case "$BACKUP_SCOPE" in
+        full|minimal) ;;
+        *)
+            LAST_DUMP_ERR="Invalid BACKUP_SCOPE='${BACKUP_SCOPE}' (expected full or minimal)"
+            log_msg "ERROR: ${LAST_DUMP_ERR}"
+            return 5
+            ;;
+    esac
+    case "$CAPTURE_COLDBOOT_UART_SEC" in
+        ''|*[!0-9]*) CAPTURE_COLDBOOT_UART_SEC="0" ;;
+    esac
+    log_msg "Camera Fastboot active -> starting read-only dump (scope=${BACKUP_SCOPE}) & dual-hash verification in ${out_dir}"
 
     if [ "$DRY_RUN" -eq 1 ]; then
         log_msg "[dry-run] step 2: ${R5_FASTBOOT_CLI_BIN} --wait-ms ${wait_ms} --check-darwin > ${out_dir}/darwin.txt 2>&1"
@@ -788,9 +835,13 @@ run_readonly_pure_c_dump() {
             log_msg "[dry-run] step 4b: ${R5_FASTBOOT_CLI_BIN} \"oem dumpkey\" \"upload:${out_dir}/emmc_xts_key.bin\" (+ 0600 emmc_xts_key.hex, wire/disk dual-hash SHA-256+SHA-512)"
         fi
         log_msg "[dry-run] step 5: ${R5_FASTBOOT_CLI_BIN} \"oem partition dump ${DUMP_PARTITION}\" \"upload:${out_dir}/${DUMP_PARTITION}.bin\" (+ FAT 0x55AA check + raw ${DUMP_PARTITION}.raw.bin)"
+        if [ "$BACKUP_SCOPE" = "full" ]; then
+            log_msg "[dry-run] step 5c (full): oem cetus + oem cetus dumpbrom -> cetus_bootrom.bin + oem cetus dumpnor -> cetus_ospi_nor.bin"
+            log_msg "[dry-run] step 5d (full): oem partition dump nflashaB0/nflashaB1 (boot0 & boot1 2M+2M) + complete raw nflasha user area (<=512 MiB chunks)"
+        fi
         log_msg "[dry-run] step 6: write verified dual-hash manifests ${out_dir}/SHA256SUMS.txt and ${out_dir}/SHA512SUMS.txt"
         if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
-            log_msg "[dry-run] step 7: ${R5_FASTBOOT_CLI_BIN} reboot"
+            log_msg "[dry-run] step 7: ${R5_FASTBOOT_CLI_BIN} reboot (+ ${CAPTURE_COLDBOOT_UART_SEC}s passive coldboot_uart.log when scope=full)"
         fi
         return 0
     fi
@@ -827,7 +878,17 @@ run_readonly_pure_c_dump() {
     else
         log_msg "WARN: Could not parse ${DUMP_PARTITION} size from partitions.txt; relying on r5_fastboot_cli statvfs DATA-length guard"
     fi
-    if ! check_storage_free_kb "$out_dir" "$need_kb" "exact dump budget (${DUMP_PARTITION})"; then
+    if [ "$BACKUP_SCOPE" = "full" ]; then
+        # Budget Cetus BootROM + 64 MiB OSPI-NOR + 8 MiB eMMC boot0/boot1 + full raw nflasha user area
+        need_kb=$((need_kb + 73792))
+        if raw_kb="$(parse_partition_kb_from_table "${out_dir}/partitions.txt" "nflasha")"; then
+            log_msg "Full backup budget includes complete eMMC user area (${raw_kb} KiB) + Cetus NOR (64 MiB) + eMMC boot0/boot1 (8 MiB)"
+            need_kb=$((need_kb + raw_kb))
+        else
+            need_kb=$((need_kb + 1966080))
+        fi
+    fi
+    if ! check_storage_free_kb "$out_dir" "$need_kb" "exact dump budget (${BACKUP_SCOPE})"; then
         LAST_DUMP_ERR="Insufficient free space for ${DUMP_PARTITION} (need ${need_kb} KiB)"
         if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
             log_msg "Rebooting camera cleanly before aborting due to low storage..."
@@ -984,19 +1045,128 @@ run_readonly_pure_c_dump() {
         append_verified_dual_hash_from_log "${out_dir}/dump_${DUMP_PARTITION}_raw.log" "${DUMP_PARTITION}.raw.bin" "$sha256_tmp" "$sha512_tmp" || return 5
     fi
 
+    # Step 5c/5d (BACKUP_SCOPE=full): Complete camera backup in one pass
+    #   - Cetus status + JEDEC NOR ID, Cetus Mask BootROM (48 KiB), full Cetus OSPI-NOR (64 MiB)
+    #   - eMMC hardware boot0 (nflashaB0) & boot1 (nflashaB1)
+    #   - 100% of raw eMMC User Data Area (nflasha in <=512 MiB chunks)
+    if [ "$BACKUP_SCOPE" = "full" ]; then
+        log_msg "Step 5c/6 (full): Capturing Cetus info, Cetus BootROM (48 KiB), and full Cetus OSPI-NOR..."
+        # shellcheck disable=SC2086
+        if ! "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem cetus" > "${out_dir}/cetus.txt" 2>&1; then
+            capture_last_err_line "${out_dir}/cetus.txt"
+            if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+                # shellcheck disable=SC2086
+                "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+            fi
+            return 5
+        fi
+        append_text_file_dual_hash "$out_dir" "cetus.txt" "$sha256_tmp" "$sha512_tmp" || return 5
+
+        dump_rc=0
+        dump_fastboot_artifact "$out_dir" "Cetus Mask BootROM (48 KiB)" "oem cetus dumpbrom" \
+            "cetus_bootrom.bin" "dump_cetus_bootrom.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
+        [ "$dump_rc" -ne 0 ] && return "$dump_rc"
+
+        dump_rc=0
+        dump_fastboot_artifact "$out_dir" "Cetus OSPI-NOR Flash (full chip)" "oem cetus dumpnor" \
+            "cetus_ospi_nor.bin" "dump_cetus_ospi_nor.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
+        [ "$dump_rc" -ne 0 ] && return "$dump_rc"
+
+        log_msg "Step 5d/6 (full): Dumping eMMC hardware boot0 (nflashaB0) & boot1 (nflashaB1)..."
+        dump_rc=0
+        dump_fastboot_artifact "$out_dir" "eMMC boot0 [0..2 MiB]" "oem partition dump nflashaB0 0 1000" \
+            "emmc_boot0_0_2M.bin" "dump_emmc_boot0_0_2M.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
+        [ "$dump_rc" -ne 0 ] && return "$dump_rc"
+
+        dump_rc=0
+        dump_fastboot_artifact "$out_dir" "eMMC boot0 [2..4 MiB]" "oem partition dump nflashaB0 1000 1000" \
+            "emmc_boot0_2M_4M.bin" "dump_emmc_boot0_2M_4M.log" "$sha256_tmp" "$sha512_tmp" 1 || dump_rc=$?
+        [ "$dump_rc" -ne 0 ] && return "$dump_rc"
+
+        dump_rc=0
+        dump_fastboot_artifact "$out_dir" "eMMC boot1 [0..2 MiB]" "oem partition dump nflashaB1 0 1000" \
+            "emmc_boot1_0_2M.bin" "dump_emmc_boot1_0_2M.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
+        [ "$dump_rc" -ne 0 ] && return "$dump_rc"
+
+        dump_rc=0
+        dump_fastboot_artifact "$out_dir" "eMMC boot1 [2..4 MiB]" "oem partition dump nflashaB1 1000 1000" \
+            "emmc_boot1_2M_4M.bin" "dump_emmc_boot1_2M_4M.log" "$sha256_tmp" "$sha512_tmp" 1 || dump_rc=$?
+        [ "$dump_rc" -ne 0 ] && return "$dump_rc"
+
+        raw_geom="$(parse_partition_geom_from_table "${out_dir}/partitions.txt" "nflasha")"
+        raw_total_hex=""
+        if [ -n "$raw_geom" ]; then
+            # shellcheck disable=SC2086
+            set -- $raw_geom
+            raw_total_hex="${2:-}"
+        fi
+        case "$raw_total_hex" in
+            ''|*[!0-9a-fA-F]*)
+                LAST_DUMP_ERR="Failed to parse full nflasha sector count from partitions.txt"
+                log_msg "ERROR: ${LAST_DUMP_ERR}"
+                if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+                    # shellcheck disable=SC2086
+                    "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+                fi
+                return 5
+                ;;
+        esac
+
+        raw_total_sec=$((0x${raw_total_hex}))
+        raw_chunk_sec=$((0x100000)) # 512 MiB per chunk (fastboot_srv.c max raw count)
+        log_msg "Step 5e/6 (full): Dumping complete eMMC User Area (0x${raw_total_hex} sectors = $((raw_total_sec / 2048)) MiB)..."
+        raw_off_sec=0
+        raw_part_idx=0
+        while [ "$raw_off_sec" -lt "$raw_total_sec" ]; do
+            raw_rem=$((raw_total_sec - raw_off_sec))
+            if [ "$raw_rem" -gt "$raw_chunk_sec" ]; then
+                raw_cnt="$raw_chunk_sec"
+            else
+                raw_cnt="$raw_rem"
+            fi
+            off_h="$(printf '%x' "$raw_off_sec")"
+            cnt_h="$(printf '%x' "$raw_cnt")"
+            raw_fn="emmc_user_part${raw_part_idx}_${off_h}_${cnt_h}.raw.bin"
+            dump_rc=0
+            dump_fastboot_artifact "$out_dir" \
+                "eMMC user part ${raw_part_idx} (LBA 0x${off_h}, $((raw_cnt / 2048)) MiB)" \
+                "oem partition dump nflasha ${off_h} ${cnt_h}" \
+                "$raw_fn" "dump_emmc_user_part${raw_part_idx}.log" "$sha256_tmp" "$sha512_tmp" 0 || dump_rc=$?
+            [ "$dump_rc" -ne 0 ] && return "$dump_rc"
+            raw_off_sec=$((raw_off_sec + raw_cnt))
+            raw_part_idx=$((raw_part_idx + 1))
+        done
+    fi
+
     # Step 6: Commit verified dual-hash manifests atomically
     log_msg "Step 6/6: Finalizing dual-hash manifests -> ${out_dir}/SHA256SUMS.txt & SHA512SUMS.txt"
     mv "$sha256_tmp" "${out_dir}/SHA256SUMS.txt" || return 5
     mv "$sha512_tmp" "${out_dir}/SHA512SUMS.txt" || return 5
 
     if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
-        log_msg "Rebooting camera cleanly via Fastboot..."
-        # shellcheck disable=SC2086
-        "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || log_msg "WARN: fastboot reboot returned non-zero"
+        if [ "$BACKUP_SCOPE" = "full" ] && [ "$CAPTURE_COLDBOOT_UART_SEC" -gt 0 ] && [ -c "$UART_DEV" ]; then
+            log_msg "Rebooting camera and passively capturing ${CAPTURE_COLDBOOT_UART_SEC}s stock cold-boot UART log -> ${out_dir}/coldboot_uart.log"
+            stty -F "$UART_DEV" 115200 raw -echo -parenb -cstopb cs8 2>/dev/null || true
+            set_multi_en 1 || true
+            cat "$UART_DEV" > "${out_dir}/coldboot_uart.log" 2>/dev/null &
+            cb_pid=$!
+            # shellcheck disable=SC2086
+            "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || log_msg "WARN: fastboot reboot returned non-zero"
+            sleep "$CAPTURE_COLDBOOT_UART_SEC"
+            kill "$cb_pid" 2>/dev/null || true
+            wait "$cb_pid" 2>/dev/null || true
+            set_multi_en 0 || true
+            cb_sz="$(wc -c < "${out_dir}/coldboot_uart.log" 2>/dev/null | tr -d ' ' || printf '0')"
+            log_msg "Captured coldboot_uart.log (${cb_sz} bytes)"
+        else
+            log_msg "Rebooting camera cleanly via Fastboot..."
+            # shellcheck disable=SC2086
+            "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || log_msg "WARN: fastboot reboot returned non-zero"
+        fi
     fi
 
     sync 2>/dev/null || true
-    log_msg "Read-only backup & dual-hash (SHA-256 + SHA-512) readback verification SUCCEEDED in ${out_dir}"
+    log_msg "Read-only backup (scope=${BACKUP_SCOPE}) & dual-hash (SHA-256 + SHA-512) readback verification SUCCEEDED in ${out_dir}"
     return 0
 }
 

@@ -277,6 +277,11 @@ if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode r
 else
     fail_check "r5-duo-runner.sh --dry-run includes oem dumpkey"
 fi
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode readonly --backend c --once 2>&1 | grep -q 'cetus_ospi_nor.bin'; then
+    pass_check "r5-duo-runner.sh --dry-run default BACKUP_SCOPE=full includes full camera dump"
+else
+    fail_check "r5-duo-runner.sh --dry-run default BACKUP_SCOPE=full includes full camera dump"
+fi
 if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode bridge --once 2>&1 | grep -q 'UDC bound'; then
     pass_check "r5-duo-runner.sh --mode bridge actively ensures USB Device (RNDIS) mode"
 else
