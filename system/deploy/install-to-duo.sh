@@ -30,6 +30,7 @@ DISABLE_BLINK=1
 REQUIRE_BINARIES=0
 PAYLOAD_BIN=""
 SKIP_PAYLOAD=0
+BARE_DUO=0
 
 usage() {
     cat <<'EOF'
@@ -47,6 +48,7 @@ Options:
   --keep-blink         Do not disable /mnt/system/blink.sh on target
   --payload FILE       Deploy explicit fastboot.bin payload (default: auto-detect camera-payload/build/fastboot.bin)
   --no-payload         Skip deploying fastboot.bin to /mnt/sd/r5-duo/fastboot.bin
+  --bare-duo           Set ENABLE_MODE_BUTTON="0" in /etc/r5-duo.conf (for bare Milk-V Duo without carrier PCB pull-up)
   --require-binaries   Fail if duo_uart_boot, r5_fastboot_cli, or fastboot.bin are not built yet
   --dry-run            Show planned deployment actions without modifying target
   -h, --help           Show this help message
@@ -172,6 +174,16 @@ deploy_local_rootfs() {
     else
         log_msg "Preserving existing ${ROOTFS_DIR}/etc/r5-duo.conf (use --force-conf to overwrite)"
     fi
+    if [ "$BARE_DUO" -eq 1 ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            log_msg "[dry-run] would set ENABLE_MODE_BUTTON=\"0\" in ${ROOTFS_DIR}/etc/r5-duo.conf (--bare-duo)"
+        else
+            sed 's/^ENABLE_MODE_BUTTON=.*/ENABLE_MODE_BUTTON="0"/' "${ROOTFS_DIR}/etc/r5-duo.conf" > "${ROOTFS_DIR}/etc/r5-duo.conf.tmp"
+            mv "${ROOTFS_DIR}/etc/r5-duo.conf.tmp" "${ROOTFS_DIR}/etc/r5-duo.conf"
+            chmod 644 "${ROOTFS_DIR}/etc/r5-duo.conf"
+            log_msg "Configured ENABLE_MODE_BUTTON=\"0\" in ${ROOTFS_DIR}/etc/r5-duo.conf (--bare-duo)"
+        fi
+    fi
 
     # SysVinit script (S99z-* sorts AFTER Milk-V Duo's S99user) & /mnt/system/auto.sh hook
     run_cmd cp "${SYSTEM_DIR}/init/S99z-r5-duo-bridge" "${ROOTFS_DIR}/etc/init.d/S99z-r5-duo-bridge"
@@ -234,6 +246,9 @@ deploy_ssh() {
         remote_cmd="${remote_cmd}; cp /etc/r5-duo.conf.example /etc/r5-duo.conf"
     else
         remote_cmd="${remote_cmd}; if [ ! -f /etc/r5-duo.conf ]; then cp /etc/r5-duo.conf.example /etc/r5-duo.conf; fi"
+    fi
+    if [ "$BARE_DUO" -eq 1 ]; then
+        remote_cmd="${remote_cmd}; sed 's/^ENABLE_MODE_BUTTON=.*/ENABLE_MODE_BUTTON=\"0\"/' /etc/r5-duo.conf > /etc/r5-duo.conf.tmp && mv /etc/r5-duo.conf.tmp /etc/r5-duo.conf"
     fi
     remote_cmd="${remote_cmd}; if [ -d /boot ] && [ -w /boot ]; then mkdir -p /boot/r5-duo && cp /etc/r5-duo.conf.example /boot/r5-duo/r5-duo.conf.example || true; fi"
     if [ -n "$PAYLOAD_BIN" ]; then
@@ -371,6 +386,10 @@ while [ "$#" -gt 0 ]; do
             SKIP_PAYLOAD=1
             shift
             ;;
+        --bare-duo)
+            BARE_DUO=1
+            shift
+            ;;
         --require-binaries)
             REQUIRE_BINARIES=1
             shift
@@ -434,6 +453,13 @@ if [ "$SKIP_PAYLOAD" -eq 0 ]; then
         if [ "$psz" -gt 65536 ]; then
             log_msg "ERROR: fastboot.bin payload (${psz} bytes) exceeds 64 KiB camera eSRAM!"
             exit 1
+        fi
+        if command -v od >/dev/null 2>&1; then
+            pmagic="$(od -An -tx1 -N4 "$PAYLOAD_BIN" 2>/dev/null | tr -d ' \t\r\n')"
+            if [ "$pmagic" = "7f454c46" ]; then
+                log_msg "ERROR: --payload points to an ELF file (${PAYLOAD_BIN}); pass raw flat binary fastboot.bin instead!"
+                exit 1
+            fi
         fi
         log_msg "Found camera fastboot.bin payload: ${PAYLOAD_BIN} (${psz} bytes)"
     else

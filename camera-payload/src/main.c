@@ -27,8 +27,6 @@ void r5_main(void)
     int rc = r5_cetus_bringup();
     if (rc == 0) {
         r5_cetus_log("cetus agent up");
-    } else {
-        r5_cetus_log_hex("cetus bringup err", (uint32_t)(-rc));
     }
 
     /* Non-fatal eMMC init (oem partition will retry on demand) */

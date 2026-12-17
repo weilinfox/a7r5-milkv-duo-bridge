@@ -55,7 +55,7 @@ static void print_usage(const char *prog) {
         "\n"
         "Read-only commands (default):\n"
         "  getvar:<var>, oem help, oem partition, oem cetus, oem darwin, oem dumpbrom,\n"
-        "  oem partition dump nflasha*, upload:<path>, reboot\n",
+        "  oem dumpkey, oem partition dump nflasha*, upload:<path>, reboot\n",
         prog);
 }
 

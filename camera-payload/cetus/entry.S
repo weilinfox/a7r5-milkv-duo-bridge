@@ -14,6 +14,17 @@ _start:
     b       .Lcetus_park
 
 .Lcetus_primary:
+    msr     daifset, #0xf
+    mrs     x0, CurrentEL
+    lsr     x0, x0, #2
+    cmp     x0, #3
+    b.ne    .Lcetus_fp_el1
+    msr     cptr_el3, xzr
+.Lcetus_fp_el1:
+    mov     x0, #(3 << 20)
+    msr     cpacr_el1, x0
+    isb
+
     ldr     x0, =__cetus_stack_top
     mov     sp, x0
 

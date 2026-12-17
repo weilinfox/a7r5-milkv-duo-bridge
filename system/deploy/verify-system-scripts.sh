@@ -228,11 +228,40 @@ else
     pass_check "r5-duo-runner.sh rejects unsafe 'flash' mode"
 fi
 
-# 8. Dry-run checks: install-to-duo.sh (SSH & local rootfs modes)
+# 8. Dry-run checks: install-to-duo.sh (SSH, local rootfs, --no-payload, --bare-duo, --payload validation)
 run_test "install-to-duo.sh --dry-run (SSH mode)" \
     "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run
 run_test "install-to-duo.sh --dry-run --rootfs-dir /tmp/duo-rootfs --boot-dir /tmp/duo-boot" \
     "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --rootfs-dir /tmp/duo-rootfs --boot-dir /tmp/duo-boot
+run_test "install-to-duo.sh --dry-run --no-payload --bare-duo" \
+    "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --no-payload --bare-duo
+
+TMP_PAY_DIR="$(mktemp -d /tmp/r5-duo-paytest.XXXXXX)"
+printf '\000\000\000\024payload-test' > "${TMP_PAY_DIR}/good.bin"
+printf '\177ELF\002\001\001\000' > "${TMP_PAY_DIR}/bad.elf"
+dd if=/dev/zero of="${TMP_PAY_DIR}/big.bin" bs=1 count=65537 >/dev/null 2>&1
+
+run_test "install-to-duo.sh --dry-run --payload <raw-bin>" \
+    "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --payload "${TMP_PAY_DIR}/good.bin"
+
+if "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --payload "${TMP_PAY_DIR}/bad.elf" >/dev/null 2>&1; then
+    fail_check "install-to-duo.sh rejects ELF file passed to --payload"
+else
+    pass_check "install-to-duo.sh rejects ELF file passed to --payload"
+fi
+
+if "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --payload "${TMP_PAY_DIR}/big.bin" >/dev/null 2>&1; then
+    fail_check "install-to-duo.sh rejects >64 KiB file passed to --payload"
+else
+    pass_check "install-to-duo.sh rejects >64 KiB file passed to --payload"
+fi
+
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode readonly --backend c --once 2>&1 | grep -q 'oem dumpkey'; then
+    pass_check "r5-duo-runner.sh --dry-run includes oem dumpkey"
+else
+    fail_check "r5-duo-runner.sh --dry-run includes oem dumpkey"
+fi
+rm -rf "$TMP_PAY_DIR"
 
 printf '\n=== Summary: %d passed, %d failed ===\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [ "$FAIL_COUNT" -ne 0 ]; then

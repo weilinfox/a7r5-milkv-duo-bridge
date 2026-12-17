@@ -15,6 +15,17 @@ _start:
     b       .Lpark_secondary
 
 .Lprimary_core:
+    msr     daifset, #0xf
+    mrs     x0, CurrentEL
+    lsr     x0, x0, #2
+    cmp     x0, #3
+    b.ne    .Lfp_el1
+    msr     cptr_el3, xzr
+.Lfp_el1:
+    mov     x0, #(3 << 20)
+    msr     cpacr_el1, x0
+    isb
+
     ldr     x0, =__r5_stack_top
     mov     sp, x0
 

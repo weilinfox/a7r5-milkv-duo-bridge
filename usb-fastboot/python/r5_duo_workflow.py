@@ -811,7 +811,13 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
         key_bytes = xts_key_bin.read_bytes()
         require(len(key_bytes) == 64, f"Unexpected emmc_xts_key.bin size: {len(key_bytes)}")
-        xts_key_hex.write_text(f"{key_bytes[:32].hex()}\n{key_bytes[32:].hex()}\n", encoding="utf-8")
+        key_hex_bytes = f"{key_bytes[:32].hex()}\n{key_bytes[32:].hex()}\n".encode("utf-8")
+        key_fd = os.open(xts_key_hex, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(key_fd, key_hex_bytes)
+            os.fsync(key_fd)
+        finally:
+            os.close(key_fd)
 
         sha256_lines: list[str] = []
         sha512_lines: list[str] = []

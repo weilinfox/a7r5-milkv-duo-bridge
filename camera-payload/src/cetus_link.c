@@ -36,6 +36,7 @@ extern const uint8_t r5_cetus_agent_end[];
 
 static int g_spi_inited;
 static int g_cetus_up;
+static int g_cetus_last_err;
 static uint8_t g_ack_seq;
 static uint8_t g_res_seq;
 
@@ -238,6 +239,7 @@ int r5_cetus_bringup(void)
 {
     uint8_t f[CETUS_FRM_LEN];
     g_cetus_up = 0;
+    g_cetus_last_err = 0;
     spi0_configure();
 
     /* Reset CXD90058 (Cetus) into SPI-COM boot monitor mode */
@@ -251,16 +253,19 @@ int r5_cetus_bringup(void)
 
     uint32_t img_len = (uint32_t)(r5_cetus_agent_end - r5_cetus_agent_start);
     if (img_len == 0u || cetus_download(CETUS_ENTRY_VA, r5_cetus_agent_start, img_len, 2u) != 0) {
+        g_cetus_last_err = -1;
         return -1;
     }
 
     build_frame(f, OP_ENTRY, 0u, 0u, CETUS_ENTRY_VA, 0u);
     if (simple_cmd(f) != 0) {
+        g_cetus_last_err = -2;
         return -2;
     }
 
     r5_mdelay(15u);
     if (r5_cetus_status() != 0) {
+        g_cetus_last_err = -3;
         return -3;
     }
 
@@ -281,6 +286,11 @@ int r5_cetus_status(void)
 int r5_cetus_is_ready(void)
 {
     return g_cetus_up;
+}
+
+int r5_cetus_last_error(void)
+{
+    return g_cetus_last_err;
 }
 
 void r5_cetus_log(const char *msg)

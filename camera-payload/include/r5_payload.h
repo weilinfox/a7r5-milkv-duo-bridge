@@ -24,6 +24,7 @@ void     r5_system_reboot(void) __attribute__((noreturn));
 int      r5_cetus_bringup(void);
 int      r5_cetus_status(void);
 int      r5_cetus_is_ready(void);
+int      r5_cetus_last_error(void);
 void     r5_cetus_log(const char *msg);
 void     r5_cetus_log_hex(const char *prefix, uint32_t val);
 
@@ -50,6 +51,7 @@ void     r5_usb_disconnect(void);
 void     r5_usb_poll_loop(void) __attribute__((noreturn));
 int      r5_usb_bulk_send(const void *buf, uint32_t len);
 int      r5_usb_bulk_recv(void *buf, uint32_t max_len, uint32_t *out_len);
+void     r5_usb_bulk_stall_in(void);
 
 /* fastboot_srv.c */
 void     r5_fastboot_on_command(const uint8_t *cmd, uint32_t len);

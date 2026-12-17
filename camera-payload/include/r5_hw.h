@@ -24,6 +24,15 @@ static inline void r5_dmb_st(void)
     __asm__ volatile("dmb st" ::: "memory");
 }
 
+static inline void r5_memzero_explicit(void *p, uint32_t n)
+{
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    for (uint32_t i = 0; i < n; i++) {
+        vp[i] = 0u;
+    }
+    __asm__ volatile("" ::: "memory");
+}
+
 static inline uint8_t mmio_r8(uint64_t addr)
 {
     return *(volatile uint8_t *)(uintptr_t)addr;
@@ -175,6 +184,7 @@ static inline void mmio_rmw32(uint64_t addr, uint32_t clr, uint32_t set)
 #define R5_SPACC_STAT_POP       (R5_SPACC_BASE + 0x050u)
 #define R5_SPACC_STATUS         (R5_SPACC_BASE + 0x054u)
 #define R5_SPACC_KEY_SZ         (R5_SPACC_BASE + 0x100u)
+#define R5_SPACC_KEY_SZ_CIPHER  R5_BIT(31)
 #define R5_SPACC_CTX_KEY_BASE   (R5_SPACC_BASE + 0x4000u)
 
 /* ---- Darwin Power MCU SIO0 & Cetus Inter-Chip PL022 SPI0 ---------------- */

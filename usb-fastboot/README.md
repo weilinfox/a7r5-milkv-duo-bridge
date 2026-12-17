@@ -20,7 +20,7 @@ Minimal Buildroot Linux images on Milk-V Duo frequently omit `libusb-1.0` and Op
 
 ### `MODE_READONLY` (Default)
 All commands are validated against a strict allowlist before USB is opened:
-- **Allowed**: `getvar:*`, `oem help`, `oem partition`, `oem cetus`, `oem cetus dumpbrom`, `oem cetus dumpnor`, `oem cetus dumpnor:*`, `oem darwin`, `oem dumpbrom`, `oem partition dump nflasha*`, `upload:<path>`, `reboot`.
+- **Allowed**: `getvar:*`, `oem help`, `oem partition`, `oem cetus`, `oem cetus dumpbrom`, `oem cetus dumpnor`, `oem cetus dumpnor:*`, `oem darwin`, `oem dumpbrom`, `oem dumpkey`, `oem partition dump nflasha*`, `upload:<path>`, `reboot`.
 - **Rejected**: `download:*`, `flash:*`, `erase:*`, `oem poke*`, `oem peek*`, `oem wdt*`, `boot`, `continue`, and any control-character input.
 - Every `upload:<path>` enforces:
   1. **No overwrite**: refuses immediately if `<path>` already exists;

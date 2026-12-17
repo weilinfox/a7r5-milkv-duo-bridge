@@ -225,6 +225,9 @@ int r5_mmc_is_ready(void)
 
 int r5_mmc_select_part(uint32_t part_access)
 {
+    if (!g_mmc_ready && r5_mmc_init() != 0) {
+        return -1;
+    }
     uint16_t f = CMD_RESP_R1B | CMD_CRC_CHK | CMD_IDX_CHK;
     uint32_t clr_arg = (2u << 24) | (179u << 16) | (0x07u << 8);
     if (mmc_cmd(6u, clr_arg, f, NULL) != 0) {
@@ -243,15 +246,8 @@ int r5_mmc_select_part(uint32_t part_access)
     return 0;
 }
 
-int r5_mmc_read_sectors(uint32_t lba, void *dst, uint32_t count)
+static int mmc_read_sectors_chunk(uint32_t lba, uint32_t *words, uint32_t count)
 {
-    uint32_t *words = (uint32_t *)dst;
-    if (count == 0u) {
-        return 0;
-    }
-    if (!g_mmc_ready && r5_mmc_init() != 0) {
-        return -1;
-    }
     if (sdhci_wait_pstate(SDHCI_CMD_INHIBIT | SDHCI_DAT_INHIBIT) != 0) {
         g_mmc_ready = 0;
         return -1;
@@ -290,4 +286,27 @@ int r5_mmc_read_sectors(uint32_t lba, void *dst, uint32_t count)
         g_mmc_ready = 0;
     }
     return rc;
+}
+
+int r5_mmc_read_sectors(uint32_t lba, void *dst, uint32_t count)
+{
+    uint32_t *words = (uint32_t *)dst;
+    if (count == 0u) {
+        return 0;
+    }
+    if (!g_mmc_ready && r5_mmc_init() != 0) {
+        return -1;
+    }
+    uint32_t rem = count;
+    while (rem > 0u) {
+        uint32_t chunk = (rem > 65535u) ? 65535u : rem;
+        int rc = mmc_read_sectors_chunk(lba, words, chunk);
+        if (rc != 0) {
+            return rc;
+        }
+        lba += chunk;
+        words += chunk * 128u;
+        rem -= chunk;
+    }
+    return 0;
 }

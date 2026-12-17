@@ -253,6 +253,7 @@ allocate_unique_backup_dir() {
         seq_str="$(printf '%04d' "$seq")"
         cand="${base_root}/seq_${seq_str}_${slug}"
         if mkdir "$cand" 2>/dev/null; then
+            chmod 0700 "$cand" 2>/dev/null || true
             printf '%s' "$cand"
             return 0
         fi
@@ -623,6 +624,15 @@ check_storage_free_kb() {
     return 0
 }
 
+parse_partition_geom_from_table() {
+    part_file="$1"
+    part_name="$2"
+    awk -v target="INFO${part_name}" '
+        $1 == "REPLY" && $2 == target { print $3, $4, $5; exit }
+        $1 == target { print $2, $3, $4; exit }
+    ' "$part_file" 2>/dev/null || true
+}
+
 parse_partition_kb_from_table() {
     part_file="$1"
     part_name="$2"
@@ -770,13 +780,14 @@ run_readonly_pure_c_dump() {
     if [ "$DRY_RUN" -eq 1 ]; then
         log_msg "[dry-run] step 2: ${R5_FASTBOOT_CLI_BIN} --wait-ms ${wait_ms} --check-darwin > ${out_dir}/darwin.txt 2>&1"
         log_msg "[dry-run] step 3: ${R5_FASTBOOT_CLI_BIN} \"oem partition\" > ${out_dir}/partitions.txt 2>&1 (and check exact partition size vs free space)"
+        log_msg "[dry-run] step 3b: ${R5_FASTBOOT_CLI_BIN} \"oem partition dump nflasha 0x0 0x4\" \"upload:${out_dir}/sdm2_partition_table.raw.bin\" (atomic .part + wire/disk dual-hash)"
         if [ "$DUMP_BOOTROM" = "1" ]; then
             log_msg "[dry-run] step 4: ${R5_FASTBOOT_CLI_BIN} \"oem dumpbrom\" \"upload:${out_dir}/bootrom.bin\" (atomic .part + wire/disk dual-hash SHA-256+SHA-512)"
         fi
         if [ "$DUMP_XTS_KEY" = "1" ]; then
-            log_msg "[dry-run] step 4b: ${R5_FASTBOOT_CLI_BIN} \"oem dumpkey\" \"upload:${out_dir}/emmc_xts_key.bin\" (+ emmc_xts_key.hex, wire/disk dual-hash SHA-256+SHA-512)"
+            log_msg "[dry-run] step 4b: ${R5_FASTBOOT_CLI_BIN} \"oem dumpkey\" \"upload:${out_dir}/emmc_xts_key.bin\" (+ 0600 emmc_xts_key.hex, wire/disk dual-hash SHA-256+SHA-512)"
         fi
-        log_msg "[dry-run] step 5: ${R5_FASTBOOT_CLI_BIN} \"oem partition dump ${DUMP_PARTITION}\" \"upload:${out_dir}/${DUMP_PARTITION}.bin\" (atomic .part + wire/disk dual-hash SHA-256+SHA-512)"
+        log_msg "[dry-run] step 5: ${R5_FASTBOOT_CLI_BIN} \"oem partition dump ${DUMP_PARTITION}\" \"upload:${out_dir}/${DUMP_PARTITION}.bin\" (+ FAT 0x55AA check + raw ${DUMP_PARTITION}.raw.bin)"
         log_msg "[dry-run] step 6: write verified dual-hash manifests ${out_dir}/SHA256SUMS.txt and ${out_dir}/SHA512SUMS.txt"
         if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
             log_msg "[dry-run] step 7: ${R5_FASTBOOT_CLI_BIN} reboot"
@@ -806,13 +817,13 @@ run_readonly_pure_c_dump() {
         return 5
     fi
 
-    need_kb="$FREE_MARGIN_KB"
+    need_kb=$((FREE_MARGIN_KB + 64))
     if [ "$DUMP_BOOTROM" = "1" ]; then
         need_kb=$((need_kb + 64))
     fi
     if part_kb="$(parse_partition_kb_from_table "${out_dir}/partitions.txt" "$DUMP_PARTITION")"; then
-        log_msg "Camera partition ${DUMP_PARTITION} exact size from SDM2 table: ${part_kb} KiB"
-        need_kb=$((need_kb + part_kb))
+        log_msg "Camera partition ${DUMP_PARTITION} exact size from SDM2 table: ${part_kb} KiB (x2 for decrypted + raw ciphertext)"
+        need_kb=$((need_kb + part_kb * 2))
     else
         log_msg "WARN: Could not parse ${DUMP_PARTITION} size from partitions.txt; relying on r5_fastboot_cli statvfs DATA-length guard"
     fi
@@ -833,6 +844,21 @@ run_readonly_pure_c_dump() {
 
     append_text_file_dual_hash "$out_dir" "darwin.txt" "$sha256_tmp" "$sha512_tmp" || return 5
     append_text_file_dual_hash "$out_dir" "partitions.txt" "$sha256_tmp" "$sha512_tmp" || return 5
+
+    # Step 3b: Dump raw 4-sector SDM2 partition table (matches Python orchestrator completeness)
+    log_msg "Step 3b/6: Dumping raw SDM2 partition table -> ${out_dir}/sdm2_partition_table.raw.bin"
+    cli_rc=0
+    # shellcheck disable=SC2086
+    "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition dump nflasha 0x0 0x4" "upload:${out_dir}/sdm2_partition_table.raw.bin" > "${out_dir}/dump_sdm2_table.log" 2>&1 || cli_rc=$?
+    if [ "$cli_rc" -ne 0 ]; then
+        capture_last_err_line "${out_dir}/dump_sdm2_table.log"
+        if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+            "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+        fi
+        [ "$cli_rc" -eq 7 ] && return 4
+        return 5
+    fi
+    append_verified_dual_hash_from_log "${out_dir}/dump_sdm2_table.log" "sdm2_partition_table.raw.bin" "$sha256_tmp" "$sha512_tmp" || return 5
 
     # Step 4: Dump BootROM (atomic .part + wire-vs-disk SHA-256 & SHA-512 readback inside r5_fastboot_cli)
     if [ "$DUMP_BOOTROM" = "1" ]; then
@@ -883,7 +909,7 @@ run_readonly_pure_c_dump() {
             k1="$(od -An -tx1 -N32 "${out_dir}/emmc_xts_key.bin" 2>/dev/null | tr -d ' \t\r\n')"
             k2="$(od -An -tx1 -j32 -N32 "${out_dir}/emmc_xts_key.bin" 2>/dev/null | tr -d ' \t\r\n')"
             if [ "${#k1}" -eq 64 ] && [ "${#k2}" -eq 64 ]; then
-                printf '%s\n%s\n' "$k1" "$k2" > "${out_dir}/emmc_xts_key.hex" || return 5
+                (umask 077 && printf '%s\n%s\n' "$k1" "$k2" > "${out_dir}/emmc_xts_key.hex") || return 5
                 append_text_file_dual_hash "$out_dir" "emmc_xts_key.hex" "$sha256_tmp" "$sha512_tmp" || return 5
             fi
         fi
@@ -909,6 +935,54 @@ run_readonly_pure_c_dump() {
         return 5
     fi
     append_verified_dual_hash_from_log "${out_dir}/dump_${DUMP_PARTITION}.log" "${DUMP_PARTITION}.bin" "$sha256_tmp" "$sha512_tmp" || return 5
+
+    # Verify FAT boot sector signature (0x55AA at offset 510..511) for FAT partitions
+    pgeom="$(parse_partition_geom_from_table "${out_dir}/partitions.txt" "$DUMP_PARTITION")"
+    p_start_hex=""
+    p_count_hex=""
+    p_type=""
+    if [ -n "$pgeom" ]; then
+        # shellcheck disable=SC2086
+        set -- $pgeom
+        p_start_hex="${1:-}"
+        p_count_hex="${2:-}"
+        p_type="${3:-}"
+    fi
+    if [ "$p_type" = "fat" ] && command -v od >/dev/null 2>&1; then
+        fat_sig="$(dd if="${out_dir}/${DUMP_PARTITION}.bin" bs=1 skip=510 count=2 2>/dev/null | od -An -tx1 | tr -d ' \t\r\n')"
+        if [ "$fat_sig" != "55aa" ]; then
+            LAST_DUMP_ERR="${DUMP_PARTITION}.bin FAT boot signature invalid (got '${fat_sig}', expected '55aa')"
+            log_msg "ERROR: ${LAST_DUMP_ERR}"
+            if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+                "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+            fi
+            return 5
+        fi
+        log_msg "Verified FAT boot signature (0x55AA) in ${DUMP_PARTITION}.bin"
+    fi
+
+    # Step 5b: Also save raw ciphertext partition image so backup is offline-re-decryptable
+    case "$p_start_hex" in
+        ''|*[!0-9a-fA-F]*) p_start_hex="" ;;
+    esac
+    case "$p_count_hex" in
+        ''|*[!0-9a-fA-F]*) p_count_hex="" ;;
+    esac
+    if [ -n "$p_start_hex" ] && [ -n "$p_count_hex" ]; then
+        log_msg "Step 5b/6: Dumping raw ciphertext ${DUMP_PARTITION} (0x${p_start_hex} +0x${p_count_hex}) -> ${out_dir}/${DUMP_PARTITION}.raw.bin"
+        cli_rc=0
+        # shellcheck disable=SC2086
+        "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS "oem partition dump nflasha 0x${p_start_hex} 0x${p_count_hex}" "upload:${out_dir}/${DUMP_PARTITION}.raw.bin" > "${out_dir}/dump_${DUMP_PARTITION}_raw.log" 2>&1 || cli_rc=$?
+        if [ "$cli_rc" -ne 0 ]; then
+            capture_last_err_line "${out_dir}/dump_${DUMP_PARTITION}_raw.log"
+            if [ "$REBOOT_CAMERA_AFTER_BACKUP" = "1" ]; then
+                "$R5_FASTBOOT_CLI_BIN" $R5_FASTBOOT_CLI_EXTRA_ARGS reboot >/dev/null 2>&1 || true
+            fi
+            [ "$cli_rc" -eq 7 ] && return 4
+            return 5
+        fi
+        append_verified_dual_hash_from_log "${out_dir}/dump_${DUMP_PARTITION}_raw.log" "${DUMP_PARTITION}.raw.bin" "$sha256_tmp" "$sha512_tmp" || return 5
+    fi
 
     # Step 6: Commit verified dual-hash manifests atomically
     log_msg "Step 6/6: Finalizing dual-hash manifests -> ${out_dir}/SHA256SUMS.txt & SHA512SUMS.txt"

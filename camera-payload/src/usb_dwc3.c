@@ -107,6 +107,10 @@ static uint32_t g_bulk_out_rsc;
 static int g_bulk_in_busy;
 static int g_bulk_in_done;
 static uint32_t g_bulk_in_rsc;
+static int g_ep0_out_active;
+static uint32_t g_ep0_out_rsc;
+static int g_ep0_in_active;
+static uint32_t g_ep0_in_rsc;
 
 enum ep0_state {
     EP0_ST_SETUP = 0,
@@ -178,6 +182,39 @@ static int ep_start_trb(uint32_t ep, const volatile struct r5_trb *trb, uint32_t
     return 0;
 }
 
+static void ep_end_xfer(uint32_t ep, uint32_t rsc)
+{
+    uint32_t cmd = DEPCMD_ENDXFER | R5_BIT(11) | R5_BIT(8) | ((rsc & 0x7Fu) << 16);
+    (void)depcmd(ep, cmd, 0u, 0u, 0u);
+    r5_dsb();
+}
+
+static void bulk_abort_transfers(void)
+{
+    if (g_bulk_out_armed) {
+        ep_end_xfer(EP_BULK_OUT_PHYS, g_bulk_out_rsc);
+        g_bulk_out_armed = 0;
+        g_bulk_out_done = 0;
+    }
+    if (g_bulk_in_busy) {
+        ep_end_xfer(EP_BULK_IN_PHYS, g_bulk_in_rsc);
+        g_bulk_in_busy = 0;
+        g_bulk_in_done = 0;
+    }
+}
+
+static void ep0_abort_transfers(void)
+{
+    if (g_ep0_out_active) {
+        ep_end_xfer(EP0_OUT_PHYS, g_ep0_out_rsc);
+        g_ep0_out_active = 0;
+    }
+    if (g_ep0_in_active) {
+        ep_end_xfer(EP0_IN_PHYS, g_ep0_in_rsc);
+        g_ep0_in_active = 0;
+    }
+}
+
 static void ep0_arm_setup(void)
 {
     uint64_t pa = (uint64_t)(uintptr_t)g_setup_buf;
@@ -186,14 +223,30 @@ static void ep0_arm_setup(void)
     g_ep0_trb.size = 8u;
     g_ep0_trb.ctrl = TRB_CTRL_SETUP | TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI;
     g_ep0_state = EP0_ST_SETUP;
-    (void)ep_start_trb(EP0_OUT_PHYS, &g_ep0_trb, NULL);
+    g_ep0_out_active = (ep_start_trb(EP0_OUT_PHYS, &g_ep0_trb, &g_ep0_out_rsc) == 0);
+}
+
+static int ep0_init(void)
+{
+    ep0_abort_transfers();
+    if (depcmd(EP0_OUT_PHYS, DEPCMD_STARTCFG, 0u, 0u, 0u) != 0 ||
+        ep_configure(EP0_OUT_PHYS, 0u, EP0_MPS, 0) != 0 ||
+        ep_configure(EP0_IN_PHYS, 0u, EP0_MPS, 0) != 0) {
+        return -1;
+    }
+    mmio_w32(R5_DWC3_DALEPENA, R5_BIT(EP0_OUT_PHYS) | R5_BIT(EP0_IN_PHYS));
+    ep0_arm_setup();
+    return 0;
 }
 
 static void ep0_arm_data(uint32_t ep, const void *src, uint32_t len)
 {
+    if (len > sizeof(g_ep0_buf)) {
+        len = sizeof(g_ep0_buf);
+    }
     if (ep == EP0_IN_PHYS && src != NULL && src != g_ep0_buf) {
         const uint8_t *s = (const uint8_t *)src;
-        for (uint32_t i = 0; i < len && i < sizeof(g_ep0_buf); i++) {
+        for (uint32_t i = 0; i < len; i++) {
             g_ep0_buf[i] = s[i];
         }
     }
@@ -203,7 +256,11 @@ static void ep0_arm_data(uint32_t ep, const void *src, uint32_t len)
     g_ep0_trb.size = len & 0x00FFFFFFu;
     g_ep0_trb.ctrl = TRB_CTRL_DATA | TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI;
     g_ep0_state = (ep == EP0_IN_PHYS) ? EP0_ST_DATA_IN : EP0_ST_DATA_OUT;
-    (void)ep_start_trb(ep, &g_ep0_trb, NULL);
+    if (ep == EP0_IN_PHYS) {
+        g_ep0_in_active = (ep_start_trb(ep, &g_ep0_trb, &g_ep0_in_rsc) == 0);
+    } else {
+        g_ep0_out_active = (ep_start_trb(ep, &g_ep0_trb, &g_ep0_out_rsc) == 0);
+    }
 }
 
 static void ep0_arm_status(uint32_t ep, int three_stage)
@@ -215,7 +272,11 @@ static void ep0_arm_status(uint32_t ep, int three_stage)
     g_ep0_trb.ctrl = (three_stage ? TRB_CTRL_STATUS3 : TRB_CTRL_STATUS2) |
                      TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI;
     g_ep0_state = EP0_ST_STATUS;
-    (void)ep_start_trb(ep, &g_ep0_trb, NULL);
+    if (ep == EP0_IN_PHYS) {
+        g_ep0_in_active = (ep_start_trb(ep, &g_ep0_trb, &g_ep0_in_rsc) == 0);
+    } else {
+        g_ep0_out_active = (ep_start_trb(ep, &g_ep0_trb, &g_ep0_out_rsc) == 0);
+    }
 }
 
 static void ep0_stall_and_rearm(void)
@@ -238,12 +299,19 @@ static void bulk_arm_rx(void *buf, uint32_t len)
 
 static void bulk_enable_now(void)
 {
+    bulk_abort_transfers();
+    /* Reset non-EP0 transfer resource allocator to index 2 and reset DATA0 toggles */
+    if (depcmd(EP0_OUT_PHYS, DEPCMD_STARTCFG | (2u << 16), 0u, 0u, 0u) != 0) {
+        return;
+    }
     if (ep_configure(EP_BULK_OUT_PHYS, 2u, BULK_MPS, 0) != 0) {
         return;
     }
     if (ep_configure(EP_BULK_IN_PHYS, 2u, BULK_MPS, 0) != 0) {
         return;
     }
+    (void)depcmd(EP_BULK_OUT_PHYS, DEPCMD_CLEARSTALL, 0u, 0u, 0u);
+    (void)depcmd(EP_BULK_IN_PHYS, DEPCMD_CLEARSTALL, 0u, 0u, 0u);
     mmio_set32(R5_DWC3_DALEPENA, R5_BIT(EP_BULK_OUT_PHYS) | R5_BIT(EP_BULK_IN_PHYS));
     g_bulk_ready = 1;
     bulk_arm_rx(g_cmd_rx_buf, BULK_MPS);
@@ -286,20 +354,24 @@ static int parse_std_setup(void)
     case 0x09u: /* SET_CONFIGURATION */
         if ((g_ctrl.wValue & 0xFFu) == 1u) {
             g_configured = 1;
-            if (!g_bulk_ready) {
-                g_enable_bulk_pending = 1;
-            }
+            /* Always re-init bulk EPs so DATA0 toggles reset per USB 2.0 §9.1.1.5 */
+            g_enable_bulk_pending = 1;
             return 0;
         }
         if ((g_ctrl.wValue & 0xFFu) == 0u) {
+            bulk_abort_transfers();
+            mmio_w32(R5_DWC3_DALEPENA, R5_BIT(EP0_OUT_PHYS) | R5_BIT(EP0_IN_PHYS));
             g_configured = 0;
+            g_enable_bulk_pending = 0;
+            g_bulk_ready = 0;
+            r5_fastboot_on_reset();
             return 0;
         }
         return -1;
     case 0x08u: /* GET_CONFIGURATION */
         g_ep0_buf[0] = (uint8_t)(g_configured ? 1u : 0u);
         g_ep0_tx_ptr = g_ep0_buf;
-        g_ep0_tx_len = 1u;
+        g_ep0_tx_len = (g_ctrl.wLength < 1u) ? 0u : 1u;
         return 0;
     case 0x00u: /* GET_STATUS */
         g_ep0_buf[0] = 0x01u;
@@ -317,9 +389,13 @@ static int parse_std_setup(void)
     case 0x0Au: /* GET_INTERFACE */
         g_ep0_buf[0] = 0u;
         g_ep0_tx_ptr = g_ep0_buf;
-        g_ep0_tx_len = 1u;
+        g_ep0_tx_len = (g_ctrl.wLength < 1u) ? 0u : 1u;
         return 0;
     case 0x0Bu: /* SET_INTERFACE */
+        if (!g_configured || g_ctrl.wIndex != 0u || g_ctrl.wValue != 0u) {
+            return -1;
+        }
+        g_enable_bulk_pending = 1;
         return 0;
     default:
         return -1;
@@ -339,30 +415,39 @@ static uint32_t poll_dwc3_event(void)
     return evt;
 }
 
+static void handle_disconnect(void)
+{
+    bulk_abort_transfers();
+    mmio_w32(R5_DWC3_DALEPENA, R5_BIT(EP0_OUT_PHYS) | R5_BIT(EP0_IN_PHYS));
+    g_configured = 0;
+    g_enable_bulk_pending = 0;
+    g_bulk_ready = 0;
+    g_ep0_tx_ptr = NULL;
+    g_ep0_tx_len = 0u;
+    r5_fastboot_on_reset();
+}
+
 static void handle_bus_reset(void)
 {
-    if (g_bulk_out_armed) {
-        (void)depcmd(EP_BULK_OUT_PHYS, DEPCMD_ENDXFER | R5_BIT(11) | R5_BIT(8) | (g_bulk_out_rsc << 16), 0u, 0u, 0u);
-        g_bulk_out_armed = 0;
-    }
-    if (g_bulk_in_busy) {
-        (void)depcmd(EP_BULK_IN_PHYS, DEPCMD_ENDXFER | R5_BIT(11) | R5_BIT(8) | (g_bulk_in_rsc << 16), 0u, 0u, 0u);
-        g_bulk_in_busy = 0;
-    }
-    mmio_clr32(R5_DWC3_DALEPENA, R5_BIT(EP_BULK_OUT_PHYS) | R5_BIT(EP_BULK_IN_PHYS));
+    bulk_abort_transfers();
+    mmio_w32(R5_DWC3_DALEPENA, R5_BIT(EP0_OUT_PHYS) | R5_BIT(EP0_IN_PHYS));
     mmio_rmw32(R5_DWC3_DCFG, 0x7Fu << 3, 0u);
     g_configured = 0;
     g_enable_bulk_pending = 0;
     g_bulk_ready = 0;
+    g_ep0_tx_ptr = NULL;
+    g_ep0_tx_len = 0u;
     r5_fastboot_on_reset();
-    ep0_arm_setup();
+    (void)ep0_init();
 }
 
 static void dispatch_event(uint32_t evt)
 {
     if (evt & 1u) {
         uint32_t devt = (evt >> 1) & 0x7Fu;
-        if (devt == 1u || devt == 0u) {
+        if (devt == 0u) {
+            handle_disconnect();
+        } else if (devt == 1u) {
             handle_bus_reset();
         } else if (devt == 2u) {
             /* CONNECT_DONE: refresh EP0 MPS */
@@ -378,7 +463,13 @@ static void dispatch_event(uint32_t evt)
 
     if (ep == EP0_OUT_PHYS || ep == EP0_IN_PHYS) {
         if (type == 1u) { /* XferComplete */
+            if (ep == EP0_OUT_PHYS) {
+                g_ep0_out_active = 0;
+            } else {
+                g_ep0_in_active = 0;
+            }
             if (g_ep0_state == EP0_ST_SETUP) {
+                r5_dsb();
                 const uint8_t *s = g_setup_buf;
                 g_ctrl.bmRequestType = s[0];
                 g_ctrl.bRequest = s[1];
@@ -386,7 +477,8 @@ static void dispatch_event(uint32_t evt)
                 g_ctrl.wIndex = (uint16_t)(s[4] | ((uint16_t)s[5] << 8));
                 g_ctrl.wLength = (uint16_t)(s[6] | ((uint16_t)s[7] << 8));
                 g_ep0_three_stage = (g_ctrl.wLength > 0u);
-                if (parse_std_setup() != 0) {
+                if (((g_ctrl.bmRequestType & 0x80u) == 0u && g_ctrl.wLength > 0u) ||
+                    parse_std_setup() != 0) {
                     ep0_stall_and_rearm();
                 }
             } else if (g_ep0_state == EP0_ST_STATUS) {
@@ -397,8 +489,8 @@ static void dispatch_event(uint32_t evt)
             if (phase == 1u) { /* CONTROL_DATA */
                 if ((g_ctrl.bmRequestType & 0x80u) && ep == EP0_IN_PHYS) {
                     ep0_arm_data(EP0_IN_PHYS, g_ep0_tx_ptr, g_ep0_tx_len);
-                } else if (!(g_ctrl.bmRequestType & 0x80u) && ep == EP0_OUT_PHYS) {
-                    ep0_arm_data(EP0_OUT_PHYS, g_ep0_buf, g_ctrl.wLength);
+                } else {
+                    ep0_stall_and_rearm();
                 }
             } else if (phase == 2u) { /* CONTROL_STATUS */
                 ep0_arm_status(ep, g_ep0_three_stage);
@@ -525,13 +617,9 @@ int r5_usb_init_and_connect(void)
     mmio_w32(R5_DWC3_DEVTEN, R5_BIT(0) | R5_BIT(1) | R5_BIT(2));
 
     /* Configure EP0 OUT & EP0 IN and arm initial SETUP BEFORE pull-up */
-    if (depcmd(0u, DEPCMD_STARTCFG, 0u, 0u, 0u) != 0 ||
-        ep_configure(EP0_OUT_PHYS, 0u, EP0_MPS, 0) != 0 ||
-        ep_configure(EP0_IN_PHYS, 0u, EP0_MPS, 0) != 0) {
+    if (ep0_init() != 0) {
         return -3;
     }
-    mmio_set32(R5_DWC3_DALEPENA, R5_BIT(EP0_OUT_PHYS) | R5_BIT(EP0_IN_PHYS));
-    ep0_arm_setup();
 
     /* Connect pull-up (DCTL.RUN_STOP) */
     r5_dmb_st();
@@ -551,6 +639,16 @@ int r5_usb_init_and_connect(void)
 void r5_usb_disconnect(void)
 {
     mmio_clr32(R5_DWC3_DCTL, R5_BIT(31));
+}
+
+void r5_usb_bulk_stall_in(void)
+{
+    if (g_bulk_in_busy) {
+        ep_end_xfer(EP_BULK_IN_PHYS, g_bulk_in_rsc);
+        g_bulk_in_busy = 0;
+        g_bulk_in_done = 0;
+    }
+    (void)depcmd(EP_BULK_IN_PHYS, DEPCMD_SETSTALL, 0u, 0u, 0u);
 }
 
 int r5_usb_bulk_send(const void *buf, uint32_t len)
@@ -581,6 +679,13 @@ int r5_usb_bulk_send(const void *buf, uint32_t len)
             return -2;
         }
         if ((uint32_t)(r5_timer_now() - t0) > (R5_TIMER0_HZ * 10u)) {
+            ep_end_xfer(EP_BULK_IN_PHYS, g_bulk_in_rsc);
+            uint32_t de;
+            while ((de = poll_dwc3_event()) != 0u) {
+                dispatch_event(de);
+            }
+            g_bulk_in_busy = 0;
+            g_bulk_in_done = 0;
             return -3;
         }
     }
@@ -615,6 +720,13 @@ int r5_usb_bulk_recv(void *buf, uint32_t max_len, uint32_t *out_len)
             return -2;
         }
         if ((uint32_t)(r5_timer_now() - t0) > (R5_TIMER0_HZ * 10u)) {
+            ep_end_xfer(EP_BULK_OUT_PHYS, g_bulk_out_rsc);
+            uint32_t de;
+            while ((de = poll_dwc3_event()) != 0u) {
+                dispatch_event(de);
+            }
+            g_bulk_out_armed = 0;
+            g_bulk_out_done = 0;
             return -3;
         }
     }

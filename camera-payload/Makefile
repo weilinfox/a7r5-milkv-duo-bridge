@@ -23,12 +23,14 @@ endif
 ifeq ($(ACTIVE_TC),zig)
   CC      := ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-local-cache zig cc -target aarch64-freestanding-none
   OBJCOPY := ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-local-cache zig objcopy
-  ARCH_FLAGS :=
+  OBJDUMP := $(shell command -v llvm-objdump 2>/dev/null || command -v aarch64-linux-gnu-objdump 2>/dev/null || command -v objdump 2>/dev/null)
+  ARCH_FLAGS := -mcpu=generic-neon-fp_armv8
 else
   CROSS   ?= aarch64-linux-gnu-
   CC      := $(CROSS)gcc
   OBJCOPY := $(CROSS)objcopy
-  ARCH_FLAGS := -march=armv8-a -mbranch-protection=none
+  OBJDUMP := $(CROSS)objdump
+  ARCH_FLAGS := -march=armv8-a+nofp+nosimd -mbranch-protection=none
 endif
 
 CFLAGS := $(ARCH_FLAGS) -mgeneral-regs-only -mstrict-align \
@@ -89,7 +91,7 @@ $(BUILD)/fastboot.elf: $(MIRA_OBJS) mira.ld
 $(BUILD)/fastboot.bin: $(BUILD)/fastboot.elf
 	$(OBJCOPY) -O binary $< $@
 
-verify: $(BUILD)/fastboot.elf $(BUILD)/fastboot.bin
+verify: $(BUILD)/fastboot.elf $(BUILD)/cetus_agent.elf $(BUILD)/fastboot.bin
 	@sig=$$(od -An -tx1 -N4 $(BUILD)/fastboot.elf | tr -d ' \n'); \
 	 mach=$$(od -An -tx1 -j18 -N2 $(BUILD)/fastboot.elf | tr -d ' \n'); \
 	 entry=$$(od -An -tx1 -j24 -N8 $(BUILD)/fastboot.elf | tr -d ' \n'); \
@@ -100,9 +102,24 @@ verify: $(BUILD)/fastboot.elf $(BUILD)/fastboot.bin
 	 if [ "$$sz" -le 0 ] || [ "$$sz" -gt 65536 ]; then \
 		echo "ERROR: fastboot.bin ($$sz bytes) exceeds 64 KiB eSRAM"; exit 1; \
 	 fi; \
+	 if [ -z "$(OBJDUMP)" ]; then \
+		echo "ERROR: No objdump found to verify zero FP/ASIMD instructions"; exit 1; \
+	 fi; \
+	 for elf in $(BUILD)/fastboot.elf $(BUILD)/cetus_agent.elf; do \
+		dis_tmp=$$(mktemp); \
+		if ! $(OBJDUMP) -d "$$elf" > "$$dis_tmp"; then \
+			rm -f "$$dis_tmp"; echo "ERROR: $(OBJDUMP) -d $$elf failed"; exit 1; \
+		fi; \
+		fp_hits=$$(awk '/^[[:space:]]*[0-9a-f]+:/ { sub(/^[[:space:]]*[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, ""); if ($$0 ~ /(^|[[:space:],{\[])([vq][0-9]+|[dsbh][0-9]+[,\]])|^(fmov|movi|ld1|st1|dup|fmla|fadd|fsub|fmul|fdiv)[[:space:]]/) print }' "$$dis_tmp" | wc -l | tr -d ' '); \
+		rm -f "$$dis_tmp"; \
+		if [ "$$fp_hits" != "0" ]; then \
+			echo "ERROR: $$elf contains $$fp_hits FP/ASIMD instructions (forbidden in MMU-off bare-metal)"; \
+			exit 1; \
+		fi; \
+	 done; \
 	 LC_ALL=C grep -q 'fastboot ready' $(BUILD)/fastboot.bin || { echo "ERROR: missing fastboot ready banner"; exit 1; }; \
 	 LC_ALL=C grep -q '\[cetus\] hello uart!' $(BUILD)/fastboot.bin || { echo "ERROR: missing cetus banner"; exit 1; }; \
-	 echo "Built $(BUILD)/fastboot.bin ($$sz bytes <= 65536 B eSRAM, AArch64 entry 0xFE020000, toolchain=$(ACTIVE_TC))"
+	 echo "Built $(BUILD)/fastboot.bin ($$sz bytes <= 65536 B eSRAM, 0 FP/NEON insns, AArch64 entry 0xFE020000, toolchain=$(ACTIVE_TC))"
 
 clean:
 	rm -rf $(BUILD)
