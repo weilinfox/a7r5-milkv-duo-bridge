@@ -54,6 +54,7 @@ ${SYSTEM_DIR}/bin/duo-usb-host.sh
 ${SYSTEM_DIR}/bin/duo-led.sh
 ${SYSTEM_DIR}/bin/duo-expand-rootfs.sh
 ${SYSTEM_DIR}/bin/r5-duo-runner.sh
+${SYSTEM_DIR}/bin/r5-duo-fulldump.sh
 ${SYSTEM_DIR}/deploy/install-to-duo.sh
 ${SYSTEM_DIR}/deploy/verify-system-scripts.sh
 "
@@ -80,6 +81,7 @@ ${SYSTEM_DIR}/bin/duo-usb-host.sh
 ${SYSTEM_DIR}/bin/duo-led.sh
 ${SYSTEM_DIR}/bin/duo-expand-rootfs.sh
 ${SYSTEM_DIR}/bin/r5-duo-runner.sh
+${SYSTEM_DIR}/bin/r5-duo-fulldump.sh
 ${SYSTEM_DIR}/deploy/install-to-duo.sh
 ${SYSTEM_DIR}/deploy/verify-system-scripts.sh
 "
@@ -220,6 +222,8 @@ run_test "r5-duo-runner.sh --dry-run --mode bridge --once" \
     "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode bridge --once
 run_test "r5-duo-runner.sh --dry-run --mode manual --once" \
     "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode manual --once
+run_test "r5-duo-fulldump.sh --dry-run" \
+    "${SYSTEM_DIR}/bin/r5-duo-fulldump.sh" --dry-run --config "$CONF_FILE"
 
 # Negative safety check: ensure any unsafe/flash mode is rejected
 if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$CONF_FILE" --mode flash --once >/dev/null 2>&1; then

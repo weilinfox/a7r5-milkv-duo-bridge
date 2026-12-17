@@ -38,7 +38,9 @@ enum stage_kind {
     STAGE_EMMC_RAW,
     STAGE_EMMC_XTS,
     STAGE_EMMC_BOOT0,
-    STAGE_EMMC_BOOT1
+    STAGE_EMMC_BOOT1,
+    STAGE_CETUS_MEM,
+    STAGE_CETUS_NOR
 };
 
 static enum stage_kind g_stage_kind;
@@ -123,7 +125,7 @@ static int parse_u32_base(const char *s, uint32_t default_base,
         any = 1;
         s++;
     }
-    if (!any || (*s != '\0' && *s != ' ')) {
+    if (!any || (*s != '\0' && *s != ' ' && *s != ':')) {
         return -1;
     }
     *out = v;
@@ -395,7 +397,9 @@ static void cmd_upload(void)
     }
 
     /* Perform hardware partition select BEFORE sending DATA<8hex> */
-    if (g_stage_kind != STAGE_MEM) {
+    int is_emmc = (g_stage_kind == STAGE_EMMC_RAW || g_stage_kind == STAGE_EMMC_XTS ||
+                   g_stage_kind == STAGE_EMMC_BOOT0 || g_stage_kind == STAGE_EMMC_BOOT1);
+    if (is_emmc) {
         if (r5_mmc_select_part(target_hw_part) != 0) {
             g_stage_kind = STAGE_NONE;
             g_stage_bytes = 0u;
@@ -408,7 +412,7 @@ static void cmd_upload(void)
     uint32_t p = append_hex(hexlen, 0u, sizeof(hexlen), g_stage_bytes, 8);
     hexlen[p] = '\0';
     if (fb_send("DATA", hexlen) != 0) {
-        if (target_hw_part != 0u) {
+        if (is_emmc && target_hw_part != 0u) {
             (void)r5_mmc_select_part(0u);
         }
         g_stage_kind = STAGE_NONE;
@@ -436,6 +440,29 @@ static void cmd_upload(void)
             done += chunk;
         }
         wipe_key_stage();
+    } else if (g_stage_kind == STAGE_CETUS_MEM || g_stage_kind == STAGE_CETUS_NOR) {
+        uint32_t done = 0u;
+        while (done < g_stage_bytes) {
+            uint32_t chunk = g_stage_bytes - done;
+            if (chunk > 4096u) {
+                chunk = 4096u;
+            }
+            int rc = (g_stage_kind == STAGE_CETUS_MEM)
+                         ? r5_cetus_read((uint32_t)g_stage_mem_addr + done, g_stream_buf, chunk, 2u)
+                         : r5_cetus_nor_read((uint32_t)g_stage_mem_addr + done, g_stream_buf, chunk);
+            if (rc != 0) {
+                g_stage_kind = STAGE_NONE;
+                g_stage_bytes = 0u;
+                r5_usb_bulk_stall_in();
+                return;
+            }
+            if (r5_usb_bulk_send(g_stream_buf, chunk) != 0) {
+                g_stage_kind = STAGE_NONE;
+                g_stage_bytes = 0u;
+                return;
+            }
+            done += chunk;
+        }
     } else {
         uint32_t total_sec = g_stage_bytes / 512u;
         uint32_t sec_done = 0u;
@@ -531,7 +558,8 @@ void r5_fastboot_on_command(const uint8_t *raw, uint32_t len)
     }
 
     if (st_eq(cmd, "oem help")) {
-        fb_info("help | darwin | cetus | dumpbrom | dumpkey | partition");
+        fb_info("help | darwin | cetus [dumpbrom|dumpnor[:off[:len]]]");
+        fb_info("dumpbrom | dumpkey | partition");
         fb_info("partition dump nflasha[N|B0|B1] [<hex_off> [<hex_cnt>]]");
         fb_okay("");
         return;
@@ -545,6 +573,19 @@ void r5_fastboot_on_command(const uint8_t *raw, uint32_t len)
     if (st_eq(cmd, "oem cetus")) {
         if (r5_cetus_is_ready()) {
             fb_info("cetus agent: ready");
+            uint32_t jedec = 0u, nor_sz = 0u;
+            if (r5_cetus_nor_id(&jedec, &nor_sz) == 0) {
+                char msg[56];
+                uint32_t pos = 0u;
+                pos = append_str(msg, pos, sizeof(msg), "cetus nor: jedec=");
+                pos = append_hex(msg, pos, sizeof(msg), jedec, 6);
+                pos = append_str(msg, pos, sizeof(msg), " size=0x");
+                pos = append_hex(msg, pos, sizeof(msg), nor_sz, 8);
+                msg[pos] = '\0';
+                fb_info(msg);
+            } else {
+                fb_info("cetus nor: probe failed");
+            }
         } else {
             char msg[48];
             uint32_t pos = 0u;
@@ -560,6 +601,62 @@ void r5_fastboot_on_command(const uint8_t *raw, uint32_t len)
             msg[pos] = '\0';
             fb_info(msg);
         }
+        fb_okay("");
+        return;
+    }
+
+    if (st_eq(cmd, "oem cetus dumpbrom")) {
+        if (!r5_cetus_is_ready()) {
+            fb_fail("cetus agent offline");
+            return;
+        }
+        g_stage_kind = STAGE_CETUS_MEM;
+        g_stage_mem_addr = R5_BOOTROM_BASE;
+        g_stage_bytes = R5_BOOTROM_SIZE;
+        fb_okay("");
+        return;
+    }
+
+    if (st_eq(cmd, "oem cetus dumpnor") || (arg = st_prefix(cmd, "oem cetus dumpnor:")) != NULL) {
+        if (!r5_cetus_is_ready()) {
+            fb_fail("cetus agent offline");
+            return;
+        }
+        uint32_t jedec = 0u, nor_sz = 0u;
+        if (r5_cetus_nor_id(&jedec, &nor_sz) != 0 || nor_sz == 0u) {
+            fb_fail("cetus nor init failed");
+            return;
+        }
+        uint32_t off = 0u;
+        uint32_t len = nor_sz;
+        if (st_prefix(cmd, "oem cetus dumpnor:") != NULL) {
+            const char *p = arg;
+            if (parse_u32_base(p, 16u, &off, &p) != 0) {
+                fb_fail("bad nor offset");
+                return;
+            }
+            if (*p == ':') {
+                p++;
+                if (parse_u32_base(p, 16u, &len, &p) != 0) {
+                    fb_fail("bad nor length");
+                    return;
+                }
+            } else {
+                len = (off < nor_sz) ? (nor_sz - off) : 0u;
+            }
+            if (*p != '\0') {
+                fb_fail("unexpected trailing args");
+                return;
+            }
+        }
+        if ((off & 3u) != 0u || (len & 3u) != 0u || len == 0u ||
+            off >= nor_sz || len > nor_sz - off) {
+            fb_fail("nor range out of bounds");
+            return;
+        }
+        g_stage_kind = STAGE_CETUS_NOR;
+        g_stage_mem_addr = off;
+        g_stage_bytes = len;
         fb_okay("");
         return;
     }

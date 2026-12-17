@@ -32,7 +32,11 @@ extern const uint8_t r5_cetus_agent_end[];
 #define OP_STATUS       0x11u
 #define OP_ENTRY        0x13u
 #define OP_DOWNLOAD     0x21u
+#define OP_UPLOAD       0x22u
 #define OP_UART_TX      0x33u
+#define OP_NOR_ID       0x41u
+#define OP_NOR_READ     0x42u
+#define CETUS_RD_CHUNK  4096u
 
 static int g_spi_inited;
 static int g_cetus_up;
@@ -170,7 +174,7 @@ static int read_tagged_bytes(uint8_t *dst, uint32_t n)
             dst[got++] = (uint8_t)(w & 0xFFu);
             g_res_seq = next_seq(g_res_seq);
             t0 = r5_timer_now();
-        } else if ((uint32_t)(r5_timer_now() - t0) > (R5_TIMER0_HZ / 20u)) {
+        } else if ((uint32_t)(r5_timer_now() - t0) > (R5_TIMER0_HZ / 5u)) {
             return -1;
         }
     }
@@ -291,6 +295,93 @@ int r5_cetus_is_ready(void)
 int r5_cetus_last_error(void)
 {
     return g_cetus_last_err;
+}
+
+static uint32_t le32_u8(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int r5_cetus_read(uint32_t addr, uint8_t *dst, uint32_t len, uint8_t unit)
+{
+    uint32_t width = (unit <= 2u) ? (1u << unit) : 0u;
+    if (!g_cetus_up || dst == NULL || width == 0u || len == 0u ||
+        (addr & (width - 1u)) != 0u || (len & (width - 1u)) != 0u) {
+        return -1;
+    }
+
+    uint32_t done = 0u;
+    while (done < len) {
+        uint32_t chunk = len - done;
+        if (chunk > CETUS_RD_CHUNK) {
+            chunk = CETUS_RD_CHUNK;
+        }
+        uint8_t f[CETUS_FRM_LEN];
+        uint8_t res[CETUS_FRM_LEN];
+        build_frame(f, OP_UPLOAD, unit, chunk, addr + done, chunk / width);
+        spi_drain_rx();
+        if (wait_ready_pair() != 0 || spi_write_frame(f) != 0 || wait_ack() != 0 ||
+            read_tagged_bytes(res, CETUS_FRM_LEN) != 0 || res[0] != 0x81u) {
+            return -2;
+        }
+        if (read_tagged_bytes(dst + done, chunk) != 0) {
+            return -3;
+        }
+        done += chunk;
+    }
+    return 0;
+}
+
+int r5_cetus_nor_id(uint32_t *jedec_out, uint32_t *size_out)
+{
+    if (!g_cetus_up) {
+        return -1;
+    }
+    uint8_t f[CETUS_FRM_LEN];
+    uint8_t res[CETUS_FRM_LEN];
+    build_frame(f, OP_NOR_ID, 0u, 0u, 0u, 0u);
+    spi_drain_rx();
+    if (wait_ready_pair() != 0 || spi_write_frame(f) != 0 || wait_ack() != 0 ||
+        read_tagged_bytes(res, CETUS_FRM_LEN) != 0 || res[0] != 0x81u) {
+        return -2;
+    }
+    if (size_out != NULL) {
+        *size_out = le32_u8(res + 4);
+    }
+    if (jedec_out != NULL) {
+        *jedec_out = le32_u8(res + 8);
+    }
+    return 0;
+}
+
+int r5_cetus_nor_read(uint32_t offset, uint8_t *dst, uint32_t len)
+{
+    if (!g_cetus_up || dst == NULL || len == 0u ||
+        (offset & 3u) != 0u || (len & 3u) != 0u) {
+        return -1;
+    }
+
+    uint32_t done = 0u;
+    while (done < len) {
+        uint32_t chunk = len - done;
+        if (chunk > CETUS_RD_CHUNK) {
+            chunk = CETUS_RD_CHUNK;
+        }
+        uint8_t f[CETUS_FRM_LEN];
+        uint8_t res[CETUS_FRM_LEN];
+        build_frame(f, OP_NOR_READ, 0u, 0u, offset + done, chunk);
+        spi_drain_rx();
+        if (wait_ready_pair() != 0 || spi_write_frame(f) != 0 || wait_ack() != 0 ||
+            read_tagged_bytes(res, CETUS_FRM_LEN) != 0 || res[0] != 0x81u) {
+            return -2;
+        }
+        if (read_tagged_bytes(dst + done, chunk) != 0) {
+            return -3;
+        }
+        done += chunk;
+    }
+    return 0;
 }
 
 void r5_cetus_log(const char *msg)

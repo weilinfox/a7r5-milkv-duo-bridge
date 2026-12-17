@@ -26,6 +26,9 @@ int      r5_cetus_bringup(void);
 int      r5_cetus_status(void);
 int      r5_cetus_is_ready(void);
 int      r5_cetus_last_error(void);
+int      r5_cetus_read(uint32_t addr, uint8_t *dst, uint32_t len, uint8_t unit);
+int      r5_cetus_nor_id(uint32_t *jedec_out, uint32_t *size_out);
+int      r5_cetus_nor_read(uint32_t offset, uint8_t *dst, uint32_t len);
 void     r5_cetus_log(const char *msg);
 void     r5_cetus_log_hex(const char *prefix, uint32_t val);
 
