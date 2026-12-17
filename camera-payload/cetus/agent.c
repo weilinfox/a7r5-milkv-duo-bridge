@@ -418,8 +418,13 @@ static int ospi_ensure_init(void)
     uint32_t id = cp_r32(CP_OSPI_FLASHRDDLO) & 0x00FFFFFFu;
     uint32_t mfg = id & 0xFFu;
     uint32_t cap = (id >> 16) & 0xFFu;
-    /* Macronix 1.8V octal NOR (e.g. MX25UM51245G: C2 80 3A) encodes capacity +0x20 */
-    uint32_t shift = (mfg == 0xC2u && cap >= 0x34u && cap <= 0x3Cu) ? (cap - 0x20u) : cap;
+    /* Macronix 1.8V octal NOR (+0x20) & Micron >=512Mb BCD (0x20..0x22 -> 26..28) */
+    uint32_t shift = cap;
+    if (mfg == 0xC2u && cap >= 0x34u && cap <= 0x3Cu) {
+        shift = cap - 0x20u;
+    } else if (mfg == 0x2Cu && cap >= 0x20u && cap <= 0x22u) {
+        shift = cap - 0x06u;
+    }
     if (mfg == 0x00u || mfg == 0xFFu || shift < 0x14u || shift > 0x1Cu) {
         return -1;
     }

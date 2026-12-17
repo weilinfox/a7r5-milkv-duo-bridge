@@ -227,7 +227,7 @@ fi
 if [ "$DRY_RUN" -eq 1 ]; then
     log_msg "[dry-run] Target dir: ${OUT_DIR}"
     log_msg "[dry-run] Would stop S99z-r5-duo-bridge, check >= ${MIN_FREE_KB} KiB free, switch USB host, inject ${PAYLOAD_PATH}"
-    log_msg "[dry-run] Would dump: darwin.txt, cetus.txt, partitions.txt, mira_bootrom.bin, emmc_xts_key.bin/.hex, cetus_bootrom.bin, cetus_ospi_nor.bin, emmc_boot0 (2M+2M), emmc_boot1 (2M+2M), full nflasha raw user area (<=512 MiB chunks)"
+    log_msg "[dry-run] Would dump: darwin.txt, cetus.txt, partitions.txt, mira_bootrom.bin, emmc_xts_key.bin/.hex, cetus_bootrom.bin, cetus_ospi_nor.bin, emmc_boot0 (EXT_CSD exact), emmc_boot1 (EXT_CSD exact), full nflasha raw user area (<=512 MiB chunks)"
     log_msg "[dry-run] Would reboot camera and capture ${COLDBOOT_SEC}s cold-boot UART log"
     exit 0
 fi
