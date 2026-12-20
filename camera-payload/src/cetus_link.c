@@ -36,6 +36,8 @@ extern const uint8_t r5_cetus_agent_end[];
 #define OP_UART_TX      0x33u
 #define OP_NOR_ID       0x41u
 #define OP_NOR_READ     0x42u
+#define OP_CL_PREP      0x51u
+#define OP_CL_GO        0x52u
 #define CETUS_RD_CHUNK  4096u
 
 static int g_spi_inited;
@@ -161,7 +163,7 @@ static int wait_ack(void)
     return 0;
 }
 
-static int read_tagged_bytes(uint8_t *dst, uint32_t n)
+static int read_tagged_bytes_tmo(uint8_t *dst, uint32_t n, uint32_t tmo_ticks)
 {
     uint32_t got = 0u;
     uint32_t t0 = r5_timer_now();
@@ -174,11 +176,16 @@ static int read_tagged_bytes(uint8_t *dst, uint32_t n)
             dst[got++] = (uint8_t)(w & 0xFFu);
             g_res_seq = next_seq(g_res_seq);
             t0 = r5_timer_now();
-        } else if ((uint32_t)(r5_timer_now() - t0) > (R5_TIMER0_HZ / 5u)) {
+        } else if ((uint32_t)(r5_timer_now() - t0) > tmo_ticks) {
             return -1;
         }
     }
     return 0;
+}
+
+static int read_tagged_bytes(uint8_t *dst, uint32_t n)
+{
+    return read_tagged_bytes_tmo(dst, n, R5_TIMER0_HZ / 5u);
 }
 
 static void build_frame(uint8_t f[CETUS_FRM_LEN], uint8_t op, uint8_t unit,
@@ -274,6 +281,79 @@ int r5_cetus_bringup(void)
     }
 
     g_cetus_up = 1;
+    return 0;
+}
+
+void r5_cetus_release_nor_boot(void)
+{
+    /* Quiesce Mira PL022 SPI0 master so loader_emmc Init SPI starts clean */
+    if (g_spi_inited) {
+        mmio_w16(SPI0_CR1, 0u);
+        mmio_w16(SPI0_ICR, 3u);
+        g_spi_inited = 0;
+    }
+    g_cetus_up = 0;
+
+    /* Reset CXD90058 (Cetus) into normal OSPI-NOR cold boot (CP_BOOTMODE = 0) */
+    mmio_w32(R5_SCU_CP_RESET, 0u);
+    mmio_w32(R5_SCU_CP_BOOTMODE, 0u);
+    r5_dsb();
+    r5_udelay(1000u);
+    mmio_w32(R5_SCU_CP_RESET, 1u);
+    r5_dsb();
+}
+
+static uint32_t le32_u8(const uint8_t *p);
+
+int r5_cetus_chainload_prepare(uint32_t *out_p1, uint32_t *out_p2)
+{
+    if (!g_cetus_up) {
+        return -1;
+    }
+    uint8_t f[CETUS_FRM_LEN];
+    uint8_t res[CETUS_FRM_LEN];
+    build_frame(f, OP_CL_PREP, 0u, 0u, 0u, 0u);
+    spi_drain_rx();
+    if (wait_ready_pair() != 0 || spi_write_frame(f) != 0 || wait_ack() != 0 ||
+        read_tagged_bytes_tmo(res, CETUS_FRM_LEN, R5_TIMER0_HZ * 2u) != 0) {
+        return -2;
+    }
+    if (out_p1 != NULL) {
+        *out_p1 = le32_u8(res + 4);
+    }
+    if (out_p2 != NULL) {
+        *out_p2 = le32_u8(res + 8);
+    }
+    return (res[0] == 0x81u) ? 0 : -3;
+}
+
+int r5_cetus_chainload_go(void)
+{
+    if (!g_cetus_up) {
+        return -1;
+    }
+    uint8_t f[CETUS_FRM_LEN];
+    uint8_t res[CETUS_FRM_LEN];
+    build_frame(f, OP_CL_GO, 0u, 0u, 0u, 0u);
+    spi_drain_rx();
+    if (wait_ready_pair() != 0 || spi_write_frame(f) != 0 || wait_ack() != 0 ||
+        read_tagged_bytes_tmo(res, CETUS_FRM_LEN, R5_TIMER0_HZ / 2u) != 0 ||
+        res[0] != 0x81u) {
+        return -2;
+    }
+
+    /*
+     * Restore CP_BOOTMODE = 0 WITHOUT resetting Cetus, then quiesce Mira SPI0
+     * so both loaders synchronize cleanly at SPI 1st.
+     */
+    mmio_w32(R5_SCU_CP_BOOTMODE, 0u);
+    if (g_spi_inited) {
+        mmio_w16(SPI0_CR1, 0u);
+        mmio_w16(SPI0_ICR, 3u);
+        g_spi_inited = 0;
+    }
+    g_cetus_up = 0;
+    r5_dsb();
     return 0;
 }
 

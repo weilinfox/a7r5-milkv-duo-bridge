@@ -30,12 +30,14 @@ endif
 
 ifeq ($(ACTIVE_TC),zig)
   CC      := ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-local-cache zig cc -target aarch64-freestanding-none
+  LINUX_CC := ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-local-cache zig cc -target aarch64-linux-none
   OBJCOPY := ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache ZIG_LOCAL_CACHE_DIR=/tmp/zig-local-cache zig objcopy
   OBJDUMP := $(shell command -v llvm-objdump 2>/dev/null || command -v aarch64-linux-gnu-objdump 2>/dev/null || command -v objdump 2>/dev/null)
   ARCH_FLAGS := -mcpu=generic-neon-fp_armv8
 else
   CROSS   ?= aarch64-linux-gnu-
   CC      := $(CROSS)gcc
+  LINUX_CC := $(CROSS)gcc
   OBJCOPY := $(CROSS)objcopy
   OBJDUMP := $(CROSS)objdump
   ARCH_FLAGS := -march=armv8-a+nofp+nosimd -mbranch-protection=none
@@ -58,13 +60,30 @@ else ifneq ($(TYPEC_CC),auto)
   $(error Invalid TYPEC_CC='$(TYPEC_CC)' (expected auto, cc1, or cc2))
 endif
 
+# Chainloader compile-time options (`make chainload`):
+#   CHAINLOAD_SKIP_WBI2=1  Force COLD_BOOT in RAM without touching nflasha5
+#   CHAINLOAD_UART_LOG=0   Optionally force loader_emmc UART debug level 6
+#   CHAINLOAD_CETUS_LOG=0  Emit Multi-port UART progress banners (default follows DUAL_CHIP=0)
+CHAINLOAD_SKIP_WBI2   ?= 1
+CHAINLOAD_UART_LOG    ?= 0
+CHAINLOAD_DUAL_CHIP   ?= 0
+CHAINLOAD_CETUS_LOG   ?= $(CHAINLOAD_DUAL_CHIP)
+CHAINLOAD_RESET_CETUS ?= 0
+
 CFLAGS := $(ARCH_FLAGS) -mgeneral-regs-only -mstrict-align \
           -ffreestanding -fno-builtin -fno-stack-protector \
           -fno-asynchronous-unwind-tables -fno-unwind-tables \
           -fno-pic -fno-common -ffunction-sections -fdata-sections \
           -Os -std=gnu11 -Wall -Wextra -Werror -Iinclude $(PORT_CFLAGS) $(EXTRA_CFLAGS)
 
-BUILD_FLAGS_SIG := $(ACTIVE_TC)|$(USB_PORT)|$(TYPEC_CC)|$(CFLAGS)
+CHAINLOAD_CFLAGS := $(CFLAGS) \
+                    -DR5_CHAINLOAD_SKIP_WBI2=$(CHAINLOAD_SKIP_WBI2) \
+                    -DR5_CHAINLOAD_UART_LOG=$(CHAINLOAD_UART_LOG) \
+                    -DR5_CHAINLOAD_DUAL_CHIP=$(CHAINLOAD_DUAL_CHIP) \
+                    -DR5_CHAINLOAD_CETUS_LOG=$(CHAINLOAD_CETUS_LOG) \
+                    -DR5_CHAINLOAD_RESET_CETUS=$(CHAINLOAD_RESET_CETUS)
+
+BUILD_FLAGS_SIG := $(ACTIVE_TC)|$(USB_PORT)|$(TYPEC_CC)|$(CHAINLOAD_SKIP_WBI2)|$(CHAINLOAD_UART_LOG)|$(CHAINLOAD_DUAL_CHIP)|$(CHAINLOAD_CETUS_LOG)|$(CHAINLOAD_RESET_CETUS)|$(CFLAGS)
 
 ifneq ($(MAKECMDGOALS),clean)
 _FLAGS_SYNC := $(shell \
@@ -72,7 +91,13 @@ _FLAGS_SYNC := $(shell \
     cur=$$(cat '$(BUILD)/.cflags.stamp'); \
     if [ "$$cur" != '$(BUILD_FLAGS_SIG)' ]; then \
       rm -f $(BUILD)/*.o $(BUILD)/cetus_agent.elf $(BUILD)/cetus_agent.bin \
-            $(BUILD)/cetus_blob.S $(BUILD)/fastboot.elf $(BUILD)/fastboot.bin \
+            $(BUILD)/cetus_blob.S $(BUILD)/cetus_cl.elf $(BUILD)/cetus_cl.bin \
+            $(BUILD)/cetus_cl_blob.S $(BUILD)/fastboot.elf $(BUILD)/fastboot.bin \
+            $(BUILD)/chainload.elf $(BUILD)/chainload.bin \
+            $(BUILD)/opengate_raw.elf $(BUILD)/opengate_raw.bin \
+            $(BUILD)/opengate_raw.lzss $(BUILD)/opengate_lzss_blob.S \
+            $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_mvp1.bin \
+            $(BUILD)/og_patch.elf $(BUILD)/og_patch.elf.raw $(BUILD)/og_patch_blob.S \
             $(BUILD)/.cflags.stamp; \
     fi; \
   fi)
@@ -80,14 +105,29 @@ endif
 
 LDFLAGS_BASE := -nostdlib -Wl,--gc-sections -Wl,--build-id=none
 
-CETUS_OBJS := $(BUILD)/cetus_entry.o $(BUILD)/cetus_agent.o
-MIRA_SRCS  := $(sort $(wildcard src/*.c))
-MIRA_OBJS  := $(BUILD)/mira_entry.o $(BUILD)/cetus_blob.o \
-              $(patsubst src/%.c,$(BUILD)/%.o,$(MIRA_SRCS))
+CETUS_OBJS    := $(BUILD)/cetus_entry.o $(BUILD)/cetus_agent.o
+CETUS_CL_OBJS := $(BUILD)/cetus_entry.o $(BUILD)/cetus_cl_agent.o
+MIRA_SRCS     := $(sort $(wildcard src/*.c))
+MIRA_OBJS     := $(BUILD)/mira_entry.o $(BUILD)/cetus_blob.o \
+                 $(patsubst src/%.c,$(BUILD)/%.o,$(MIRA_SRCS))
 
-.PHONY: all clean check-toolchain verify
+CHAINLOAD_OBJS := $(BUILD)/mira_entry.o $(BUILD)/cetus_cl_blob.o \
+                  $(BUILD)/chainload_main.o $(BUILD)/soc_basic.o \
+                  $(BUILD)/cetus_link.o $(BUILD)/emmc_sdhci.o \
+                  $(BUILD)/crypto_spacc.o
+
+OPENGATE_OBJS  := $(BUILD)/mira_entry.o $(BUILD)/cetus_cl_blob.o \
+                  $(BUILD)/og_patch_blob.o $(BUILD)/opengate_main.o \
+                  $(BUILD)/soc_basic.o $(BUILD)/cetus_link.o \
+                  $(BUILD)/emmc_sdhci.o $(BUILD)/crypto_spacc.o
+
+.PHONY: all chainload opengate clean check-toolchain verify verify-chainload verify-opengate
 
 all: check-toolchain $(BUILD)/fastboot.bin verify
+
+chainload: check-toolchain $(BUILD)/chainload.bin verify-chainload
+
+opengate: check-toolchain $(BUILD)/opengate_mvp1.bin verify-opengate
 
 check-toolchain:
 	@if [ "$(ACTIVE_TC)" = "missing" ]; then \
@@ -133,6 +173,84 @@ $(BUILD)/fastboot.elf: $(MIRA_OBJS) mira.ld
 $(BUILD)/fastboot.bin: $(BUILD)/fastboot.elf
 	$(OBJCOPY) -O binary $< $@
 
+$(BUILD)/cetus_cl_agent.o: cetus/chainload_agent.c $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CHAINLOAD_CFLAGS) -c -o $@ $<
+
+$(BUILD)/cetus_cl.elf: $(CETUS_CL_OBJS) cetus/cetus.ld
+	$(CC) -Wl,-T,cetus/cetus.ld $(LDFLAGS_BASE) -o $@ $(CETUS_CL_OBJS)
+
+$(BUILD)/cetus_cl.bin: $(BUILD)/cetus_cl.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
+$(BUILD)/cetus_cl_blob.S: $(BUILD)/cetus_cl.bin
+	@printf '.section .rodata, "a", @progbits\n.balign 8\n.global r5_cetus_agent_start\nr5_cetus_agent_start:\n.incbin "%s"\n.global r5_cetus_agent_end\nr5_cetus_agent_end:\n' "$<" > $@
+
+$(BUILD)/cetus_cl_blob.o: $(BUILD)/cetus_cl_blob.S $(BUILD)/cetus_cl.bin
+	$(CC) -c -o $@ $<
+
+$(BUILD)/chainload_main.o: chainload/main.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CHAINLOAD_CFLAGS) -c -o $@ $<
+
+$(BUILD)/chainload.elf: $(CHAINLOAD_OBJS) mira.ld
+	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $(CHAINLOAD_OBJS)
+
+$(BUILD)/chainload.bin: $(BUILD)/chainload.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
+$(BUILD)/og_patch.elf: opengate/og_patch.c opengate/og_patch.ld | $(BUILD)
+	$(LINUX_CC) -Oz -ffreestanding -fno-builtin -fno-stack-protector \
+		-fno-asynchronous-unwind-tables -fno-unwind-tables -fno-pic -fno-pie \
+		-nostdlib -Wl,-T,opengate/og_patch.ld -Wl,--gc-sections \
+		-Wl,--build-id=none -Wl,--nmagic -Wl,-s \
+		-Wall -Wextra -Werror -o $@.raw opengate/og_patch.c
+	@python3 -c 'import struct,sys; b=bytearray(open(sys.argv[1],"rb").read()); \
+	 phoff,=struct.unpack_from("<Q",b,32); p_off,p_filesz=struct.unpack_from("<QQ",b,phoff+8)[0],struct.unpack_from("<Q",b,phoff+32)[0]; \
+	 struct.pack_into("<Q",b,40,0); struct.pack_into("<HH",b,60,0,0); \
+	 open(sys.argv[2],"wb").write(b[:p_off+p_filesz])' $@.raw $@
+	@rm -f $@.raw
+	@chmod 755 $@
+
+$(BUILD)/og_patch_blob.S: $(BUILD)/og_patch.elf
+	@printf '.section .rodata, "a", @progbits\n.balign 8\n.global r5_og_patch_start\nr5_og_patch_start:\n.incbin "%s"\n.global r5_og_patch_end\nr5_og_patch_end:\n' "$<" > $@
+
+$(BUILD)/og_patch_blob.o: $(BUILD)/og_patch_blob.S $(BUILD)/og_patch.elf
+	$(CC) -c -o $@ $<
+
+$(BUILD)/opengate_main.o: chainload/main.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CHAINLOAD_CFLAGS) -DR5_OPENGATE_MVP1=1 -c -o $@ $<
+
+$(BUILD)/opengate_raw.elf: $(OPENGATE_OBJS) opengate/mira_raw.ld
+	$(CC) -Wl,-T,opengate/mira_raw.ld $(LDFLAGS_BASE) -o $@ $(OPENGATE_OBJS)
+
+$(BUILD)/opengate_raw.bin: $(BUILD)/opengate_raw.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
+$(BUILD)/opengate_raw.lzss: $(BUILD)/opengate_raw.bin opengate/lzss_pack.py
+	python3 opengate/lzss_pack.py $< $@
+
+$(BUILD)/opengate_lzss_blob.S: $(BUILD)/opengate_raw.lzss
+	@printf '.section .rodata, "a", @progbits\n.balign 4\n.global r5_og_lzss_hdr\nr5_og_lzss_hdr:\n.incbin "%s"\n' "$<" > $@
+
+$(BUILD)/opengate_lzss_blob.o: $(BUILD)/opengate_lzss_blob.S $(BUILD)/opengate_raw.lzss
+	$(CC) -c -o $@ $<
+
+$(BUILD)/sfx_stub.o: opengate/sfx_stub.S $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/opengate_mvp1.elf: $(BUILD)/sfx_stub.o $(BUILD)/opengate_lzss_blob.o opengate/sfx.ld
+	$(CC) -Wl,-T,opengate/sfx.ld $(LDFLAGS_BASE) -o $@ $(BUILD)/sfx_stub.o $(BUILD)/opengate_lzss_blob.o
+
+$(BUILD)/opengate_mvp1.bin: $(BUILD)/opengate_mvp1.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
 verify: $(BUILD)/fastboot.elf $(BUILD)/cetus_agent.elf $(BUILD)/fastboot.bin
 	@sig=$$(od -An -tx1 -N4 $(BUILD)/fastboot.elf | tr -d ' \n'); \
 	 mach=$$(od -An -tx1 -j18 -N2 $(BUILD)/fastboot.elf | tr -d ' \n'); \
@@ -175,6 +293,71 @@ verify: $(BUILD)/fastboot.elf $(BUILD)/cetus_agent.elf $(BUILD)/fastboot.bin
 	 port_info="usb_port=$$actual_port"; \
 	 if [ "$$actual_port" = "typec" ]; then port_info="$$port_info, typec_cc=$(TYPEC_CC)"; fi; \
 	 echo "Built $(BUILD)/fastboot.bin ($$sz bytes <= 65536 B eSRAM, 0 FP/NEON insns, AArch64 entry 0xFE020000, $$port_info, toolchain=$(ACTIVE_TC))"
+
+verify-chainload: $(BUILD)/chainload.elf $(BUILD)/cetus_cl.elf $(BUILD)/chainload.bin
+	@sig=$$(od -An -tx1 -N4 $(BUILD)/chainload.elf | tr -d ' \n'); \
+	 mach=$$(od -An -tx1 -j18 -N2 $(BUILD)/chainload.elf | tr -d ' \n'); \
+	 entry=$$(od -An -tx1 -j24 -N8 $(BUILD)/chainload.elf | tr -d ' \n'); \
+	 sz=$$(wc -c < $(BUILD)/chainload.bin | tr -d ' '); \
+	 if [ "$$sig" != "7f454c46" ] || [ "$$mach" != "b700" ] || [ "$$entry" != "000002fe00000000" ]; then \
+		echo "ERROR: Invalid AArch64 ELF header for chainload.elf (sig=$$sig mach=$$mach entry=$$entry)"; exit 1; \
+	 fi; \
+	 if [ "$$sz" -le 0 ] || [ "$$sz" -gt 65536 ]; then \
+		echo "ERROR: chainload.bin ($$sz bytes) exceeds 64 KiB eSRAM"; exit 1; \
+	 fi; \
+	 if [ -z "$(OBJDUMP)" ]; then \
+		echo "ERROR: No objdump found to verify zero FP/ASIMD instructions"; exit 1; \
+	 fi; \
+	 for elf in $(BUILD)/chainload.elf $(BUILD)/cetus_cl.elf; do \
+		dis_tmp=$$(mktemp); \
+		if ! $(OBJDUMP) -d "$$elf" > "$$dis_tmp"; then \
+			rm -f "$$dis_tmp"; echo "ERROR: $(OBJDUMP) -d $$elf failed"; exit 1; \
+		fi; \
+		fp_hits=$$(awk '/^[[:space:]]*[0-9a-f]+:/ { sub(/^[[:space:]]*[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, ""); if ($$0 ~ /(^|[[:space:],{\[])([vq][0-9]+|[dsbh][0-9]+[,\]])|^(fmov|movi|ld1|st1|dup|fmla|fadd|fsub|fmul|fdiv)[[:space:]]/) print }' "$$dis_tmp" | wc -l | tr -d ' '); \
+		rm -f "$$dis_tmp"; \
+		if [ "$$fp_hits" != "0" ]; then \
+			echo "ERROR: $$elf contains $$fp_hits FP/ASIMD instructions (forbidden in MMU-off bare-metal)"; \
+			exit 1; \
+		fi; \
+	 done; \
+	 echo "Built $(BUILD)/chainload.bin ($$sz bytes <= 65536 B eSRAM, 0 FP/NEON insns, AArch64 entry 0xFE020000, dual_chip=$(CHAINLOAD_DUAL_CHIP), skip_wbi2=$(CHAINLOAD_SKIP_WBI2), uart_log=$(CHAINLOAD_UART_LOG), toolchain=$(ACTIVE_TC))"
+
+verify-opengate: $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_raw.elf $(BUILD)/cetus_cl.elf $(BUILD)/opengate_mvp1.bin $(BUILD)/og_patch.elf
+	@sig=$$(od -An -tx1 -N4 $(BUILD)/opengate_mvp1.elf | tr -d ' \n'); \
+	 mach=$$(od -An -tx1 -j18 -N2 $(BUILD)/opengate_mvp1.elf | tr -d ' \n'); \
+	 entry=$$(od -An -tx1 -j24 -N8 $(BUILD)/opengate_mvp1.elf | tr -d ' \n'); \
+	 raw_entry=$$(od -An -tx1 -j24 -N8 $(BUILD)/opengate_raw.elf | tr -d ' \n'); \
+	 sz=$$(wc -c < $(BUILD)/opengate_mvp1.bin | tr -d ' '); \
+	 rawsz=$$(wc -c < $(BUILD)/opengate_raw.bin | tr -d ' '); \
+	 ogsz=$$(wc -c < $(BUILD)/og_patch.elf | tr -d ' '); \
+	 if [ "$$sig" != "7f454c46" ] || [ "$$mach" != "b700" ] || [ "$$entry" != "000002fe00000000" ] || [ "$$raw_entry" != "008002fe00000000" ]; then \
+		echo "ERROR: Invalid AArch64 ELF header for opengate_mvp1/raw.elf"; exit 1; \
+	 fi; \
+	 if [ "$$sz" -le 0 ] || [ "$$sz" -gt 7200 ]; then \
+		echo "ERROR: opengate_mvp1.bin ($$sz bytes) exceeds 7200 B Cetus 3.0s SPI timeout budget"; exit 1; \
+	 fi; \
+	 if [ "$$rawsz" -le 0 ] || [ "$$rawsz" -gt 65536 ]; then \
+		echo "ERROR: opengate_raw.bin ($$rawsz bytes) exceeds eSRAM"; exit 1; \
+	 fi; \
+	 if [ "$$ogsz" -le 0 ] || [ "$$ogsz" -gt 2048 ]; then \
+		echo "ERROR: og_patch.elf ($$ogsz bytes) exceeds 2048 B initrd slot"; exit 1; \
+	 fi; \
+	 if [ -z "$(OBJDUMP)" ]; then \
+		echo "ERROR: No objdump found to verify zero FP/ASIMD instructions"; exit 1; \
+	 fi; \
+	 for elf in $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_raw.elf $(BUILD)/cetus_cl.elf; do \
+		dis_tmp=$$(mktemp); \
+		if ! $(OBJDUMP) -d "$$elf" > "$$dis_tmp"; then \
+			rm -f "$$dis_tmp"; echo "ERROR: $(OBJDUMP) -d $$elf failed"; exit 1; \
+		fi; \
+		fp_hits=$$(awk '/^[[:space:]]*[0-9a-f]+:/ { sub(/^[[:space:]]*[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, ""); if ($$0 ~ /(^|[[:space:],{\[])([vq][0-9]+|[dsbh][0-9]+[,\]])|^(fmov|movi|ld1|st1|dup|fmla|fadd|fsub|fmul|fdiv)[[:space:]]/) print }' "$$dis_tmp" | wc -l | tr -d ' '); \
+		rm -f "$$dis_tmp"; \
+		if [ "$$fp_hits" != "0" ]; then \
+			echo "ERROR: $$elf contains $$fp_hits FP/ASIMD instructions (forbidden in MMU-off bare-metal)"; \
+			exit 1; \
+		fi; \
+	 done; \
+	 echo "Built $(BUILD)/opengate_mvp1.bin ($$sz B LZSS <= 7200 B Cetus SPI budget, raw=$$rawsz B @0xFE028000, og_patch=$$ogsz B <= 2048 B, 0 FP/NEON insns, entry 0xFE020000, toolchain=$(ACTIVE_TC))"
 
 clean:
 	rm -rf $(BUILD)

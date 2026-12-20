@@ -9,6 +9,15 @@
 #include "r5_config.h"
 #include "r5_hw.h"
 
+/* Bare-metal C entry point jumped to by src/entry.S (0xFE020000) */
+void     r5_main(void);
+
+/* Linker-embedded binary blobs */
+extern const uint8_t r5_cetus_agent_start[];
+extern const uint8_t r5_cetus_agent_end[];
+extern const uint8_t r5_og_patch_start[];
+extern const uint8_t r5_og_patch_end[];
+
 /* soc_basic.c */
 void     r5_timer_init(void);
 uint32_t r5_timer_now(void);
@@ -23,6 +32,9 @@ void     r5_system_reboot(void) __attribute__((noreturn));
 
 /* cetus_link.c */
 int      r5_cetus_bringup(void);
+void     r5_cetus_release_nor_boot(void);
+int      r5_cetus_chainload_prepare(uint32_t *out_p1, uint32_t *out_p2);
+int      r5_cetus_chainload_go(void);
 int      r5_cetus_status(void);
 int      r5_cetus_is_ready(void);
 int      r5_cetus_last_error(void);

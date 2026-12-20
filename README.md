@@ -35,13 +35,15 @@ milkv-duo-r5-bridge/
 │   ├── c/                          # r5_fastboot_cli（零外部依赖 usbdevfs + statvfs 空间保护 + 内置 SHA-256/SHA-512 冷重读双哈希）
 │   ├── python/                     # r5_duo_workflow.py（可选 Python 工作流，默认使用纯 C 后端）
 │   └── tests/test_fastboot_proto.c # Fastboot 协议、空间保护、双哈希与看门狗主机单元测试
-├── camera-payload/                 # 相机侧 AArch64 裸机只读 Fastboot RAM 载荷源码（独立 GPL-2.0-only，0 硬编码密钥）
-│   ├── README.md                   # 相机载荷架构、侧面 Type-C / Multi 双路由配置与编译说明
+├── camera-payload/                 # 相机侧 AArch64 裸机 RAM 载荷源码（独立 GPL-2.0-only，0 硬编码密钥）
+│   ├── README.md                   # 相机载荷架构、侧面 Type-C / Multi 路由、路线 A 纯内存 Open Gate 与编译说明
 │   ├── LICENSE                     # GPL-2.0-only 独立许可声明
-│   ├── Makefile                    # 一键编译 camera-payload/build/fastboot.bin（支持 zig cc 与 aarch64-linux-gnu-gcc）
-│   ├── include/                    # 编译配置 r5_config.h（默认 Type-C 路由）、CXD90057 寄存器与内部接口
+│   ├── Makefile                    # 一键编译 fastboot.bin / chainload.bin / opengate_mvp1.bin（支持 zig cc 与 gcc）
+│   ├── include/                    # 编译配置 r5_config.h、FW 4.00 ABI 入口原型 r5_fw400_abi.h、寄存器与内部接口
 │   ├── src/                        # CXD90057 (Mira) DWC3 USB、Arasan SDHCI、动态密钥 SPACC、Darwin SIO、Fastboot 服务端
-│   └── cetus/                      # CXD90058 (Cetus) 协处理器 SPI/UART 代理
+│   ├── cetus/                      # CXD90058 (Cetus) 协处理器 SPI/UART 代理与可选链式引导代理
+│   ├── chainload/                  # 路线 A 纯内存冷启链式引导与 DRAM 补丁注入器（零闪存写入）
+│   └── opengate/                   # 路线 A 3:2 Open Gate：LZSS 自解压壳（<=7200 B）与 Linux 用户态 libmpr.so 内存补丁器
 └── system/                         # Milk-V Duo Buildroot 系统配置、USB Host 与开机自启动（MIT）
     ├── README.md                   # 系统部署、LED 状态码、TF 卡目录布局与排障手册
     ├── bin/                        # duo-pinmux-setup.sh / duo-usb-host.sh / duo-led.sh / duo-expand-rootfs.sh / r5-duo-runner.sh / r5-duo-fulldump.sh
@@ -100,7 +102,7 @@ make check
 1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
 2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
 3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 75 项 `--dry-run`、CRLF 配置解析及安全负向测试；
-4. 编译并校验相机侧 AArch64 裸机载荷 `camera-payload/build/fastboot.bin`（入口 `0xFE020000`、体积 `<= 64 KiB`、零 FP/NEON 指令、内置 Mira/Cetus 标志及实际编译 USB 端口一致性）。
+4. 编译并校验相机侧全部 AArch64 裸机载荷：`camera-payload/build/fastboot.bin`（`<= 64 KiB`）、`chainload.bin`（`<= 64 KiB`）与 `opengate_mvp1.bin`（LZSS 自解压 `<= 7200 B` Cetus SPI 窗口预算），均强制检查入口 `0xFE020000`、零 FP/NEON 指令、内置标志与 USB 端口一致性。
 
 ### 2. 为 Milk-V Duo 与相机交叉编译全部产物
 - **Linux（Milk-V 官方工具链 + `aarch64-linux-gnu-gcc`）**：
@@ -113,6 +115,8 @@ make check
   make -C uart-boot/linux clean all CC="zig cc -target riscv64-linux-musl" LDFLAGS="-pthread -static -s"
   make -C usb-fastboot/c clean linux CC="zig cc -target riscv64-linux-musl" LDFLAGS="-static -s"
   make build-fastboot                   # 默认走机身侧面 USB Type-C（自动翻转 CC1/CC2）
+  make build-chainload                  # 可选：纯内存冷启链式引导载荷（零闪存写入）
+  make build-opengate                   # 可选：路线 A 纯内存 3:2 Open Gate 载荷（零闪存写入，<= 7200 B）
   # 可选固定 Type-C 极性：make build-fastboot TYPEC_CC=cc1   （支持 auto | cc1 | cc2）
   # 如需切回 Multi 15 针前排 USB 2.0：
   # make build-fastboot USB_PORT=multi
@@ -121,7 +125,9 @@ make check
 编译产物全部零外部动态库依赖：
 - `uart-boot/linux/duo_uart_boot`（Milk-V Duo RISC-V 静态二进制）
 - `usb-fastboot/c/r5_fastboot_cli`（Milk-V Duo RISC-V 静态二进制）
-- `camera-payload/build/fastboot.bin`（相机侧 AArch64 裸机只读 Fastboot RAM 载荷，默认 Type-C 版约 `24.8 KiB`，Multi 版约 `24.2 KiB`）
+- `camera-payload/build/fastboot.bin`（相机侧 AArch64 裸机只读 Fastboot RAM 载荷，默认 Type-C 版约 `24.3 KiB`，Multi 版约 `23.7 KiB`）
+- `camera-payload/build/chainload.bin`（纯内存冷启链式引导载荷，约 `3.6 KiB`，零闪存写入）
+- `camera-payload/build/opengate_mvp1.bin`（路线 A 纯内存 3:2 Open Gate 载荷，LZSS 自解压约 `6.9 KiB` `<= 7200 B`，断电即恢复 100% 原厂固件）
 
 #### Fastboot USB 端口编译选项速查
 
@@ -132,6 +138,14 @@ make check
 | `make build-fastboot USB_PORT=multi`（`R5_USB_PORT_TYPEC=0`） | **相机 Multi 15 针前排 USB 2.0**（`A1/A2/A3/A5`） | 使用同时引出 Multi 后排串口 + 前排 USB 2.0 的 15 针一体化线缆接底板 `USB1` |
 
 > 上述参数亦可直接编辑 [camera-payload/include/r5_config.h](camera-payload/include/r5_config.h)；`camera-payload/Makefile` 内置 `.cflags.stamp` 追踪，切换 `USB_PORT` / `TYPEC_CC` 无需手动 `clean` 即会自动全量重编并校验产物端口。更多细节见 [camera-payload/README.md](camera-payload/README.md)。
+
+#### 路线 A 纯内存 3:2 Open Gate（`opengate_mvp1.bin`，零闪存写入）
+
+本分支（`feat/ram-opengate`）新增面向 **Sony A7R V（`ILCE-7RM5`，FW 4.00）** 的纯内存 3:2 Open Gate 载荷 `camera-payload/build/opengate_mvp1.bin`（`7060 B` LZSS 自解压 `<= 7200 B` Cetus `SPI 1st` 启动窗口预算）。全程仅在相机 DRAM 中注入（**零写入 eMMC / OSPI-NOR，断电重启即 100% 恢复原厂固件**），所有补丁位点均做严格 pre-image 校验，全部 FW 4.00 逆向入口与函数原型已统一记录于 [r5_fw400_abi.h](camera-payload/include/r5_fw400_abi.h)：
+
+- **支持模式（12/12 项均已实机录测并目视/码流双验收通过）**：`XAVC HS 8K`（24p/25p，`6144×4096` 3:2，10-bit HEVC）、`XAVC HS 4K`（常规与 S&Q，4:2:0 & 4:2:2 10-bit）、`XAVC S 4K`（常规与 S&Q，4:2:2 10-bit）与 `XAVC S-I 4K`（常规与 S&Q，4:2:2 10-bit，实测 60p 621 Mbps 双核无缝）均输出原生 **`3072×2048` 3:2** 并提供满屏 3:2 取景与机内回放；`XAVC S 4K` 8-bit 4:2:0、`XAVC S HD` 与 61MP 静态照片模式保持 **100% 原厂**（如需 4K 8-bit USB 推流，请先切到 8-bit `XAVC S 4K` 或断电恢复原厂）。
+- **三层内存补丁**：Cetus `cpapp-b.bin`（63-word / `252 B` Thumb-2 cave + 5 个 hook / 10 处字补丁，含 `WF::CheckAspectValid` 放行、`yuvbit == 0` 10-bit 极性与原生 `[ParamSet + 0x1c] == 0` 视频模式判定）、Mira RTOS `av-cam.bin`（70 处 `u32` 补丁 + 116 组常规/S&Q 编码槽位）、Linux 用户态 `libmpr.so`（`og_patch.elf` `1460 B` 经 `/tmp_wbshd` `tmpfs` + `MS_BIND` 注入 41 处 `u32` 补丁）。
+- 完整架构、编译参数与上传/注入测试命令见 [camera-payload/README.md](camera-payload/README.md)。
 
 ### 3. 一键部署到 Milk-V Duo（含 `fastboot.bin`）
 通过默认 USB-NCM / RNDIS SSH（`192.168.42.1`）或直接写入挂载的 TF 卡目录，`install-to-duo.sh` 会自动携带 `camera-payload/build/fastboot.bin` 一并部署到 `/mnt/sd/r5-duo/fastboot.bin`（及 `/boot/r5-duo/fastboot.bin`）：
