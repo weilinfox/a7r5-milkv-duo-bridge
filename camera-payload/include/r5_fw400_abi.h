@@ -80,13 +80,16 @@ typedef int      (*r5_mira_pcie_map_outbound_fn)(uint64_t pci_addr, uint64_t siz
 #define CPAPP_LOAD_VA                   0x00108000u
 #define CP_CAVE_VA                      0x00BEF168u
 #define CP_CAVE_OFF                     0x00AE7168u /* 3,736 zero bytes in .text */
+#define CP_CAVE_FREE_VA                 0x00BEF264u /* free zero padding after MVP-1 caves */
+#define CP_CAVE_END_VA                  0x00BF0000u /* end of .text zero cave (3,484 B free) */
 #define CP_CAVE_PRE_OFF                 0x00AE7160u
 #define CP_CAVE_PRE_MAGIC               0xE51FF004u
 
 /* Cetus RAM globals & ParamSet / ImageParam struct offsets */
 #define CPAPP_MAIN_TABLE_VA             0x01915B30u /* 8K +0x60/+0x68, 4K +0x80/+0x88 */
 #define CPAPP_YUVBIT_VA                 0x0157AA6Cu /* 0 = 10-bit, 1 = 8-bit 4:2:0 */
-#define CPAPP_WF_PARAM_BASE_VA          0x0164FD60u /* [0x0165D758 + 0x0C] */
+#define CPAPP_PARAMSET_MGR_VA           0x0165D758u /* [0x0165D758 + 0x0C] == CPAPP_WF_PARAM_BASE_VA */
+#define CPAPP_WF_PARAM_BASE_VA          0x0164FD60u /* *(uint32_t *)(0x0165D758 + 0x0C) */
 
 #define CPAPP_PARAMSET_SHD_OFF          0x020u      /* shadow ParamSet offset from base */
 #define CPAPP_PARAMSET_VD_OFF           0x6C0u      /* VD-latched ParamSet offset from base */
@@ -103,6 +106,15 @@ typedef int      (*r5_mira_pcie_map_outbound_fn)(uint64_t pci_addr, uint64_t siz
  *   void cpapp_image_param_sync(void *img_param);           @ 0x004A1210 (hook 0x004A1B3E)
  *   void cpapp_sync_ycout_set_pin(void *pin_cfg, ...);      @ 0x0013DA18
  *   void cpapp_vdf_set_vph_aspect(void *vdf, u32 aspect);   @ 0x001F1D60
+ *   void *cpapp_lookup_sensor_desc(void *req);              @ 0x002665C0 (hook 0x002665DC)
+ *   int  cpapp_imager_mode_to_idx(u32 mode);                @ 0x00960B5Eu (hook 0x00960B5C)
+ *   void cpapp_imager_drvparam(void *ctrl, ...);            @ 0x0095F9C0 (hooks 0x0095F9E4..0x0095FA4C)
+ *   void *cpapp_imager_get_ctrl(u32 idx);                   @ 0x0095CACC
+ *   int  cpapp_imager_set_mode_req(void *ctrl, u32 mode);   @ 0x0095CC0C
+ *   int  cpapp_imager_chk_active(u32 mode);                 @ 0x0095DCD2
+ *   int  cpapp_imx451_set_mode(void *ctrl, ...);            @ 0x00383018
+ *   int  cpapp_imx451_execute(void *ctrl, ...);             @ 0x00383B18
+ *   void cpapp_log_printf(u32 cat, u32 tag, u32 lvl, u32 code, ...); @ 0x00B0DE92
  */
 #define CPAPP_HOOK_SET_MOVIE_FORMAT_VA  0x0033D55Eu
 #define CPAPP_FN_WF_CHECK_ASPECT_VA     0x004B53E0u
@@ -113,6 +125,93 @@ typedef int      (*r5_mira_pcie_map_outbound_fn)(uint64_t pci_addr, uint64_t siz
 #define CPAPP_HOOK_IMAGEPARAM_ASPECT_VA 0x004A1B3Eu
 #define CPAPP_FN_SYNCYCOUT_SETPIN_VA    0x0013DA18u
 #define CPAPP_FN_VDF_SET_ASPECT_VA      0x001F1D60u
+
+/*
+ * Unified In-Place Plan A C01 (3168x2112 1.0x FF 3:2 readout, TotH=3200):
+ *   GetInfo / ImgModeDefaultParam / ConvertImagerMode / Still LiveView stay
+ *   100% stock; 8-bit & 10-bit 4K Movie are unified (NO CPAPP_YUVBIT_VA split):
+ *     - 0x002665DC -> cave_2665dc: returns C01 s0/s1 (0x00C23EB0/0x00C24A68) for 0x0820/0x0880/0x08C0
+ *     - 0x00266C20 -> cave_266c20: returns zaf_c01 (0x00C25620) for 0x0820/0x0880/0x08C0
+ *     - ImagerDrvParam idx=21/23/24 (0x0820/0x0880/0x08C0) + RegMatrix selector
+ *       (0x01102DC0/C8/CC -> unmodified stock col=1, Reg 0x0001 = 0x49 full 33-block
+ *       2112-line readout; RegMatrix col=11 body left 100% untouched; all patched
+ *       VAs <= 0x01102DCF, far below 0x0119E040 Backup shadow)
+ *     - Safe fallbacks: Active EIS (0x2820/0x2880/0x28C0) -> IBIS; APS-C 4K -> FF
+ */
+#define CPAPP_HOOK_LOOKUP_DESC_VA       0x002665DCu /* -> cave_2665dc */
+#define CPAPP_HOOK_266C20_VA            0x00266C20u /* -> cave_266c20 */
+#define CPAPP_FN_IMAGER_REGS_COL_VA     0x0095F462u /* C_ImagerCtrl_IMX451 RegMatrix col selector */
+
+#define CPAPP_HOOK_APSC_08C1_OFF        0x00398B24u /* VA 0x004A0B24: APS-C 0x08C1 -> FF */
+#define CPAPP_HOOK_EIS_08C0_OFF         0x00398B3Eu /* VA 0x004A0B3E: Active EIS -> IBIS (u32 @ 0x00398B40) */
+#define CPAPP_HOOK_APSC_0881_OFF        0x00398CE0u /* VA 0x004A0CE0: APS-C 0x0881 -> FF */
+#define CPAPP_HOOK_EIS_0880_OFF         0x00398D10u /* VA 0x004A0D10: Active EIS -> IBIS */
+#define CPAPP_HOOK_APSC_0821_OFF        0x009EF9DCu /* VA 0x00AF79DC: APS-C 0x0821 -> FF */
+#define CPAPP_HOOK_EIS_0820_OFF         0x009EFA26u /* VA 0x00AF7A26: Active EIS -> IBIS (u32 @ 0x009EFA28) */
+
+/* C01 .rodata descriptor & ZAF cave inside cpapp-b.bin (0x00C23EB0..0x00C25890) */
+#define CPAPP_C01_RO_CAVE_VA            0x00C23EB0u
+#define CPAPP_C01_RO_CAVE_OFF           0x00B1BEB0u /* 0x19E0 zero bytes used of 0x2080 available (0x00B1BEA4..0x00B1DF24) */
+#define CPAPP_C01_DESC_S0_OFF           0x00B1BEB0u /* VA 0x00C23EB0, 0xBB8 B (from 0x00C0BEE0) */
+#define CPAPP_C01_DESC_S1_OFF           0x00B1CA68u /* VA 0x00C24A68, 0xBB8 B (from 0x00C0CA98) */
+#define CPAPP_C01_ZAF_RO_CAVE_OFF       0x00B1D620u /* VA 0x00C25620, 0x270 B (from 0x00C25D58) */
+#define CPAPP_C01_ZAF_RO_CAVE_VA        0x00C25620u
+#define CPAPP_ZAF_C01_SRC_OFF           0x00C25D58u /* VA 0x00D2DD58 */
+#define CPAPP_C01_RO_CAVE_END_OFF       0x00B1D890u
+
+_Static_assert((CPAPP_C01_RO_CAVE_OFF + CPAPP_LOAD_VA) == CPAPP_C01_RO_CAVE_VA,
+               "CPAPP_C01_RO_CAVE_OFF + CPAPP_LOAD_VA must equal 0x00C23EB0");
+_Static_assert((CPAPP_C01_DESC_S0_OFF + CPAPP_LOAD_VA) == 0x00C23EB0u,
+               "CPAPP_C01_DESC_S0_OFF + CPAPP_LOAD_VA must equal 0x00C23EB0");
+_Static_assert((CPAPP_C01_DESC_S1_OFF + CPAPP_LOAD_VA) == 0x00C24A68u,
+               "CPAPP_C01_DESC_S1_OFF + CPAPP_LOAD_VA must equal 0x00C24A68");
+_Static_assert((CPAPP_C01_ZAF_RO_CAVE_OFF + CPAPP_LOAD_VA) == CPAPP_C01_ZAF_RO_CAVE_VA,
+               "CPAPP_C01_ZAF_RO_CAVE_OFF + CPAPP_LOAD_VA must equal 0x00C25620");
+_Static_assert((CPAPP_C01_ZAF_RO_CAVE_OFF + 0x270u) == CPAPP_C01_RO_CAVE_END_OFF,
+               "CPAPP_C01_ZAF_RO_CAVE_OFF + 0x270u must equal CPAPP_C01_RO_CAVE_END_OFF");
+
+/* IMX451 sensor drive mode IDs & Table A/F/H0/H1/RegMatrix indices */
+#define CPAPP_SMODE_C01_5020            0x5020u /* idx 5:  C01 3168x2112 3x3 3:2 50p/60p */
+#define CPAPP_SMODE_C01_5002            0x5002u /* idx 12: C01 3168x2112 3x3 3:2 */
+#define CPAPP_SMODE_0820                0x0820u /* idx 21 (synthetic C01 idx 37 when yuvbit==0) */
+#define CPAPP_SMODE_C11_0880            0x0880u /* idx 23 (synthetic C01 idx 38 when yuvbit==0) */
+#define CPAPP_SMODE_C11_08C0            0x08C0u /* idx 24 (synthetic C01 idx 39 when yuvbit==0) */
+
+#define CPAPP_SMODE_IDX_5020            5u
+#define CPAPP_SMODE_IDX_5002            12u
+#define CPAPP_SMODE_IDX_0820            21u
+#define CPAPP_SMODE_IDX_0880            23u
+#define CPAPP_SMODE_IDX_08C0            24u
+#define CPAPP_SMODE_IDX_C01_60P         37u
+#define CPAPP_SMODE_IDX_C01_30P         38u
+#define CPAPP_SMODE_IDX_C01_24P         39u
+
+/* C_ImagerCtrl_IMX451 methods, sensor/mode tables & TOPPERS logging globals */
+#define CPAPP_FN_IMX451_SETMODE_VA      0x00383018u
+#define CPAPP_FN_IMX451_EXECUTE_VA      0x00383B18u
+#define CPAPP_FN_IMAGER_GET_CTRL_VA     0x0095CACCu
+#define CPAPP_FN_IMAGER_SET_MODE_VA     0x0095CC0Cu
+#define CPAPP_FN_IMAGER_CHK_ACTIVE_VA   0x0095DCD2u
+#define CPAPP_FN_IMAGER_MODE_TO_IDX_VA  0x00960B5Eu
+/* Backward-compatible alias for legacy callers referencing the old misnamed macro */
+#define CPAPP_FN_IMAGER_DRVPARAM_VA     CPAPP_FN_IMAGER_MODE_TO_IDX_VA
+#define CPAPP_LOG_FN_VA                 0x00B0DE92u /* TOPPERS/UIPC + ring logger */
+#define CPAPP_LOG_RING_PTR_VA           0x0192DCA0u
+
+#define CPAPP_ZAF_ROI_PTR_TBL_VA        0x00D2DAE8u /* ZAF ROI geometry pointer table */
+#define CPAPP_TABLE_A_VA                0x00DB36DCu /* drive_mode ID table (u32[idx]) */
+#define CPAPP_IMAGER_DRV_PARAM_20_VA    0x00DB3770u /* +20 timing flags (20 B/idx) */
+#define CPAPP_TABLE_F_VA                0x00DB3A54u /* +36 mode desc (type,bin,svr,bits) */
+#define CPAPP_TABLE_H0_VA               0x00DB401Cu /* +44 60Hz (HMAX,VMAX) timing table */
+#define CPAPP_TABLE_H1_VA               0x00DB4394u /* +48 50Hz (HMAX,VMAX) timing table */
+#define CPAPP_IMAGER_DRV_PARAM_52_VA    0x00EA46C6u /* +52 sensor window/ROI table (38 B/idx) */
+#define CPAPP_TABLE_I1_VA               0x00EA4C44u /* +56 sensor table (38 B/idx) */
+#define CPAPP_IMAGER_DRV_PARAM_32_VA    0x00EA51C2u /* +32 crop/gain params (14 B/idx) */
+#define CPAPP_IMAGER_DRV_PARAM_68_VA    0x00EA53C8u /* +68 timing/blanking params (18 B/idx) */
+#define CPAPP_P2S_PAGE0_TBL_VA          0x011021D8u /* Page 0 register address list */
+#define CPAPP_P2S_PAGE3_TBL_VA          0x011021ECu /* Page 3 register address list */
+#define CPAPP_REGMATRIX_VA              0x011024B4u /* IMX451 RegMatrix (reg x mode_off) */
+#define CPAPP_REGMATRIX_MODEOFF_VA      0x01102D6Cu /* drive_mode_idx -> RegMatrix col */
 
 /*
  * SLVS-EC error monitor Backup-flush / ElectrostaticError crash call site
@@ -158,6 +257,11 @@ _Static_assert((CPAPP_REGMAT_C11_R8_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R8_
 _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRIX_COL11_SEL_VA,
                "CPAPP_REGMATRIX_COL11_SEL_OFF mismatch");
 
+/* Isolated Mode 12 (0x5002) 24p (23.976 fps) timing override VAs (.rodata) */
+#define CPAPP_TABLE_F_M12_SVR_VA        0x00DB3BACu /* Table F[12]+0x08: u16 svr 1->2 */
+#define CPAPP_TABLE_H0_M12_VMAX0_VA     0x00DB4140u /* Table H0[12]+0x04: VMAX 2310->2888 */
+#define CPAPP_TABLE_H0_M12_VMAX1_VA     0x00DB414Cu /* Table H0[12]+0x10: VMAX 2310->2888 */
+
 /*
  * =========================================================================
  * ROUTE A RED-LINE FORBIDDEN RANGE (DO NOT WRITE): 0x0119E040..0x0119E33F
@@ -185,8 +289,19 @@ _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRI
 #define AVCAM_DRAM_BASE                 0x401000000ull
 #define AVCAM_CC_BASE                   0x38CF54u   /* CreateCh table */
 #define AVCAM_CC_STRIDE                 0x90u
+#define AVCAM_CC_OFF_W                  0x7Eu       /* u16 output width */
+#define AVCAM_CC_OFF_H                  0x80u       /* u16 output height */
+
 #define AVCAM_ES_BASE                   0x3A53E4u   /* EncSetting table */
 #define AVCAM_ES_STRIDE                 0x100u
+#define AVCAM_ES_OFF_W                  0x04u       /* u16 encode width */
+#define AVCAM_ES_OFF_H                  0x06u       /* u16 encode height */
+#define AVCAM_ES_OFF_SRC_W              0x34u       /* u32 ISP source width */
+#define AVCAM_ES_OFF_SRC_H              0x38u       /* u32 ISP source height */
+#define AVCAM_ES_OFF_BW                 0x4Cu       /* u32 YUV buffer width (1.5x W) */
+#define AVCAM_ES_OFF_VC0                0x56u       /* u16 VC0 vertical crop/lines */
+#define AVCAM_ES_OFF_HEVC_SPS_WH        0x8Au       /* u16[2] HEVC SPS W/H */
+#define AVCAM_ES_OFF_AVC_SPS_WH         0x8Eu       /* u16[2] AVC SPS W/H */
 
 /* Key av-cam.bin function & table offsets from AVCAM_DRAM_BASE */
 #define AVCAM_OFF_PIN_ASPECT_MAP        0x163B7Cu   /* Pin.aspect -> 0xFF (ignored by REC) */
@@ -197,6 +312,7 @@ _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRI
 #define AVCAM_OFF_IMOLA_YCPIN_CHECK     0x249C1Cu
 #define AVCAM_OFF_AVC_SEI_STUFF         0x279A20u
 #define AVCAM_OFF_AVC_SIZE_TABLE        0x353F50u
+#define AVCAM_AVC_SIZE_TBL1_OFF         0x353FD0u
 #define AVCAM_OFF_CLIP_TABLE            0x38ADD8u   /* convert_ext_isp_clip_size */
 
 /* =========================================================================

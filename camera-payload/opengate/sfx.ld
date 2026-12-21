@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: GPL-2.0-only
  *
- * Linker map for Mira (CXD90057) LZSS self-extracting wrapper at 0xFE020000.
+ * Linker map for Mira (CXD90057) LZMA1 self-extracting wrapper at 0xFE020000.
  * Fits well within 32 KiB (0xFE020000..0xFE027FFF) and unpacks payload to 0xFE028000.
  */
 

@@ -8,7 +8,8 @@ USB_PORT      ?= auto
 TYPEC_CC      ?= auto
 
 .PHONY: all help check test-uart test-fastboot test-system test-payload \
-        build-duo build-duo-libusb build-fastboot build-chainload build-opengate build-rtos clean
+        build-duo build-duo-libusb build-fastboot build-chainload build-opengate \
+        build-rtos clean
 
 help:
 	@echo "Milk-V Duo Sony A7R V Bridge — Targets:"

@@ -6,6 +6,7 @@
 # Supports BOTH `zig cc` (macOS / Linux) AND `aarch64-linux-gnu-gcc` (Linux).
 
 BUILD       := build
+HOST_CC     ?= cc
 TOOLCHAIN   ?= auto
 # USB physical port for Fastboot 18d1:4ee0:
 #   auto  = Use R5_USB_PORT_TYPEC from include/r5_config.h (default: 1 = Side Type-C)
@@ -74,7 +75,7 @@ CFLAGS := $(ARCH_FLAGS) -mgeneral-regs-only -mstrict-align \
           -ffreestanding -fno-builtin -fno-stack-protector \
           -fno-asynchronous-unwind-tables -fno-unwind-tables \
           -fno-pic -fno-common -ffunction-sections -fdata-sections \
-          -Os -std=gnu11 -Wall -Wextra -Werror -Iinclude $(PORT_CFLAGS) $(EXTRA_CFLAGS)
+          -Oz -std=gnu11 -Wall -Wextra -Werror -Iinclude $(PORT_CFLAGS) $(EXTRA_CFLAGS)
 
 CHAINLOAD_CFLAGS := $(CFLAGS) \
                     -DR5_CHAINLOAD_SKIP_WBI2=$(CHAINLOAD_SKIP_WBI2) \
@@ -82,6 +83,8 @@ CHAINLOAD_CFLAGS := $(CFLAGS) \
                     -DR5_CHAINLOAD_DUAL_CHIP=$(CHAINLOAD_DUAL_CHIP) \
                     -DR5_CHAINLOAD_CETUS_LOG=$(CHAINLOAD_CETUS_LOG) \
                     -DR5_CHAINLOAD_RESET_CETUS=$(CHAINLOAD_RESET_CETUS)
+
+OPENGATE_CFLAGS := $(CHAINLOAD_CFLAGS)
 
 BUILD_FLAGS_SIG := $(ACTIVE_TC)|$(USB_PORT)|$(TYPEC_CC)|$(CHAINLOAD_SKIP_WBI2)|$(CHAINLOAD_UART_LOG)|$(CHAINLOAD_DUAL_CHIP)|$(CHAINLOAD_CETUS_LOG)|$(CHAINLOAD_RESET_CETUS)|$(CFLAGS)
 
@@ -95,12 +98,13 @@ _FLAGS_SYNC := $(shell \
             $(BUILD)/cetus_cl_blob.S $(BUILD)/fastboot.elf $(BUILD)/fastboot.bin \
             $(BUILD)/chainload.elf $(BUILD)/chainload.bin \
             $(BUILD)/opengate_raw.elf $(BUILD)/opengate_raw.bin \
-            $(BUILD)/opengate_raw.lzss $(BUILD)/opengate_lzss_blob.S \
+            $(BUILD)/opengate_raw.lzma $(BUILD)/opengate_lzma_blob.S \
             $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_mvp1.bin \
             $(BUILD)/opengate_reset_bc0015.elf $(BUILD)/opengate_reset_bc0015.bin \
             $(BUILD)/regmatrix_probe_p5_46.elf $(BUILD)/regmatrix_probe_p5_46.bin \
             $(BUILD)/regmatrix_probe_p6_44.elf $(BUILD)/regmatrix_probe_p6_44.bin \
             $(BUILD)/regmatrix_probe_p7_43.elf $(BUILD)/regmatrix_probe_p7_43.bin \
+            $(BUILD)/sfx_lzma.o $(BUILD)/sfx_lzma_host \
             $(BUILD)/og_patch.elf $(BUILD)/og_patch.elf.raw $(BUILD)/og_patch_blob.S \
             $(BUILD)/.cflags.stamp; \
     fi; \
@@ -115,15 +119,19 @@ MIRA_SRCS     := $(sort $(wildcard src/*.c))
 MIRA_OBJS     := $(BUILD)/mira_entry.o $(BUILD)/cetus_blob.o \
                  $(patsubst src/%.c,$(BUILD)/%.o,$(MIRA_SRCS))
 
-CHAINLOAD_OBJS := $(BUILD)/mira_entry.o $(BUILD)/cetus_cl_blob.o \
-                  $(BUILD)/chainload_main.o $(BUILD)/soc_basic.o \
-                  $(BUILD)/cetus_link.o $(BUILD)/emmc_sdhci.o \
-                  $(BUILD)/crypto_spacc.o
+CETUS_CL_LINK_OBJS :=
+ifneq ($(filter-out 0,$(CHAINLOAD_DUAL_CHIP) $(CHAINLOAD_CETUS_LOG) $(CHAINLOAD_RESET_CETUS)),)
+  CETUS_CL_LINK_OBJS := $(BUILD)/cetus_cl_blob.o $(BUILD)/cetus_link.o
+endif
 
-OPENGATE_OBJS  := $(BUILD)/mira_entry.o $(BUILD)/cetus_cl_blob.o \
-                  $(BUILD)/og_patch_blob.o $(BUILD)/opengate_main.o \
-                  $(BUILD)/soc_basic.o $(BUILD)/cetus_link.o \
+CHAINLOAD_OBJS := $(BUILD)/mira_entry.o $(CETUS_CL_LINK_OBJS) \
+                  $(BUILD)/chainload_main.o $(BUILD)/soc_basic.o \
                   $(BUILD)/emmc_sdhci.o $(BUILD)/crypto_spacc.o
+
+OPENGATE_OBJS  := $(BUILD)/mira_entry.o $(CETUS_CL_LINK_OBJS) \
+                  $(BUILD)/og_patch_blob.o $(BUILD)/opengate_main.o \
+                  $(BUILD)/soc_basic.o $(BUILD)/emmc_sdhci.o \
+                  $(BUILD)/crypto_spacc.o
 
 RESET_BC0015_OBJS := $(BUILD)/mira_entry.o $(BUILD)/reset_bc0015.o \
                      $(BUILD)/soc_basic.o $(BUILD)/emmc_sdhci.o \
@@ -178,7 +186,7 @@ $(BUILD)/cetus_agent.bin: $(BUILD)/cetus_agent.elf
 	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
 
 $(BUILD)/cetus_blob.S: $(BUILD)/cetus_agent.bin
-	@printf '.section .rodata, "a", @progbits\n.balign 8\n.global r5_cetus_agent_start\nr5_cetus_agent_start:\n.incbin "%s"\n.global r5_cetus_agent_end\nr5_cetus_agent_end:\n' "$<" > $@
+	@printf '.section .rodata.r5_cetus_agent, "a", %%progbits\n.balign 8\n.global r5_cetus_agent_start\nr5_cetus_agent_start:\n.incbin "%s"\n.global r5_cetus_agent_end\nr5_cetus_agent_end:\n' "$<" > $@
 
 $(BUILD)/cetus_blob.o: $(BUILD)/cetus_blob.S $(BUILD)/cetus_agent.bin
 	$(CC) -c -o $@ $<
@@ -207,7 +215,7 @@ $(BUILD)/cetus_cl.bin: $(BUILD)/cetus_cl.elf
 	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
 
 $(BUILD)/cetus_cl_blob.S: $(BUILD)/cetus_cl.bin
-	@printf '.section .rodata, "a", @progbits\n.balign 8\n.global r5_cetus_agent_start\nr5_cetus_agent_start:\n.incbin "%s"\n.global r5_cetus_agent_end\nr5_cetus_agent_end:\n' "$<" > $@
+	@printf '.section .rodata.r5_cetus_cl_agent, "a", %%progbits\n.balign 8\n.global r5_cetus_agent_start\nr5_cetus_agent_start:\n.incbin "%s"\n.global r5_cetus_agent_end\nr5_cetus_agent_end:\n' "$<" > $@
 
 $(BUILD)/cetus_cl_blob.o: $(BUILD)/cetus_cl_blob.S $(BUILD)/cetus_cl.bin
 	$(CC) -c -o $@ $<
@@ -237,13 +245,13 @@ $(BUILD)/og_patch.elf: opengate/og_patch.c opengate/og_patch.ld | $(BUILD)
 	@chmod 755 $@
 
 $(BUILD)/og_patch_blob.S: $(BUILD)/og_patch.elf
-	@printf '.section .rodata, "a", @progbits\n.balign 8\n.global r5_og_patch_start\nr5_og_patch_start:\n.incbin "%s"\n.global r5_og_patch_end\nr5_og_patch_end:\n' "$<" > $@
+	@printf '.section .rodata.r5_og_patch, "a", %%progbits\n.balign 8\n.global r5_og_patch_start\nr5_og_patch_start:\n.incbin "%s"\n.global r5_og_patch_end\nr5_og_patch_end:\n' "$<" > $@
 
 $(BUILD)/og_patch_blob.o: $(BUILD)/og_patch_blob.S $(BUILD)/og_patch.elf
 	$(CC) -c -o $@ $<
 
 $(BUILD)/opengate_main.o: chainload/main.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
-	$(CC) $(CHAINLOAD_CFLAGS) -DR5_OPENGATE_MVP1=1 -c -o $@ $<
+	$(CC) $(OPENGATE_CFLAGS) -DR5_OPENGATE_MVP1=1 -c -o $@ $<
 
 $(BUILD)/opengate_raw.elf: $(OPENGATE_OBJS) opengate/mira_raw.ld
 	$(CC) -Wl,-T,opengate/mira_raw.ld $(LDFLAGS_BASE) -o $@ $(OPENGATE_OBJS)
@@ -253,22 +261,60 @@ $(BUILD)/opengate_raw.bin: $(BUILD)/opengate_raw.elf
 	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
 	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
 
-$(BUILD)/opengate_raw.lzss: $(BUILD)/opengate_raw.bin opengate/lzss_pack.py
-	python3 opengate/lzss_pack.py $< $@
+$(BUILD)/opengate_raw.lzma: $(BUILD)/opengate_raw.bin opengate/lzma_pack.py
+	python3 opengate/lzma_pack.py $< $@
 
-$(BUILD)/opengate_lzss_blob.S: $(BUILD)/opengate_raw.lzss
-	@printf '.section .rodata, "a", @progbits\n.balign 4\n.global r5_og_lzss_hdr\nr5_og_lzss_hdr:\n.incbin "%s"\n' "$<" > $@
+$(BUILD)/opengate_lzma_blob.S: $(BUILD)/opengate_raw.lzma
+	@printf '.section .rodata, "a", @progbits\n.balign 4\n.global r5_og_lzma_hdr\nr5_og_lzma_hdr:\n.incbin "%s"\n' "$<" > $@
 
-$(BUILD)/opengate_lzss_blob.o: $(BUILD)/opengate_lzss_blob.S $(BUILD)/opengate_raw.lzss
+$(BUILD)/opengate_lzma_blob.o: $(BUILD)/opengate_lzma_blob.S $(BUILD)/opengate_raw.lzma
 	$(CC) -c -o $@ $<
 
 $(BUILD)/sfx_stub.o: opengate/sfx_stub.S $(BUILD)/.cflags.stamp | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD)/opengate_mvp1.elf: $(BUILD)/sfx_stub.o $(BUILD)/opengate_lzss_blob.o opengate/sfx.ld
-	$(CC) -Wl,-T,opengate/sfx.ld $(LDFLAGS_BASE) -o $@ $(BUILD)/sfx_stub.o $(BUILD)/opengate_lzss_blob.o
+$(BUILD)/sfx_lzma.o: opengate/sfx_lzma.c $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -Oz -c -o $@ $<
+
+$(BUILD)/sfx_lzma_host: opengate/sfx_lzma.c | $(BUILD)
+	$(HOST_CC) -O2 -Wall -Wextra -Werror -DR5_LZMA_HOST_TEST -o $@ $<
+
+$(BUILD)/opengate_mvp1.elf: $(BUILD)/sfx_stub.o $(BUILD)/sfx_lzma.o $(BUILD)/opengate_lzma_blob.o opengate/sfx.ld
+	$(CC) -Wl,-T,opengate/sfx.ld $(LDFLAGS_BASE) -o $@ $(BUILD)/sfx_stub.o $(BUILD)/sfx_lzma.o $(BUILD)/opengate_lzma_blob.o
 
 $(BUILD)/opengate_mvp1.bin: $(BUILD)/opengate_mvp1.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
+# Standalone single-purpose 0x00BC0015 / 0x00BC001C recovery payload
+# (strictly isolated from all/chainload/opengate; zero Open Gate / av-cam / initrd patches)
+$(BUILD)/reset_bc0015.o: chainload/reset_bc0015.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/opengate_reset_bc0015.elf: $(RESET_BC0015_OBJS) mira.ld
+	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $(RESET_BC0015_OBJS)
+
+$(BUILD)/opengate_reset_bc0015.bin: $(BUILD)/opengate_reset_bc0015.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
+# Standalone pure-RAM RegMatrix col=11 sensor mode probes (P=5/6/7: 0x46/0x44/0x43)
+# Strictly excluded from all/chainload/opengate; zero Backup NVRAM writes, zero code caves.
+$(BUILD)/regmatrix_probe_p5_46.o: chainload/regmatrix_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_REG0001=0x46u -c -o $@ $<
+
+$(BUILD)/regmatrix_probe_p6_44.o: chainload/regmatrix_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_REG0001=0x44u -c -o $@ $<
+
+$(BUILD)/regmatrix_probe_p7_43.o: chainload/regmatrix_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_REG0001=0x43u -c -o $@ $<
+
+$(BUILD)/regmatrix_probe_%.elf: $(BUILD)/regmatrix_probe_%.o $(REGMAT_COMMON_OBJS) mira.ld
+	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $< $(REGMAT_COMMON_OBJS)
+
+$(BUILD)/regmatrix_probe_%.bin: $(BUILD)/regmatrix_probe_%.elf
 	$(OBJCOPY) -O binary $< $@
 	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
 	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
@@ -344,7 +390,8 @@ verify-chainload: $(BUILD)/chainload.elf $(BUILD)/cetus_cl.elf $(BUILD)/chainloa
 	 done; \
 	 echo "Built $(BUILD)/chainload.bin ($$sz bytes <= 65536 B eSRAM, 0 FP/NEON insns, AArch64 entry 0xFE020000, dual_chip=$(CHAINLOAD_DUAL_CHIP), skip_wbi2=$(CHAINLOAD_SKIP_WBI2), uart_log=$(CHAINLOAD_UART_LOG), toolchain=$(ACTIVE_TC))"
 
-verify-opengate: $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_raw.elf $(BUILD)/cetus_cl.elf $(BUILD)/opengate_mvp1.bin $(BUILD)/og_patch.elf
+verify-opengate: $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_raw.elf $(BUILD)/cetus_cl.elf $(BUILD)/opengate_mvp1.bin $(BUILD)/og_patch.elf $(BUILD)/sfx_lzma_host $(BUILD)/opengate_raw.lzma $(BUILD)/opengate_raw.bin
+	@$(BUILD)/sfx_lzma_host $(BUILD)/opengate_raw.lzma $(BUILD)/opengate_raw.bin
 	@sig=$$(od -An -tx1 -N4 $(BUILD)/opengate_mvp1.elf | tr -d ' \n'); \
 	 mach=$$(od -An -tx1 -j18 -N2 $(BUILD)/opengate_mvp1.elf | tr -d ' \n'); \
 	 entry=$$(od -An -tx1 -j24 -N8 $(BUILD)/opengate_mvp1.elf | tr -d ' \n'); \
@@ -379,20 +426,7 @@ verify-opengate: $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_raw.elf $(BUILD)/c
 			exit 1; \
 		fi; \
 	 done; \
-	 echo "Built $(BUILD)/opengate_mvp1.bin ($$sz B LZSS <= 7200 B Cetus SPI budget, raw=$$rawsz B @0xFE028000, og_patch=$$ogsz B <= 2048 B, 0 FP/NEON insns, entry 0xFE020000, toolchain=$(ACTIVE_TC))"
-
-# Standalone single-purpose 0x00BC0015 / 0x00BC001C recovery payload
-# (strictly isolated from all/chainload/opengate; zero Open Gate / av-cam / initrd patches)
-$(BUILD)/reset_bc0015.o: chainload/reset_bc0015.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
-	$(CC) $(CFLAGS) -c -o $@ $<
-
-$(BUILD)/opengate_reset_bc0015.elf: $(RESET_BC0015_OBJS) mira.ld
-	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $(RESET_BC0015_OBJS)
-
-$(BUILD)/opengate_reset_bc0015.bin: $(BUILD)/opengate_reset_bc0015.elf
-	$(OBJCOPY) -O binary $< $@
-	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
-	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+	 echo "Built $(BUILD)/opengate_mvp1.bin ($$sz B LZMA1 <= 7200 B Cetus SPI budget, raw=$$rawsz B @0xFE028000, og_patch=$$ogsz B <= 2048 B, 0 FP/NEON insns, host LZMA1 verified, entry 0xFE020000, toolchain=$(ACTIVE_TC))"
 
 verify-reset-bc0015: $(BUILD)/opengate_reset_bc0015.elf $(BUILD)/opengate_reset_bc0015.bin
 	@sig=$$(od -An -tx1 -N4 $(BUILD)/opengate_reset_bc0015.elf | tr -d ' \n'); \
@@ -418,25 +452,6 @@ verify-reset-bc0015: $(BUILD)/opengate_reset_bc0015.elf $(BUILD)/opengate_reset_
 		echo "ERROR: $(BUILD)/opengate_reset_bc0015.elf contains $$fp_hits FP/ASIMD instructions"; exit 1; \
 	 fi; \
 	 echo "Built $(BUILD)/opengate_reset_bc0015.bin ($$sz B uncompressed <= 7200 B Cetus SPI budget, 0 FP/NEON insns, AArch64 entry 0xFE020000, toolchain=$(ACTIVE_TC))"
-
-# Standalone pure-RAM RegMatrix col=11 sensor mode probes (P=5/6/7: 0x46/0x44/0x43)
-# Strictly excluded from all/chainload/opengate; zero Backup NVRAM writes, zero code caves.
-$(BUILD)/regmatrix_probe_p5_46.o: chainload/regmatrix_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
-	$(CC) $(CFLAGS) -DPROBE_REG0001=0x46u -c -o $@ $<
-
-$(BUILD)/regmatrix_probe_p6_44.o: chainload/regmatrix_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
-	$(CC) $(CFLAGS) -DPROBE_REG0001=0x44u -c -o $@ $<
-
-$(BUILD)/regmatrix_probe_p7_43.o: chainload/regmatrix_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
-	$(CC) $(CFLAGS) -DPROBE_REG0001=0x43u -c -o $@ $<
-
-$(BUILD)/regmatrix_probe_%.elf: $(BUILD)/regmatrix_probe_%.o $(REGMAT_COMMON_OBJS) mira.ld
-	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $< $(REGMAT_COMMON_OBJS)
-
-$(BUILD)/regmatrix_probe_%.bin: $(BUILD)/regmatrix_probe_%.elf
-	$(OBJCOPY) -O binary $< $@
-	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
-	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
 
 verify-regmatrix-probe: $(REGMAT_PROBE_ELFS) $(REGMAT_PROBE_BINS)
 	@if [ -z "$(OBJDUMP)" ]; then \

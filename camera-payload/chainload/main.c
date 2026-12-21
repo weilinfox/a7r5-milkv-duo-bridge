@@ -119,11 +119,16 @@ static void derive_boot0_key(uint8_t key[64])
     }
 }
 
-static void copy_u32_words(uint32_t *dst, const uint32_t *src, uint32_t n_words)
+static __attribute__((noinline)) void copy_u32_words(uint32_t *dst, const uint32_t *src, uint32_t n_words)
 {
     for (uint32_t i = 0; i < n_words; i++) {
         dst[i] = src[i];
     }
+}
+
+static __attribute__((noinline)) void memzero_u8(void *p, uint32_t n)
+{
+    r5_memzero_explicit(p, n);
 }
 
 static inline void dcache_clean_pou(uint64_t va)
@@ -145,18 +150,47 @@ static uint32_t encode_bl(uint64_t from_va, uint64_t to_va)
 }
 
 #if R5_OPENGATE_MVP1
-struct cpapp_word_patch {
-    uint32_t off;
-    uint32_t expect;
-    uint32_t repl;
-};
+static uint32_t fnv_fold(uint32_t h, uint32_t w, uint32_t n)
+{
+    for (uint32_t b = 0u; b < n; b++) {
+        h = (h ^ (w & 0xFFu)) * 0x01000193u;
+        w >>= 8;
+    }
+    return h;
+}
+
+/* apply: 0 = verify FNV-1a, 1 = write, 2 = write + dcache_clean_poc */
+static uint32_t run_patch_table(uint64_t base, const uint32_t *runs,
+                                uint32_t expect_fnv, uint32_t apply)
+{
+    uint32_t h = 0x811C9DC5u;
+    uint32_t off = 0u;
+    const uint32_t *p = runs;
+    while (*p != 0u) {
+        uint32_t hdr = *p++;
+        uint32_t cnt = hdr >> 24;
+        off += (hdr & 0x00FFFFFFu) * 4u;
+        for (uint32_t i = 0u; i < cnt; i++, off += 4u) {
+            uint64_t va = base + off;
+            if (apply == 0u) {
+                h = fnv_fold(h, mmio_r32(va), 4u);
+            } else {
+                mmio_w32(va, p[i]);
+                if (apply > 1u) {
+                    dcache_clean_poc(va);
+                }
+            }
+        }
+        p += cnt;
+    }
+    return (apply != 0u) ? 0u : ((h == expect_fnv) ? 0u : 1u);
+}
 
 /*
  * Verified ILCE-7RM5 4.00 cpapp-b.bin native 1:1 Open Gate Thumb-2 cave
  * (placed in verified zero-padded executable .text at VA 0x00BEF168, file off
- * 0x00AE7168, 252 bytes = 63 u32 words, 3736 zero bytes available):
- *   Uses 100% stock native Movie drive_modes (0x08C0/0x0880/0x0820 for 4K,
- *   0x02C0/0x0280 for 8K) — zero 0x5020/0xA130 Still/LV drive_mode hacks.
+ * 0x00AE7168, 3,736 zero bytes available):
+ *   Baseline MVP-1 caves (words 0..62, VA 0x00BEF168..0x00BEF264, 252 B):
  *   Open Gate active condition: (mov_size == 1) || (mov_size == 3 && yuvbit == 0)
  *   where yuvbit (SET_MOVIE_FORMAT r6[18] -> @0x0157AA6C) is 0=10-bit
  *   (XAVC HS 8K, XAVC HS 4K 4:2:0/4:2:2, XAVC S 4K 4:2:2, XAVC S-I 4K) and
@@ -177,43 +211,212 @@ struct cpapp_word_patch {
  *      [r8,#0x1c]==0 && is_og -> r0 = 2 (3:2) -> [fp,#0x458] -> feeds WF, IDT/AF
  *      (640x428), AND SyncYCOut::SetPinConfig ([r4,#0x50]=2 -> Pin.aspect=1 ->
  *      VDF::set_vph_aspect_info=2 -> full-screen 3:2 LCD 640x480 & EVF 640x428).
+ *
+ *   Unified Plan A C01 caves (77 u32 words, VA 0x00BEF168..0x00BEF29C, 308 B):
+ *   GetInfo stays 100% stock (0x08C0/0x0880/0x0820), preserving stock
+ *   ImgModeDefaultParam = {1, 0, 3, 14} and num_engine = 3 (2-stripe Tanz).
+ *   8-bit & 10-bit 4K Movie are unified (NO CPAPP_YUVBIT_VA split):
+ *     - cave_2665dc (0x002665DC): descriptor lookup returns g_c01_desc_s0
+ *       (0x00C23EB0) / g_c01_desc_s1 (0x00C24A68) for 0x0820/0x0880/0x08C0.
+ *     - cave_266c20 (0x00266C20): returns zaf_c01 (0x00C25620) for 0x0820/0x0880/0x08C0.
  */
-static const uint32_t g_cpapp_cave[63] = {
-    0x0034F8C8u, 0x3C30F645u, 0x1C91F2C0u, 0x29017A31u,
-    0xF641D10Cu, 0xF2410200u, 0xF8AC0300u, 0xF8AC2060u,
-    0xF8AC3062u, 0xF8AC2068u, 0xE014306Au, 0xD1122903u,
-    0xB9237CB3u, 0x4200F640u, 0x0300F640u, 0xF640E003u,
-    0xF6407200u, 0xF8AC0370u, 0xF8AC2080u, 0xF8AC3082u,
-    0xF8AC2088u, 0xF74E308Au, 0xF50099D0u, 0xF8D063D8u,
-    0x69D90744u, 0x6FD9B959u, 0xD0072901u, 0xD1062903u,
-    0x216CF64Au, 0x1157F2C0u, 0xB9016809u, 0xF4C62002u,
-    0xF8DAB0FEu, 0xF8DA3084u, 0xB961101Cu, 0x107CF8DAu,
-    0xD0072901u, 0xD1062903u, 0x216CF64Au, 0x1157F2C0u,
-    0xB9016809u, 0xF4C62302u, 0xF8DAB726u, 0xF8DA0084u,
-    0xB961101Cu, 0x107CF8DAu, 0xD0072901u, 0xD1062903u,
-    0x216CF64Au, 0x1157F2C0u, 0xB9016809u, 0xF4C62002u,
-    0xF8D8B758u, 0xF8D80084u, 0xB961101Cu, 0x107CF8D8u,
-    0xD0072901u, 0xD1062903u, 0x216CF64Au, 0x1157F2C0u,
-    0xB9016809u, 0xF4B22002u, 0xBF00B470u,
+static const uint32_t g_cpapp_cave[77] = {
+    /* Unified Plan A C01 Thumb-2 caves @ CP_CAVE_VA (0x00BEF168..0x00BEF29C, NO YUVBIT split) */
+    0x0034F8C8u, 0x3C30F645u, 0x1C91F2C0u, 0x29017A31u, 0xF641D10Cu, 0xF2410200u,
+    0xF8AC0300u, 0xF8AC2060u, 0xF8AC3062u, 0xF8AC2068u, 0xE00D306Au, 0xD10B2903u,
+    0x4200F640u, 0x0300F640u, 0x2080F8ACu, 0x3082F8ACu, 0x2088F8ACu, 0x308AF8ACu,
+    0x99D7F74Eu, 0x63D8F500u, 0x0744F8D0u, 0xB92969D9u, 0x29016FD9u, 0x2903D001u,
+    0x2002D100u, 0xB10BF4C6u, 0x3084F8DAu, 0x101CF8DAu, 0xF8DAB931u, 0x2901107Cu,
+    0x2903D001u, 0x2302D100u, 0xB739F4C6u, 0x0084F8DAu, 0x101CF8DAu, 0xF8DAB931u,
+    0x2901107Cu, 0x2903D001u, 0x2002D100u, 0xB771F4C6u, 0x0084F8D8u, 0x101CF8D8u,
+    0xF8D8B931u, 0x2901107Cu, 0x2903D001u, 0x2002D100u, 0xB48FF4B2u, 0xF6406801u,
+    0x42910220u, 0xF640D007u, 0x42910280u, 0xF640D003u, 0x429102C0u, 0x8982D111u,
+    0xD10E2A00u, 0x2A0E6882u, 0x2A1AD006u, 0xF644D109u, 0xF2C02068u, 0x477000C2u,
+    0x60B0F643u, 0x00C2F2C0u, 0xF5B14770u, 0xF6774FA0u, 0x680199BCu, 0x0220F640u,
+    0xD0074291u, 0x0280F640u, 0xD0034291u, 0x02C0F640u, 0xD1074291u, 0x2A008902u,
+    0xF245D104u, 0xF2C06020u, 0x477000C2u, 0x4FA0F5B1u, 0x9CC5F677u,
 };
 
-static const struct cpapp_word_patch g_cpapp_mvp1[10] = {
-    /* 1. SET_MOVIE_FORMAT (VA 0x0033D55E) -> cave_smf (0x00BEF168) */
-    { 0x23555Cu, 0xF8C82005u, 0xF0B12005u },
-    { 0x235560u, 0x68F00034u, 0x68F09E03u },
-    /* 2. WF::CheckAspectValid (VA 0x004B53E2) -> cave_wf_chk (0x00BEF1C2) */
-    { 0x3AD3E0u, 0xF8D068C8u, 0xF33968C8u },
-    { 0x3AD3E4u, 0x42900744u, 0x4290B6EEu },
-    /* 3. SyncRCCalc #2a (VA 0x004B605A) -> cave_rc2 (0x00BEF1EA) */
-    { 0x3AE058u, 0xF8DA5594u, 0xF3395594u },
-    { 0x3AE05Cu, 0xF2C03084u, 0xF2C0B0C6u },
-    /* 4. SyncRCCalc #2b (VA 0x004B60E6) -> cave_rc2b (0x00BEF212) */
-    { 0x3AE0E4u, 0xF8DA8114u, 0xF3398114u },
-    { 0x3AE0E8u, 0x28040084u, 0x2804B094u },
-    /* 5. IDT/VDF aspect (VA 0x004A1B3E) -> cave_idt (0x00BEF23A) */
-    { 0x399B3Cu, 0xF8D81627u, 0xF34D1627u },
-    { 0x399B40u, 0x21010084u, 0x2101B37Cu },
+/*
+ * Compact delta-word-offset contiguous-run hook table for cpapp-b.bin:
+ *   each run = { (cnt << 24) | delta_words, repl[0..cnt-1] }, 0u-terminated;
+ *   pre-image verified across all patched words via 32-bit FNV-1a.
+ */
+#define CPAPP_MVP1_PRE_FNV1A 0x5038A75Du
+static const uint32_t g_cpapp_mvp1_runs[] = {
+    0x02057977u, 0x9E22F188u, 0xDB17BF00u,
+    0x0200018Fu, 0x9B23F188u, 0xDB12BF00u,
+    0x02035A4Du, 0xF0B12005u, 0x68F09E03u,
+    0x01058D70u, 0xBF00E008u,
+    0x01000006u, 0xD1040F63u,
+    0x01000067u, 0xBF00E013u,
+    0x0100000Bu, 0x0F63F1B8u,
+    0x0200038Au, 0xF34D1627u, 0x2101B363u,
+    0x02004E27u, 0xF33968C8u, 0x4290B6E7u,
+    0x0200031Cu, 0xF3395594u, 0xF2C0B0B9u,
+    0x02000021u, 0xF3398114u, 0x2804B081u,
+    0x0119063Cu, 0xE011E04Au,
+    0x01000012u, 0xD10C0F63u,
+    0x02098294u, 0x00020202u, 0x00040000u,
+    0x02000004u, 0x00020202u, 0x00040000u,
+    0x02000001u, 0x00020202u, 0x00040000u,
+    0x05016D1Bu, 0x00000012u, 0x00040006u, 0x00000039u, 0x00040000u, 0x00040031u,
+    0x0A000005u, 0x00000012u, 0x00040006u, 0x00000039u, 0x00040000u, 0x00040031u, 0x00000012u, 0x00040006u, 0x00000039u, 0x00040000u, 0x00040031u,
+    0x010000D0u, 0x00000303u,
+    0x0200000Du, 0x00000303u, 0x010B0001u,
+    0x02000005u, 0x00000303u, 0x010B0001u,
+    0x05000145u, 0x00000208u, 0x00000906u, 0x00000000u, 0x00000208u, 0x00000906u,
+    0x05000007u, 0x00000208u, 0x00000906u, 0x00000000u, 0x00000208u, 0x00000906u,
+    0x05000001u, 0x0000020Du, 0x00000B2Cu, 0x00000000u, 0x0000020Du, 0x00000B2Cu,
+    0x050000C7u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u,
+    0x05000007u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u,
+    0x05000001u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u,
+    0x02000171u, 0x00020204u, 0x00010002u,
+    0x0200000Cu, 0x00020204u, 0x00010002u,
+    0x02000005u, 0x00020204u, 0x00010002u,
+    0x0803BF77u, 0x00040000u, 0x0004000Cu, 0x00040C60u, 0x00000008u, 0x00180640u, 0x00040008u, 0x08400002u, 0x00040002u,
+    0x0800000Bu, 0x00040000u, 0x0004000Cu, 0x00040C60u, 0x00000008u, 0x00180640u, 0x00040008u, 0x08400002u, 0x00040002u,
+    0x08000002u, 0x000C0004u, 0x0C600004u, 0x00080004u, 0x06400000u, 0x00080018u, 0x00020004u, 0x00020840u, 0x00000004u,
+    0x0400013Fu, 0x00040018u, 0x00000004u, 0x00000039u, 0x0000001Du,
+    0x0400000Fu, 0x00040018u, 0x00000004u, 0x00000039u, 0x0000001Du,
+    0x04000005u, 0x00180000u, 0x00040004u, 0x00390000u, 0x001D0000u,
+    0x040000BDu, 0x02030008u, 0x0033FFFFu, 0x00E2005Bu, 0x00080218u,
+    0x07000003u, 0x02030008u, 0x0033FFFFu, 0x00E2005Bu, 0x00080218u, 0xFFFF0203u, 0x005B0033u, 0x021800E2u,
+    0x03000088u, 0x0006019Au, 0x002D000Au, 0x07D0000Cu,
+    0x01000001u, 0x04380438u,
+    0x03000004u, 0x00060471u, 0x002D000Au, 0x07D0000Cu,
+    0x06000001u, 0x04380438u, 0x000A0006u, 0x000C002Du, 0x000007D0u, 0x04380000u, 0x00080438u,
+    0x0109760Du, 0x00000001u,
+    0x02000001u, 0x00000001u, 0x00000001u,
+    0u,
 };
+
+/*
+ * Compact byte-packed step-delta streams for cloning s0 (0x00D13EE0) and
+ * s1 (0x00D14A98) C11 descriptors into 3072x2112 Camcore dual-stripe crop
+ * ([64..3143] inside C01 3168x2112 readout, TotH=3200) at 0x00C23EB0/0x00C24A68.
+ * Active EIS (0x2820/0x2880/0x28C0) and APS-C (0x0821/0x0881/0x08C1) are
+ * outside Plan A C01 aliasing (standard/off SteadyShot FF 4K 10-bit target).
+ * Record format: { int16_le delta; uint8_t cnt (0=end); step bytes (off += step*2,
+ * 0xFF escapes to u16_le step) }. Bit-exact with raw u16 delta lists.
+ */
+static const uint8_t g_c01_desc_shared_deltas[] = {
+    0xCCu, 0xFFu, 0x74u, 0x03u, 0x04u, 0x0Eu, 0x04u, 0x0Eu, 0x04u, 0x08u, 0x04u, 0x0Eu, 0x04u, 0x0Eu, 0x04u, 0x08u,
+    0x04u, 0x08u, 0x04u, 0x0Cu, 0x04u, 0x08u, 0x04u, 0x08u, 0x04u, 0x0Au, 0x04u, 0x08u, 0x04u, 0x67u, 0xA6u, 0x08u,
+    0x04u, 0x02u, 0x2Eu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x02u, 0x02u, 0x02u, 0x02u, 0x02u, 0x04u, 0x02u,
+    0x02u, 0x1Fu, 0x19u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x08u, 0x02u, 0x2Au, 0x04u, 0x04u, 0x02u, 0x02u, 0x02u,
+    0x02u, 0x09u, 0x55u, 0x04u, 0x04u, 0x04u, 0x04u, 0x02u, 0x04u, 0x04u, 0x04u, 0x30u, 0x04u, 0x04u, 0x02u, 0x02u,
+    0x02u, 0x13u, 0x08u, 0x05u, 0x04u, 0x04u, 0x02u, 0x02u, 0x0Bu, 0x06u, 0x0Fu, 0xFFu, 0x30u, 0x01u, 0x04u, 0x04u,
+    0x04u, 0x04u, 0x02u, 0x04u, 0x04u, 0x04u, 0x32u, 0x04u, 0x04u, 0x04u, 0x04u, 0x02u, 0x04u, 0x04u, 0x04u, 0x32u,
+    0x04u, 0x04u, 0x04u, 0x04u, 0x02u, 0x02u, 0x02u, 0x04u, 0x04u, 0x40u, 0xFFu, 0x60u, 0xFFu, 0x4Au, 0x02u, 0x08u,
+    0x08u, 0x13u, 0x04u, 0x04u, 0x34u, 0x04u, 0x04u, 0x04u, 0x02u, 0x02u, 0x10u, 0x02u, 0x4Cu, 0x04u, 0x04u, 0x04u,
+    0x04u, 0x02u, 0x04u, 0x04u, 0x04u, 0x02u, 0x19u, 0x02u, 0x06u, 0x04u, 0x04u, 0x05u, 0x04u, 0x04u, 0x02u, 0x02u,
+    0x02u, 0x06u, 0x1Au, 0x04u, 0x04u, 0x02u, 0x02u, 0x06u, 0x24u, 0x04u, 0x04u, 0x04u, 0x08u, 0x1Au, 0x2Cu, 0x04u,
+    0x04u, 0x04u, 0x08u, 0x1Au, 0x9Eu, 0x04u, 0x04u, 0x04u, 0x04u, 0x02u, 0x04u, 0x04u, 0x04u, 0x1Bu, 0x02u, 0x06u,
+    0x04u, 0x04u, 0x07u, 0x04u, 0x04u, 0x04u, 0x04u, 0x02u, 0x04u, 0x04u, 0x04u, 0x1Bu, 0x02u, 0x06u, 0x04u, 0x04u,
+    0x07u, 0x04u, 0x04u, 0x04u, 0x04u, 0x02u, 0x04u, 0x04u, 0x04u, 0x1Bu, 0x02u, 0x06u, 0x04u, 0x04u, 0x80u, 0xFEu,
+    0x49u, 0x02u, 0x04u, 0x04u, 0x06u, 0x04u, 0x04u, 0x04u, 0x06u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x06u,
+    0x04u, 0x04u, 0x04u, 0x06u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x08u, 0x04u, 0x04u,
+    0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x06u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x06u,
+    0x04u, 0x04u, 0x4Du, 0xCAu, 0x0Cu, 0x88u, 0x02u, 0x50u, 0x05u, 0xAEu, 0x24u, 0x19u, 0x02u, 0x26u, 0x04u, 0x02u,
+    0x02u, 0x0Fu, 0x1Eu, 0x25u, 0x04u, 0x02u, 0x02u, 0x0Fu, 0x1Eu, 0x22u, 0xA0u, 0xFFu, 0x22u, 0xD6u, 0x04u, 0x04u,
+    0x04u, 0x04u, 0x04u, 0xD9u, 0x04u, 0x04u, 0x04u, 0x02u, 0x2Eu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x02u,
+    0x02u, 0x02u, 0x02u, 0x02u, 0x04u, 0x05u, 0x37u, 0x04u, 0x04u, 0xFFu, 0x14u, 0x02u, 0x04u, 0x04u, 0x04u, 0x0Du,
+    0x08u, 0x90u, 0xFFu, 0x20u, 0xBDu, 0x04u, 0x04u, 0x06u, 0x04u, 0x04u, 0xFFu, 0xEDu, 0x02u, 0x08u, 0x04u, 0x04u,
+    0x04u, 0x08u, 0x0Au, 0x04u, 0x02u, 0x02u, 0x0Au, 0x15u, 0x10u, 0x05u, 0x04u, 0x04u, 0x04u, 0x08u, 0x0Au, 0x04u,
+    0x02u, 0x02u, 0x0Au, 0x15u, 0x10u, 0x22u, 0xFEu, 0xFFu, 0x10u, 0x09u, 0x08u, 0x0Au, 0x12u, 0x0Cu, 0x12u, 0x08u,
+    0x0Au, 0x0Cu, 0x0Cu, 0x10u, 0x0Cu, 0x0Cu, 0x0Eu, 0x0Cu, 0x69u, 0xE6u, 0xFFu, 0x0Bu, 0xFFu, 0x4Eu, 0x02u, 0x08u,
+    0x08u, 0xFCu, 0x04u, 0xFFu, 0xD4u, 0x01u, 0x04u, 0x4Cu, 0x04u, 0x4Cu, 0x04u, 0xE8u, 0xFFu, 0x04u, 0xFFu, 0x4Cu,
+    0x03u, 0xFFu, 0xD8u, 0x01u, 0x50u, 0x50u, 0xD0u, 0xFFu, 0x0Du, 0x0Bu, 0x12u, 0x12u, 0x0Cu, 0x12u, 0x12u, 0x0Cu,
+    0x0Cu, 0x10u, 0x0Cu, 0x0Cu, 0x0Eu, 0x0Cu, 0xE4u, 0xFFu, 0x0Du, 0xD7u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0xFFu,
+    0x91u, 0x03u, 0x04u, 0x04u, 0x02u, 0x02u, 0x05u, 0x0Au, 0xFCu, 0xFFu, 0x05u, 0x0Du, 0x42u, 0xFFu, 0x4Eu, 0x01u,
+    0x46u, 0x04u, 0x00u, 0x00u, 0x00u,
+};
+static const uint8_t g_c01_desc_s0_deltas[] = {
+    0x40u, 0xFFu, 0x03u, 0xFFu, 0xB4u, 0x03u, 0x5Fu, 0x5Au, 0x04u, 0x00u, 0x02u, 0x0Eu, 0x42u, 0xA0u, 0xFFu, 0x01u,
+    0xFFu, 0x2Bu, 0x02u, 0x00u, 0x00u, 0x00u,
+};
+static const uint8_t g_c01_desc_s1_deltas[] = {
+    0x80u, 0xFEu, 0x34u, 0x00u, 0x04u, 0x04u, 0x0Au, 0x04u, 0x04u, 0x0Au, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Au,
+    0x04u, 0x04u, 0x0Au, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x08u, 0x04u, 0x04u, 0x04u, 0x04u,
+    0x04u, 0x04u, 0x04u, 0x04u, 0x06u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x06u, 0x04u, 0x04u,
+    0x4Du, 0xC9u, 0x01u, 0xFFu, 0x33u, 0x02u, 0x02u, 0x58u, 0x02u, 0xFFu, 0xFFu, 0x0Du, 0xFFu, 0xC3u, 0x01u, 0x04u,
+    0x04u, 0x04u, 0x02u, 0x2Eu, 0x04u, 0x14u, 0x02u, 0x02u, 0x02u, 0x02u, 0x02u, 0xA0u, 0xFFu, 0x09u, 0xD4u, 0x04u,
+    0x04u, 0x04u, 0x04u, 0x04u, 0xECu, 0x01u, 0xFFu, 0xBFu, 0x02u, 0x40u, 0xFFu, 0x07u, 0xFFu, 0xBEu, 0x02u, 0xFFu,
+    0x44u, 0x01u, 0x04u, 0x02u, 0x54u, 0x04u, 0x02u, 0xFCu, 0xFFu, 0x02u, 0x02u, 0x42u, 0x00u, 0x00u, 0x00u,
+};
+static const uint16_t g_c01_desc_fixed_both[] = { 0x1DEu, 65u, 0x004u, 8u, 0x004u, 57u, 0x004u, 8u, 0x004u, 57u, 0x01Au, 57u, 0x008u, 57u, 0x008u, 57u, 0x078u, 118u, 0x010u, 2273u, 0x014u, 32u, 0x002u, 154u, 0x04Au, 2270u, 0x002u, 622u, 0x00Au, 2269u, 0x004u, 142u, 0x004u, 153u, 0x004u, 154u, 0x004u, 2269u, 0x004u, 142u, 0x00Eu, 2269u, 0x022u, 804u, 0x002u, 2403u, 0x00Eu, 804u, 0x230u, 529u, 0x004u, 529u, 0x008u, 6608u, 0x008u, 537u, 0x002u, 4u, 0x3A2u, 0u, 0x002u, 0u, 0x002u, 344u, 0x002u, 211u, 0x002u, 612u, 0x002u, 211u, 0x006u, 67u, 0x006u, 4u, 0x03Au, 0u, 0x004u, 0u, 0u };
+static const uint16_t g_c01_desc_fixed_s0[] = { 0x33Cu, 64u, 0x002u, 1959u, 0x00Cu, 64u, 0x05Au, 1u, 0x004u, 1u, 0x002u, 1u, 0u };
+static const uint16_t g_c01_desc_fixed_s1[] = { 0x33Cu, 1304u, 0x002u, 3143u, 0u };
+
+static void cpapp_clone_u32(uint64_t dst, uint64_t src, uint32_t bytes)
+{
+    for (uint32_t i = 0u; i < bytes; i += 4u) {
+        mmio_w32(dst + i, mmio_r32(src + i));
+    }
+}
+
+static void apply_c01_deltas(uint64_t dst, const uint8_t *p)
+{
+    for (;;) {
+        int16_t d = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+        uint32_t cnt = p[2];
+        p += 3;
+        if (cnt == 0u) {
+            break;
+        }
+        uint32_t off = 0u;
+        while (cnt-- != 0u) {
+            uint32_t step = *p++;
+            if (step == 255u) {
+                step = (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+                p += 2;
+            }
+            off += step * 2u;
+            mmio_w16(dst + off, (uint16_t)((int32_t)mmio_r16(dst + off) + d));
+        }
+    }
+}
+
+static void apply_c01_fixed(uint64_t dst, const uint16_t *p)
+{
+    for (; p[0] != 0u; p += 2) {
+        dst += p[0];
+        mmio_w16(dst, p[1]);
+    }
+}
+
+static void build_c01_desc(uint64_t dst, uint64_t src, const uint8_t *d_priv, const uint16_t *f_priv)
+{
+    cpapp_clone_u32(dst, src, 0xBB8u);
+    apply_c01_deltas(dst, g_c01_desc_shared_deltas);
+    apply_c01_deltas(dst, d_priv);
+    apply_c01_fixed(dst, g_c01_desc_fixed_both);
+    apply_c01_fixed(dst, f_priv);
+}
+
+#define CPAPP_ZAF_SRC_PRE_FNV1A 0xD5ECF7ACu
+
+static void build_c01_rodata_caves(uint64_t cp_va)
+{
+    uint64_t zaf = cp_va + CPAPP_C01_ZAF_RO_CAVE_OFF;
+
+    build_c01_desc(cp_va + CPAPP_C01_DESC_S0_OFF, cp_va + 0x00C0BEE0u,
+                   g_c01_desc_s0_deltas, g_c01_desc_fixed_s0);
+    build_c01_desc(cp_va + CPAPP_C01_DESC_S1_OFF, cp_va + 0x00C0CA98u,
+                   g_c01_desc_s1_deltas, g_c01_desc_fixed_s1);
+
+    /* zaf_c01 @ 0x00C25620 (0x270 B cloned from 0x00D2DD58; high u16s at +70..+78 are 0) */
+    cpapp_clone_u32(zaf, cp_va + CPAPP_ZAF_C01_SRC_OFF, 0x270u);
+    mmio_w32(zaf + 0x70u, 0x00000001u);
+    mmio_w32(zaf + 0x74u, 0x00000100u);
+    mmio_w32(zaf + 0x78u, 0x00000001u);
+    mmio_w32(zaf + 0x80u, 0x00010101u);
+
+    for (uint32_t off = (CPAPP_C01_DESC_S0_OFF & ~63u); off <= CPAPP_C01_RO_CAVE_END_OFF; off += 64u) {
+        dcache_clean_poc(cp_va + off);
+    }
+}
 
 /*
  * Invoked by Mira loader_emmc.bin at 0xFE04F474 right before send_krne_to_cetus.
@@ -244,22 +447,20 @@ static void r5_mira_pre_krne_hook(void *ctx)
     }
 
     if (link_ok) {
-        static const uint64_t cands[2] = { 0x800108000ull, 0x000108000ull };
         for (uint32_t c = 0; c < 2u; c++) {
-            uint64_t pci_addr = outbound_base + cands[c];
+            uint64_t pci_addr = outbound_base + (c == 0u ? 0x800108000ull : 0x000108000ull);
             if (((r5_mira_pcie_map_outbound_fn)(uintptr_t)MIRA_PCIE_MAP_OUTBOUND_VA)(
                     pci_addr, 0x01100000ull) != 0) {
                 continue;
             }
             uint64_t cp_va = ((r5_mira_pcie_xlat_addr_fn)(uintptr_t)MIRA_PCIE_XLAT_ADDR_VA)(pci_addr);
 
-            /* Wait for Cetus Ld Config MEM:2 to finish writing past CP_CAVE_OFF */
+            /* Wait for Cetus Ld Config MEM:2 to finish writing past .rodata & .text caves */
             uint32_t loaded = 0u;
             uint32_t tries = (c == 0u) ? 500000u : 50000u;
             for (uint32_t i = 0; i < tries; i++) {
-                if (mmio_r32(cp_va + 0x9EFA44u) == 0xF44FE003u &&
-                    mmio_r32(cp_va + 0x9EFA4Cu) == 0xF6656102u &&
-                    mmio_r32(cp_va + CP_CAVE_PRE_OFF) == CP_CAVE_PRE_MAGIC) {
+                if (mmio_r32(cp_va + CP_CAVE_PRE_OFF) == CP_CAVE_PRE_MAGIC &&
+                    mmio_r32(cp_va + 0x00FFADC8u) == 0x0000000Bu) {
                     loaded = 1u;
                     break;
                 }
@@ -268,7 +469,6 @@ static void r5_mira_pre_krne_hook(void *ctx)
                 continue;
             }
 
-            uint32_t n = (uint32_t)(sizeof(g_cpapp_mvp1) / sizeof(g_cpapp_mvp1[0]));
             uint32_t n_cave = (uint32_t)(sizeof(g_cpapp_cave) / sizeof(g_cpapp_cave[0]));
             uint32_t all_match = 1u;
             for (uint32_t i = 0; i < n_cave; i++) {
@@ -277,25 +477,33 @@ static void r5_mira_pre_krne_hook(void *ctx)
                     break;
                 }
             }
-            for (uint32_t i = 0; all_match && i < n; i++) {
-                if (mmio_r32(cp_va + g_cpapp_mvp1[i].off) != g_cpapp_mvp1[i].expect) {
+            for (uint32_t off = CPAPP_C01_RO_CAVE_OFF; all_match && off < CPAPP_C01_RO_CAVE_END_OFF; off += 4u) {
+                if (mmio_r32(cp_va + off) != 0u) {
                     all_match = 0u;
                     break;
                 }
             }
+            uint32_t zh = 0x811C9DC5u;
+            for (uint32_t i = 0u; all_match && i < 0x270u; i += 4u) {
+                zh = fnv_fold(zh, mmio_r32(cp_va + CPAPP_ZAF_C01_SRC_OFF + i), 4u);
+            }
+            if (zh != CPAPP_ZAF_SRC_PRE_FNV1A) {
+                all_match = 0u;
+            }
+            if (all_match &&
+                run_patch_table(cp_va, g_cpapp_mvp1_runs, CPAPP_MVP1_PRE_FNV1A, 0u) != 0u) {
+                all_match = 0u;
+            }
             if (all_match) {
+                build_c01_rodata_caves(cp_va);
                 for (uint32_t i = 0; i < n_cave; i++) {
                     uint64_t dst = cp_va + CP_CAVE_OFF + i * 4u;
                     mmio_w32(dst, g_cpapp_cave[i]);
                     dcache_clean_poc(dst);
                 }
-                for (uint32_t i = 0; i < n; i++) {
-                    uint64_t dst = cp_va + g_cpapp_mvp1[i].off;
-                    mmio_w32(dst, g_cpapp_mvp1[i].repl);
-                    dcache_clean_poc(dst);
-                }
+                (void)run_patch_table(cp_va, g_cpapp_mvp1_runs, 0u, 2u);
                 __asm__ volatile("dsb sy" ::: "memory");
-                (void)mmio_r32(cp_va + g_cpapp_mvp1[n - 1u].off);
+                (void)mmio_r32(cp_va + CP_CAVE_OFF);
                 break;
             }
         }
@@ -305,172 +513,131 @@ static void r5_mira_pre_krne_hook(void *ctx)
 }
 
 /*
- * Compact CreateCh table indices (es_idx = cc_idx for HEVC; cc_idx - 2 for AVC;
- * 116 total slots = 75 normal Movie + 41 S&Q 4K 10-bit):
- *   - 30 XAVC HS 4K 10-bit normal (15 4:2:0 + 15 4:2:2, vc0=0) -> 3072x2048
- *   - 30 XAVC HS 4K 10-bit S&Q    (15 4:2:0 + 15 4:2:2, vc0=1088->1024) -> 3072x2048
- *   -  8 XAVC HS 8K 4:2:0 10-bit  (200M/400M, vc0=2176->2048) -> 6144x4096
- *   - 21 XAVC S 4K 4:2:2 10-bit AVC normal (vc0=0, 8-bit untouched) -> 3072x2048
- *   - 27 XAVC S-I 4K normal (16) + XAVC S/S-I 4K 4:2:2 10-bit S&Q (6+5)
- *        (all dual-core AVC, vc0=1072->1024) -> 3072x2048
+ * Compact delta-packed CreateCh table indices (es_idx = cc_idx for HEVC; cc_idx - 2 for AVC;
+ * 207 total slots = 185 4K (8-bit & 10-bit, stype=0x04/0x18/0x0e, fr_cod=0..8) + 22 8K):
+ *   Stream records: { n_slots, flags (b0=is_8k, b1=es_delta==2, b2=has_vc0), first_lo, first_hi, deltas[n_slots-1] }
  */
-static const uint16_t g_avcam_hevc4k_idx[30] = {
-    401u, 404u, 405u, 406u, 407u, 408u, 427u, 428u, 431u, 433u,
-    443u, 444u, 477u, 478u, 479u, 480u, 481u, 510u, 511u, 512u,
-    519u, 520u, 521u, 537u, 554u, 555u, 562u, 563u, 572u, 573u,
+static const uint8_t g_avcam_slot_stream[] = {
+    0x2Du, 0x00u, 0x90u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x13u, 0x01u, 0x03u, 0x01u,
+    0x01u, 0x01u, 0x09u, 0x01u, 0x1Du, 0x01u, 0x03u, 0x01u, 0x01u, 0x01u, 0x01u, 0x1Au, 0x01u, 0x01u, 0x01u, 0x01u,
+    0x01u, 0x04u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x10u, 0x11u, 0x01u, 0x07u, 0x01u, 0x09u, 0x01u, 0x01u, 0x01u,
+    0x06u, 0x01u, 0xB5u, 0x01u, 0x01u, 0x01u, 0x3Au, 0x01u, 0x01u, 0x27u, 0x02u, 0x03u, 0x00u, 0x01u, 0x01u, 0x01u,
+    0x01u, 0x01u, 0x01u, 0x0Fu, 0x02u, 0x02u, 0x09u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x0Du, 0x01u,
+    0x01u, 0x01u, 0x01u, 0x01u, 0x08u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u,
+    0x01u, 0x01u, 0x3Au, 0x36u, 0x04u, 0x99u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x07u, 0x01u, 0x01u,
+    0x01u, 0x01u, 0x03u, 0x01u, 0x05u, 0x01u, 0x09u, 0x01u, 0x01u, 0x01u, 0x02u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u,
+    0x05u, 0x01u, 0x01u, 0x01u, 0x0Cu, 0x01u, 0x06u, 0x01u, 0x01u, 0x1Du, 0x01u, 0x01u, 0x17u, 0x01u, 0x01u, 0x09u,
+    0x07u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x09u, 0x01u, 0x05u, 0x01u, 0x01u, 0x01u, 0x10u, 0x05u, 0xB8u, 0x01u,
+    0x01u, 0x01u, 0x07u, 0x07u, 0x01u, 0x01u, 0x01u, 0x29u, 0x01u, 0x01u, 0x01u, 0x2Fu, 0x01u, 0x01u, 0x01u, 0x2Fu,
+    0x06u, 0x19u, 0x00u, 0x02u, 0x12u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u,
+    0x34u, 0x01u, 0x03u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x04u, 0x01u, 0x01u, 0x01u, 0x01u, 0x05u, 0x01u, 0x03u,
+    0x01u, 0x01u, 0x04u, 0x02u, 0x01u, 0x01u, 0x01u, 0x01u, 0x01u, 0x0Du, 0x01u, 0x03u, 0x01u, 0x01u, 0x01u, 0x01u,
+    0x01u, 0x00u,
 };
 
-static const uint16_t g_avcam_hevc4k_sq_idx[30] = {
-    411u, 412u, 413u, 422u, 423u, 424u, 429u, 430u, 435u, 436u,
-    450u, 451u, 475u, 476u, 482u, 483u, 484u, 513u, 514u, 515u,
-    538u, 539u, 540u, 549u, 560u, 561u, 570u, 571u, 576u, 577u,
+/*
+ * Compact delta-word-offset contiguous-run patch table for av-cam.bin (77 u32 words -> 34 runs):
+ *   { (cnt << 24) | delta_words, repl[0..cnt-1] }, 0u-terminated;
+ *   pre-image verified across all 77 words via 32-bit FNV-1a.
+ */
+#define AVCAM_U32_PRE_FNV1A 0x16C1E390u
+static const uint32_t g_avcam_u32_runs[] = {
+    0x0103F5E7u, 0x52830009u,
+    0x01000001u, 0x54000142u,
+    0x0100000Bu, 0x52820009u,
+    0x01000002u, 0x54000123u,
+    0x05006836u, 0x51400769u, 0x7120013Fu, 0x540000C1u, 0x12003F08u, 0x7140051Fu,
+    0x01000001u, 0x321E03E8u,
+    0x0100000Bu, 0x7130011Fu,
+    0x01000002u, 0x7120013Fu,
+    0x01000001u, 0x528002E8u,
+    0x01014AE6u, 0x7100315Fu,
+    0x01000004u, 0x7102013Fu,
+    0x0100000Au, 0x7130013Fu,
+    0x01000002u, 0x7120013Fu,
+    0x01003AB7u, 0x7100315Fu,
+    0x01000004u, 0x7102013Fu,
+    0x0100000Au, 0x7130013Fu,
+    0x01000002u, 0x7120013Fu,
+    0x0800A74Cu, 0x7940D009u, 0x2A1F03E0u, 0x51200108u, 0x7101C11Fu, 0x54000088u, 0x51300129u, 0x710C013Fu, 0x1A9F87E0u,
+    0x0101D214u, 0x5283000Au,
+    0x02000001u, 0x54000062u, 0x14000018u,
+    0x01000002u, 0x52820009u,
+    0x01000001u, 0x54000263u,
+    0x01008D15u, 0x52830009u,
+    0x01000001u, 0x54000123u,
+    0x01000003u, 0x52820009u,
+    0x01000001u, 0x54000063u,
+    0x0C0008C9u, 0x12003E68u, 0x712002BFu, 0x52818009u, 0x7A490100u, 0x540000C0u, 0x714006BFu, 0x52830009u, 0x7A490100u, 0x54000040u, 0x14000018u, 0x320003E0u, 0x14000039u,
+    0x05000013u, 0x713C011Fu, 0x54000080u, 0x52821C09u, 0x6B0902BFu, 0x540001E1u,
+    0x0100F300u, 0xD503201Fu,
+    0x01036954u, 0x00020000u,
+    0x07000002u, 0x0C000000u, 0x0C000800u, 0x00000800u, 0x0C000000u, 0x00000800u, 0x0C000000u, 0x00000800u,
+    0x0700000Du, 0x0C000000u, 0x0C000800u, 0x00000800u, 0x0C000000u, 0x00000800u, 0x0C000000u, 0x00000800u,
+    0x0300DB80u, 0x00001800u, 0x00001000u, 0x00000004u,
+    0x03000011u, 0x00000C00u, 0x00000800u, 0x00000017u,
+    0u,
 };
 
-static const uint16_t g_avcam_hevc8k_idx[8] = {
-    440u, 441u, 442u, 449u, 500u, 501u, 502u, 503u,
-};
-
-static const uint16_t g_avcam_avc4k_idx[21] = {
-    24u, 26u, 37u, 38u, 39u, 40u, 41u, 42u, 43u, 44u,
-    70u, 71u, 72u, 73u, 74u, 75u, 76u, 77u, 78u, 79u, 141u,
-};
-
-static const uint16_t g_avcam_avcsi_idx[27] = {
-    108u, 109u, 112u, 113u, 114u, 115u, 116u, 117u,
-    121u, 122u, 123u, 124u, 125u, 130u, 131u, 134u,
-    135u, 136u, 140u, 160u, 161u, 164u, 165u, 166u,
-    167u, 168u, 169u,
-};
-
-static const struct cpapp_word_patch g_avcam_u32[70] = {
-    /* convert_ext_isp_clip_size (0x38ADD8): [1] 8K -> 6144x4096, [6] 4K -> 3072x2048 */
-    { 0x38ADECu, 8192u, 6144u }, { 0x38ADF0u, 4320u, 4096u }, { 0x38ADF4u, 0x03u, 0x04u },
-    { 0x38AE3Cu, 2048u, 3072u }, { 0x38AE40u, 1080u, 2048u }, { 0x38AE44u, 0x19u, 0x17u },
-    /* AVC size table 0x353F50[0] (unused DCI 4K -> 3072x2048; [1] 3840x2160 untouched) */
-    { 0x353F74u, 0x00050000u, 0x00020000u },
-    { 0x353F80u, 0x10000000u, 0x0C000000u },
-    { 0x353F84u, 0x10000870u, 0x0C000800u },
-    { 0x353F88u, 0x00000870u, 0x00000800u },
-    { 0x353F8Cu, 0x10000000u, 0x0C000000u },
-    { 0x353F90u, 0x00000870u, 0x00000800u },
-    { 0x353F94u, 0x10000000u, 0x0C000000u },
-    { 0x353F98u, 0x00000870u, 0x00000800u },
-    /* DFS clock tiers #1 (0x16A4B0) & #2 (0x178FE0): 8K>=6144x4096, 4K>=3072x2048 */
-    { 0x16A4B4u, 0x71003D5Fu, 0x7100315Fu }, { 0x16A4C8u, 0x71021D3Fu, 0x7102013Fu },
-    { 0x16A4F4u, 0x713C013Fu, 0x7130013Fu }, { 0x16A500u, 0x7121C13Fu, 0x7120013Fu },
-    { 0x178FE0u, 0x71003D5Fu, 0x7100315Fu }, { 0x178FF4u, 0x71021D3Fu, 0x7102013Fu },
-    { 0x179020u, 0x713C013Fu, 0x7130013Fu }, { 0x17902Cu, 0x7121C13Fu, 0x7120013Fu },
-    /* 4K IMOLA queue doubling (0x1A2D5C): accept 3072<=W<=3840 && 2048<=H<=2160 */
-    { 0x1A2D60u, 0x7121C11Fu, 0x7940D009u }, { 0x1A2D64u, 0x540000C1u, 0x2A1F03E0u },
-    { 0x1A2D68u, 0x7940D008u, 0x51200108u }, { 0x1A2D6Cu, 0x713C011Fu, 0x7101C11Fu },
-    { 0x1A2D70u, 0x54000061u, 0x54000088u }, { 0x1A2D74u, 0x320003E0u, 0x51300129u },
-    { 0x1A2D78u, 0xD65F03C0u, 0x710C013Fu }, { 0x1A2D7Cu, 0x2A1F03E0u, 0x1A9F87E0u },
-    /* SEI stuffing size (0x279A20): keep 9216 (0x2400) instead of zeroing on non-16:9 */
-    { 0x279A20u, 0x2A1F03E0u, 0xD503201Fu },
-    /* dec/sfmc_dec_timing_ext_isp.cpp (0x1178BC): 6144x4096->4 & 3072x2048->0x17 (keeps stock 7680/3840) */
-    { 0x1178BCu, 0x71400B7Fu, 0x51400769u }, /* sub w9, w27, #0x1000 */
-    { 0x1178C0u, 0x540000E1u, 0x7120013Fu }, /* cmp w9, #0x800 (W==6144) */
-    { 0x1178C4u, 0x12003F08u, 0x540000C1u }, /* b.ne 0x1178dc */
-    { 0x1178C8u, 0x52821C09u, 0x12003F08u }, /* and w8, w24, #0xffff */
-    { 0x1178CCu, 0x6B09011Fu, 0x7140051Fu }, /* cmp w8, #0x1000 (H==4096) */
-    { 0x1178D4u, 0x320007E8u, 0x321E03E8u }, /* orr w8, wzr, #4 */
-    { 0x117904u, 0x7140051Fu, 0x7130011Fu }, /* cmp w8, #0xc00 (W==3072) */
-    { 0x117910u, 0x7121C13Fu, 0x7120013Fu }, /* cmp w9, #0x800 (H==2048) */
-    { 0x117918u, 0x528002A8u, 0x528002E8u }, /* mov w8, #0x17 */
-    /* ImolaDecStart (0x2175D0): W >= 6144 && H >= 4096 -> dual-core 8K decode (0xd) */
-    { 0x2175D0u, 0x32170FEAu, 0x5283000Au }, /* mov w10, #0x1800 */
-    { 0x2175D8u, 0x54000060u, 0x54000062u }, /* b.hs 0x2175e4 */
-    { 0x2175DCu, 0x7140093Fu, 0x14000018u }, /* b 0x21763c */
-    { 0x2175E8u, 0x52821C09u, 0x52820009u }, /* mov w9, #0x1000 */
-    { 0x2175F0u, 0x54000261u, 0x54000263u }, /* b.lo 0x21763c */
-    /* sfmc_dec_output_video (0x0FD79C) & imola_dec_state (0x23AA48): W >= 6144 && H >= 4096 -> 8K */
-    { 0x0FD79Cu, 0x32170FE9u, 0x52830009u }, /* mov w9, #0x1800 */
-    { 0x0FD7A4u, 0x54000140u, 0x54000142u }, /* b.hs 0xfd7cc */
-    { 0x0FD7D4u, 0x52821C09u, 0x52820009u }, /* mov w9, #0x1000 */
-    { 0x0FD7E0u, 0x54000121u, 0x54000123u }, /* b.lo 0xfd804 */
-    { 0x23AA48u, 0x32170FE9u, 0x52830009u }, /* mov w9, #0x1800 */
-    { 0x23AA50u, 0x54000121u, 0x54000123u }, /* b.lo 0x23aa74 */
-    { 0x23AA60u, 0x52821C09u, 0x52820009u }, /* mov w9, #0x1000 */
-    { 0x23AA68u, 0x54000061u, 0x54000063u }, /* b.lo 0x23aa74 */
-    /* imola_dec_state::get_aspect_ratio (0x23CD90): 3072x2048 & 6144x4096 -> 1 (3:2); keep 3840/7680 -> 2 */
-    { 0x23CD90u, 0x52821C08u, 0x12003E68u }, /* and w8, w19, #0xffff */
-    { 0x23CD94u, 0x6B0802BFu, 0x712002BFu }, /* cmp w21, #0x800 */
-    { 0x23CD98u, 0x54000601u, 0x52818009u }, /* mov w9, #0xc00 */
-    { 0x23CD9Cu, 0x12003E68u, 0x7A490100u }, /* ccmp w8, w9, #0x0, eq */
-    { 0x23CDA0u, 0x32170FE9u, 0x540000C0u }, /* b.eq 0x23cdb8 */
-    { 0x23CDA4u, 0x321F07EAu, 0x714006BFu }, /* cmp w21, #0x1000 */
-    { 0x23CDA8u, 0x6B09011Fu, 0x52830009u }, /* mov w9, #0x1800 */
-    { 0x23CDACu, 0x321F03E9u, 0x7A490100u }, /* ccmp w8, w9, #0x0, eq */
-    { 0x23CDB0u, 0x1A8A0120u, 0x54000040u }, /* b.eq 0x23cdb8 */
-    { 0x23CDB4u, 0x7140091Fu, 0x14000018u }, /* b 0x23ce14 */
-    { 0x23CDB8u, 0x54000240u, 0x320003E0u }, /* orr w0, wzr, #1 (3:2) */
-    { 0x23CDBCu, 0x14000024u, 0x14000039u }, /* b 0x23cea0 */
-    { 0x23CE0Cu, 0x7140051Fu, 0x713C011Fu }, /* cmp w8, #0xf00 (3840) */
-    { 0x23CE10u, 0x528000A9u, 0x54000080u }, /* b.eq 0x23ce20 */
-    { 0x23CE14u, 0x1A890520u, 0x52821C09u }, /* mov w9, #0x10e0 (4320) */
-    { 0x23CE18u, 0x713C011Fu, 0x6B0902BFu }, /* cmp w21, w9 */
-    { 0x23CE1Cu, 0x54000181u, 0x540001E1u }, /* b.ne 0x23ce58 */
-};
-
-static uint32_t avcam_read_n(uint32_t off, uint32_t n)
-{
-    uint64_t va = AVCAM_DRAM_BASE + (uint64_t)off;
-    if (n == 1u) {
-        return mmio_r8(va);
-    }
-    if (n == 2u) {
-        return mmio_r16(va);
-    }
-    return mmio_r32(va);
-}
-
-static void avcam_write_n(uint32_t off, uint32_t val, uint32_t n)
-{
-    uint64_t va = AVCAM_DRAM_BASE + (uint64_t)off;
-    if (n == 1u) {
-        mmio_w8(va, (uint8_t)val);
-    } else if (n == 2u) {
-        mmio_w16(va, (uint16_t)val);
-    } else {
-        mmio_w32(va, val);
-    }
-}
-
-static int avcam_check_or_write(uint32_t off, uint32_t expect, uint32_t repl,
-                                uint32_t n, uint32_t pass)
+static int avcam_cw16(uint64_t va, uint16_t expect, uint16_t repl, uint32_t pass)
 {
     if (pass == 0u) {
-        return (avcam_read_n(off, n) == expect) ? 0 : -1;
+        return (mmio_r16(va) == expect) ? 0 : -1;
     }
-    avcam_write_n(off, repl, n);
+    mmio_w16(va, repl);
     return 0;
 }
 
-static int apply_avcam_idx_group(const uint16_t *idxs, uint32_t n_slots,
-                                 uint32_t es_delta, uint16_t exp_w, uint16_t exp_h,
-                                 uint16_t new_w, uint16_t new_h, uint32_t sps_off,
-                                 uint16_t exp_vc0, uint16_t new_vc0, uint32_t pass)
+static int avcam_cw32(uint64_t va, uint32_t expect, uint32_t repl, uint32_t pass)
 {
-    uint32_t exp_bw = (uint32_t)exp_w + ((uint32_t)exp_w >> 1);
-    uint32_t new_bw = (uint32_t)new_w + ((uint32_t)new_w >> 1);
-    for (uint32_t i = 0u; i < n_slots; i++) {
-        uint32_t ci = idxs[i];
-        uint32_t cc = AVCAM_CC_BASE + ci * AVCAM_CC_STRIDE;
-        uint32_t es = AVCAM_ES_BASE + (ci - es_delta) * AVCAM_ES_STRIDE;
-        if (avcam_check_or_write(cc + 0x7Eu, exp_w, new_w, 2u, pass) != 0 ||
-            avcam_check_or_write(cc + 0x80u, exp_h, new_h, 2u, pass) != 0 ||
-            avcam_check_or_write(es + 0x04u, exp_w, new_w, 2u, pass) != 0 ||
-            avcam_check_or_write(es + 0x06u, exp_h, new_h, 2u, pass) != 0 ||
-            avcam_check_or_write(es + 0x34u, exp_w, new_w, 4u, pass) != 0 ||
-            avcam_check_or_write(es + 0x38u, exp_h, new_h, 4u, pass) != 0 ||
-            avcam_check_or_write(es + 0x4Cu, exp_bw, new_bw, 4u, pass) != 0 ||
-            avcam_check_or_write(es + sps_off, exp_w, new_w, 2u, pass) != 0 ||
-            avcam_check_or_write(es + sps_off + 2u, exp_h, new_h, 2u, pass) != 0) {
-            return -1;
-        }
-        if (exp_vc0 != 0u &&
-            avcam_check_or_write(es + 0x56u, exp_vc0, new_vc0, 2u, pass) != 0) {
-            return -1;
+    if (pass == 0u) {
+        return (mmio_r32(va) == expect) ? 0 : -1;
+    }
+    mmio_w32(va, repl);
+    return 0;
+}
+
+static int apply_avcam_slot_stream(uint32_t pass)
+{
+    const uint8_t *p = g_avcam_slot_stream;
+    while (*p != 0u) {
+        uint32_t n_slots = p[0];
+        uint32_t flags = p[1];
+        uint32_t is_8k = flags & 1u;
+        uint32_t es_delta = (flags & 2u) ? 2u : 0u;
+        uint32_t sps_off = es_delta ? 0x8Eu : 0x8Au;
+        uint16_t exp_vc0 = (flags & 4u) ? (is_8k ? 2176u : (es_delta ? 1072u : 1088u)) : 0u;
+        uint16_t new_vc0 = (uint16_t)(1024u << is_8k);
+        uint16_t exp_w = (uint16_t)(3840u << is_8k);
+        uint16_t exp_h = (uint16_t)(2160u << is_8k);
+        uint16_t new_w = (uint16_t)(3072u << is_8k);
+        uint16_t new_h = (uint16_t)(2048u << is_8k);
+        uint32_t exp_wh = 0x08700F00u << is_8k;
+        uint32_t new_wh = 0x08000C00u << is_8k;
+        uint32_t exp_bw = 5760u << is_8k;
+        uint32_t new_bw = 4608u << is_8k;
+        uint32_t ci = (uint32_t)p[2] | ((uint32_t)p[3] << 8);
+        p += 4;
+        for (uint32_t i = 0u; i < n_slots; i++) {
+            if (i != 0u) {
+                ci += *p++;
+            }
+            uint64_t cc = AVCAM_DRAM_BASE + AVCAM_CC_BASE + (uint64_t)ci * AVCAM_CC_STRIDE;
+            uint64_t es = AVCAM_DRAM_BASE + AVCAM_ES_BASE + (uint64_t)(ci - es_delta) * AVCAM_ES_STRIDE;
+            if (avcam_cw16(cc + 0x7Eu, exp_w, new_w, pass) != 0 ||
+                avcam_cw16(cc + 0x80u, exp_h, new_h, pass) != 0 ||
+                avcam_cw32(es + 0x04u, exp_wh, new_wh, pass) != 0 ||
+                avcam_cw32(es + 0x34u, exp_w, new_w, pass) != 0 ||
+                avcam_cw32(es + 0x38u, exp_h, new_h, pass) != 0 ||
+                avcam_cw32(es + 0x4Cu, exp_bw, new_bw, pass) != 0 ||
+                avcam_cw16(es + sps_off, exp_w, new_w, pass) != 0 ||
+                avcam_cw16(es + sps_off + 2u, exp_h, new_h, pass) != 0) {
+                return -1;
+            }
+            if (exp_vc0 != 0u &&
+                avcam_cw16(es + 0x56u, exp_vc0, new_vc0, pass) != 0) {
+                return -1;
+            }
         }
     }
     return 0;
@@ -483,27 +650,11 @@ static int apply_avcam_idx_group(const uint16_t *idxs, uint32_t n_slots,
  */
 static int patch_avcam_in_dram(void)
 {
-    uint32_t n_u32 = (uint32_t)(sizeof(g_avcam_u32) / sizeof(g_avcam_u32[0]));
     for (uint32_t pass = 0u; pass < 2u; pass++) {
-        for (uint32_t i = 0u; i < n_u32; i++) {
-            if (pass == 0u) {
-                if (mmio_r32(AVCAM_DRAM_BASE + g_avcam_u32[i].off) != g_avcam_u32[i].expect) {
-                    return -1;
-                }
-            } else {
-                mmio_w32(AVCAM_DRAM_BASE + g_avcam_u32[i].off, g_avcam_u32[i].repl);
-            }
+        if (run_patch_table(AVCAM_DRAM_BASE, g_avcam_u32_runs, AVCAM_U32_PRE_FNV1A, pass) != 0u) {
+            return -1;
         }
-        if (apply_avcam_idx_group(g_avcam_hevc4k_idx, 30u, 0u, 3840u, 2160u,
-                                  3072u, 2048u, 0x8Au, 0u, 0u, pass) != 0 ||
-            apply_avcam_idx_group(g_avcam_hevc4k_sq_idx, 30u, 0u, 3840u, 2160u,
-                                  3072u, 2048u, 0x8Au, 1088u, 1024u, pass) != 0 ||
-            apply_avcam_idx_group(g_avcam_hevc8k_idx, 8u, 0u, 7680u, 4320u,
-                                  6144u, 4096u, 0x8Au, 2176u, 2048u, pass) != 0 ||
-            apply_avcam_idx_group(g_avcam_avc4k_idx, 21u, 2u, 3840u, 2160u,
-                                  3072u, 2048u, 0x8Eu, 0u, 0u, pass) != 0 ||
-            apply_avcam_idx_group(g_avcam_avcsi_idx, 27u, 2u, 3840u, 2160u,
-                                  3072u, 2048u, 0x8Eu, 1072u, 1024u, pass) != 0) {
+        if (apply_avcam_slot_stream(pass) != 0) {
             return -2;
         }
     }
@@ -526,9 +677,19 @@ static const char g_setup_rootfs_tail[] =
     "}\n"
     "busybox mount|grep nfs>/dev/null||do_pivot_root\n";
 
+static __attribute__((noinline)) void copy_zpad(uint64_t dst_va, const uint8_t *src,
+                                                uint32_t len, uint32_t total)
+{
+    volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)dst_va;
+    for (uint32_t i = 0; i < total; i++) {
+        dst[i] = (i < len) ? src[i] : 0u;
+    }
+}
+
 static void patch_initrd_in_dram(void)
 {
-    uint32_t og_len = (uint32_t)(r5_og_patch_end - r5_og_patch_start);
+    const uint8_t *og_src = r5_og_patch_start;
+    uint32_t og_len = (uint32_t)(r5_og_patch_end - og_src);
     uint32_t tail_len = (uint32_t)(sizeof(g_setup_rootfs_tail) - 1u);
     uint32_t sr_len = INITRD_SR_EXEC_OFF + tail_len;
 
@@ -536,40 +697,32 @@ static void patch_initrd_in_dram(void)
         return;
     }
 
+    uint64_t ino_base = INITRD_DRAM_BASE + INITRD_INO126_OFF;
+    uint64_t data_base = INITRD_DRAM_BASE + INITRD_INO126_DATA_OFF;
+    uint64_t sr_data = data_base + (INITRD_INO128_DATA_OFF - INITRD_INO126_DATA_OFF) + INITRD_SR_EXEC_OFF;
+
     /* Strict pre-image verification of ext2 superblock + inodes 126/128 */
     if (mmio_r16(INITRD_DRAM_BASE + INITRD_SB_MAGIC_OFF) != 0xEF53u) {
         return;
     }
-    if (mmio_r32(INITRD_DRAM_BASE + INITRD_INO126_OFF + 0x04u) != 1205u ||
-        mmio_r32(INITRD_DRAM_BASE + INITRD_INO126_OFF + 0x28u) != INITRD_INO126_BLK0_IDX ||
-        mmio_r32(INITRD_DRAM_BASE + INITRD_INO126_OFF + 0x2Cu) != INITRD_INO126_BLK1_IDX ||
-        mmio_r32(INITRD_DRAM_BASE + INITRD_INO128_OFF + 0x04u) != 593u ||
-        mmio_r32(INITRD_DRAM_BASE + INITRD_INO128_OFF + 0x28u) != INITRD_INO128_BLK0_IDX ||
-        mmio_r8(INITRD_DRAM_BASE + INITRD_INO128_DATA_OFF + INITRD_SR_EXEC_OFF) != '\t' ||
-        mmio_r8(INITRD_DRAM_BASE + INITRD_INO128_DATA_OFF + INITRD_SR_EXEC_OFF + 1u) != 'e') {
+    if (mmio_r32(ino_base + 0x04u) != 1205u ||
+        *(volatile uint64_t *)(uintptr_t)(ino_base + 0x28u) !=
+            (((uint64_t)INITRD_INO126_BLK1_IDX << 32) | INITRD_INO126_BLK0_IDX) ||
+        mmio_r32(ino_base + (INITRD_INO128_OFF - INITRD_INO126_OFF) + 0x04u) != 593u ||
+        mmio_r32(ino_base + (INITRD_INO128_OFF - INITRD_INO126_OFF) + 0x28u) != INITRD_INO128_BLK0_IDX ||
+        mmio_r16(sr_data) != 0x6509u) {
         return;
     }
 
     /* Place og_patch ELF into setup_console's original 2 KiB contiguous blocks */
-    volatile uint8_t *og_dst = (volatile uint8_t *)(uintptr_t)(INITRD_DRAM_BASE + INITRD_INO126_DATA_OFF);
-    for (uint32_t i = 0; i < og_len; i++) {
-        og_dst[i] = r5_og_patch_start[i];
-    }
-    for (uint32_t i = og_len; i < 2048u; i++) {
-        og_dst[i] = 0u;
-    }
-    mmio_w16(INITRD_DRAM_BASE + INITRD_INO126_OFF + 0x00u, 0x81EDu); /* 0100755 */
-    mmio_w32(INITRD_DRAM_BASE + INITRD_INO126_OFF + 0x04u, og_len);
+    copy_zpad(data_base, og_src, og_len, 2048u);
+    mmio_w16(ino_base + 0x00u, 0x81EDu); /* 0100755 */
+    mmio_w32(ino_base + 0x04u, og_len);
 
     /* Replace tail of /sbin/initrc/setup_rootfs inside its single 1024-byte block */
-    volatile uint8_t *sr_dst = (volatile uint8_t *)(uintptr_t)(INITRD_DRAM_BASE + INITRD_INO128_DATA_OFF);
-    for (uint32_t i = 0; i < tail_len; i++) {
-        sr_dst[INITRD_SR_EXEC_OFF + i] = (uint8_t)g_setup_rootfs_tail[i];
-    }
-    for (uint32_t i = sr_len; i < 1024u; i++) {
-        sr_dst[i] = 0u;
-    }
-    mmio_w32(INITRD_DRAM_BASE + INITRD_INO128_OFF + 0x04u, sr_len);
+    copy_zpad(sr_data, (const uint8_t *)g_setup_rootfs_tail, tail_len,
+              1024u - INITRD_SR_EXEC_OFF);
+    mmio_w32(ino_base + (INITRD_INO128_OFF - INITRD_INO126_OFF) + 0x04u, sr_len);
     r5_dsb();
 }
 #endif
@@ -592,7 +745,7 @@ static void r5_mira_pre_kernel_hook(void)
     ((r5_mira_cache_clean_all_fn)(uintptr_t)MIRA_CACHE_CLEAN_ALL_VA)();
 }
 
-static int apply_u32_patch(uint64_t va, uint32_t expect, uint32_t replacement,
+static __attribute__((noinline)) int apply_u32_patch(uint64_t va, uint32_t expect, uint32_t replacement,
                            const char *ok_msg, const char *skip_msg)
 {
     uint32_t cur = mmio_r32(va);
@@ -631,9 +784,11 @@ static void jump_to_loader_emmc(uint32_t entry_addr)
 void r5_main(void)
 {
     uint32_t entry_addr = MIRA_LOADER_ENTRY_VA;
+#if R5_CHAINLOAD_CETUS_LOG
     uint32_t init_8f10 = mmio_r32(MIRA_SCU_BOOTPIN_STS);
     uint32_t init_cp_rst = mmio_r32(R5_SCU_CP_RESET);
     uint32_t init_cp_mode = mmio_r32(R5_SCU_CP_BOOTMODE);
+#endif
 
     r5_timer_init();
     r5_led_init();
@@ -645,14 +800,9 @@ void r5_main(void)
         log_hex("init cp_rst", init_cp_rst);
         log_hex("init cp_mode", init_cp_mode);
     }
-#else
-    (void)init_8f10;
-    (void)init_cp_rst;
-    (void)init_cp_mode;
 #endif
 
     uint8_t boot0_key[64];
-    uint8_t zero_key[64];
 
     /* Initialize eMMC0 and select boot0 hardware partition (read-only) */
     int rc = r5_mmc_init();
@@ -670,10 +820,7 @@ void r5_main(void)
         fatal_halt("exbl read failed", (uint32_t)(-rc));
     }
 
-    if (mmio_r8(EXBL_HDR_VA + 0u) != 'E' ||
-        mmio_r8(EXBL_HDR_VA + 1u) != 'X' ||
-        mmio_r8(EXBL_HDR_VA + 2u) != 'B' ||
-        mmio_r8(EXBL_HDR_VA + 3u) != 'L') {
+    if (mmio_r32(EXBL_HDR_VA) != 0x4C425845u) { /* "EXBL" */
         fatal_halt("exbl bad magic", mmio_r32(EXBL_HDR_VA));
     }
 
@@ -708,18 +855,17 @@ void r5_main(void)
         copy_u32_words((uint32_t *)(void *)g_sec_dma, sec_dst, 128u);
         rc = r5_spacc_xts_sector(g_sec_dma, g_sec_dma, start_sec + s, 0);
         if (rc != 0) {
-            r5_memzero_explicit(boot0_key, sizeof(boot0_key));
-            r5_memzero_explicit(g_sec_dma, sizeof(g_sec_dma));
+            memzero_u8(boot0_key, sizeof(boot0_key));
+            memzero_u8(g_sec_dma, sizeof(g_sec_dma));
             fatal_halt("spacc decrypt failed", (uint32_t)(-rc));
         }
         copy_u32_words(sec_dst, (const uint32_t *)(const void *)g_sec_dma, 128u);
     }
 
     /* Scrub temporary key material and reset SPACC context key to zero */
-    r5_memzero_explicit(boot0_key, sizeof(boot0_key));
-    r5_memzero_explicit(zero_key, sizeof(zero_key));
-    r5_spacc_load_key(zero_key);
-    r5_memzero_explicit(g_sec_dma, sizeof(g_sec_dma));
+    memzero_u8(boot0_key, sizeof(boot0_key));
+    r5_spacc_load_key(boot0_key);
+    memzero_u8(g_sec_dma, sizeof(g_sec_dma));
     r5_dsb();
 
     /* Sanity-check decrypted LdrBkup ("BKSB") and AArch64 VBAR_EL1 init */

@@ -82,62 +82,39 @@ static long copy_file(const char *src, const char *dst, long mode)
     }
 }
 
-struct u32_patch {
-    uint32_t off;
-    uint32_t expect;
-    uint32_t repl;
-};
+#define LIBMPR_PRE_FNV1A 0x2119CA4Eu
 
-static const struct u32_patch g_libmpr_patches[] = {
-    /* g_videoParamComb (10-bit 4K -> 3072x2048, 8K -> 6144x4096; VPC[0] 8-bit 4K untouched) */
-    { 0x2D168Cu, 0x08700F00u, 0x08000C00u }, /* VPC[2] XAVC S 4K 4:2:2 10-bit */
-    { 0x2D16BCu, 0x10E01E00u, 0x10001800u }, /* VPC[4] XAVC HS 8K 4:2:0 10-bit */
-    { 0x2D16D4u, 0x08700F00u, 0x08000C00u }, /* VPC[5] XAVC HS 4K 4:2:0 10-bit */
-    { 0x2D1704u, 0x08700F00u, 0x08000C00u }, /* VPC[7] XAVC HS 4K 4:2:2 10-bit */
-    { 0x2D1734u, 0x08700F00u, 0x08000C00u }, /* VPC[9] XAVC S-I 4K 4:2:2 10-bit */
-    /* ConvWriterParam: true-3:2 dimensions for all 10-bit 4K/8K, keeping VPC[0] 8-bit 3840x2160 */
-    { 0x222A34u, 0x52810E06u, 0x52810006u }, /* VPC[2/9] AVC 10-bit 4K H: 2160 -> 2048 */
-    { 0x222A38u, 0x5281E007u, 0x52818007u }, /* VPC[2/9] AVC 10-bit 4K W: 3840 -> 3072 */
-    { 0x222BE8u, 0x52820007u, 0x5281E007u }, /* unused DCI tail W: 4096 -> 3840 for VPC[0] */
-    { 0x222C14u, 0x17FFFF88u, 0x17FFFFF4u }, /* VPC[0] AVC 8-bit 4K -> 0x222BE4 (3840x2160) */
-    { 0x222A64u, 0x52821C06u, 0x52820006u }, /* VPC[4/13] HEVC 8K H: 4320 -> 4096 */
-    { 0x222A68u, 0x5283C007u, 0x52830007u }, /* VPC[4/13] HEVC 8K W: 7680 -> 6144 */
-    { 0x222A80u, 0x52810E06u, 0x52810006u }, /* VPC[5/7] HEVC 4K H: 2160 -> 2048 */
-    { 0x222A84u, 0x5281E007u, 0x52818007u }, /* VPC[5/7] HEVC 4K W: 3840 -> 3072 */
-    /* GetLevelIdc: AVC Long-GOP 4K (both 2048 10b & 2160 8b -> L5.1/5.2) + HEVC 4K/8K */
-    { 0x2225F0u, 0x7121C01Fu, 0x7120001Fu }, /* AVC Long-GOP 4K: cmp w0, #0x800 */
-    { 0x2225F4u, 0x54000420u, 0x54000422u }, /* b.hs 0x222678 (L5.1 24/25/30p, L5.2 50/60p) */
-    { 0x22274Cu, 0x7121C01Fu, 0x7120001Fu }, /* HEVC 4K cmp w0, #0x870 -> #0x800 */
-    { 0x222754u, 0x52821C02u, 0x52820002u }, /* HEVC 8K mov w2, #0x10e0 -> #0x1000 */
-    /* ConvertSizeToResolutionEnum: W >= 6144 && H >= 4096 -> 4 (8K) for 6144x4096 & 7680x4320 */
-    { 0x2222A8u, 0x5283C000u, 0x52830000u }, /* mov w0, #0x1800 */
-    { 0x2222B0u, 0x52821C00u, 0x52820000u }, /* mov w0, #0x1000 */
-    { 0x2222B4u, 0x7A400020u, 0x7A402020u }, /* ccmp w1, w0, #0x0, hs */
-    { 0x2222B8u, 0x1A9F17E0u, 0x1A9F37E0u }, /* cset w0, hs */
-    /* BuildVideoStsd: accept non-16:9 width/height directly in MP4 stsd/tkhd */
-    { 0x223FDCu, 0x52800040u, 0x14000024u }, /* b 0x22406c */
-    /* GetVprfProfile: keep stock 3840/7680/1920 AND accept 3072/6144 for both avc1 & hvc1 */
-    { 0x22562Cu, 0x7140047Fu, 0x7130007Fu }, /* avc1 unused DCI #0x1000 -> #0xc00 (3072) */
-    { 0x225A14u, 0x5283C003u, 0x7130001Fu }, /* hvc1 4:2:2 4K: cmp w0, #0xc00 (keeps 3840 @0x225A0C) */
-    { 0x225A18u, 0x6B03001Fu, 0x540009E0u }, /* hvc1 4:2:2 4K: b.eq 0x225b54 (stock 0x225A1C rejects !=) */
-    { 0x225A20u, 0xB9401420u, 0x7130001Fu }, /* hvc1 4:2:0 3:2: cmp w0, #0xc00 (3072) */
-    { 0x225A24u, 0x529EF401u, 0x54000420u }, /* hvc1 4:2:0 3:2: b.eq 0x225aa8 */
-    { 0x225A28u, 0x72A00061u, 0x52830003u }, /* hvc1 4:2:0 3:2: mov w3, #0x1800 (6144) */
-    { 0x225A2Cu, 0x6B01001Fu, 0x6B03001Fu }, /* hvc1 4:2:0 3:2: cmp w0, w3 */
-    { 0x225A30u, 0x54000CE0u, 0x54000780u }, /* hvc1 4:2:0 3:2: b.eq 0x225b20 */
-    { 0x225A34u, 0x529DE801u, 0x17FFFEE4u }, /* hvc1 4:2:0 3:2: b 0x2255c4 */
-    { 0x225A68u, 0x54FFDAE1u, 0x54FFFDC1u }, /* hvc1 4:2:0 tail: b.ne 0x225a20 (keeps 3840/7680/1920) */
-    /* GetVprfSar: fallback returns 1:1 square pixel SAR (0) instead of error (3) */
-    { 0x225BF8u, 0x52800060u, 0x14000010u }, /* b 0x225c38 */
-    /* XavcsMovieReader: in-camera playback accepts BOTH stock 3840/7680 AND 3072/6144 */
-    { 0x10D054u, 0x7120003Fu, 0x7130003Fu }, /* unused 2K DCI #0x800 -> #0xc00 (3072) */
-    { 0x10D058u, 0x54FFFD61u, 0x540007A0u }, /* b.eq 0x10d14c (4K playback handler) */
-    { 0x10D05Cu, 0x7146407Fu, 0x17FFFFEAu }, /* b 0x10d004 */
-    { 0x10D088u, 0x7140043Fu, 0x14000013u }, /* unused 4K DCI -> 0x10d0d4 */
-    { 0x10D0D4u, 0x529F0A60u, 0x52830000u }, /* mov w0, #0x1800 (6144) */
-    { 0x10D0D8u, 0x72A003A0u, 0x6B00003Fu }, /* cmp w1, w0 */
-    { 0x10D0DCu, 0x6B00007Fu, 0x54FFFE00u }, /* b.eq 0x10d09c (8K playback handler) */
-    { 0x10D0E0u, 0x54000100u, 0x17FFFFECu }, /* b 0x10d090 (stock 7680 check) */
+/*
+ * Compact contiguous-run patch table for /usr/lib/libmpr.so (40 words -> 23 runs):
+ *   { (cnt << 24) | off, repl[0..cnt-1] }, 0u-terminated;
+ *   pre-image verified across all 40 original words via 32-bit FNV-1a before
+ *   modifying any byte. VPC[0] (8-bit 4K) is unified with 10-bit 4K (3072x2048).
+ */
+static const uint32_t g_libmpr_runs[] = {
+    0x0310D054u, 0x7130003Fu, 0x540007A0u, 0x17FFFFEAu, /* XavcsMovieReader 4K */
+    0x0110D088u, 0x14000013u,
+    0x0410D0D4u, 0x52830000u, 0x6B00003Fu, 0x54FFFE00u, 0x17FFFFECu, /* 8K */
+    0x012222A8u, 0x52830000u, /* ConvertSizeToResolutionEnum */
+    0x032222B0u, 0x52820000u, 0x7A402020u, 0x1A9F37E0u,
+    0x022225F0u, 0x7120001Fu, 0x54000422u, /* GetLevelIdc AVC */
+    0x0122274Cu, 0x7120001Fu,              /* GetLevelIdc HEVC 4K */
+    0x01222754u, 0x52820002u,              /* GetLevelIdc HEVC 8K */
+    0x02222A34u, 0x52810006u, 0x52818007u, /* ConvWriterParam VPC[0/2/9] */
+    0x02222A64u, 0x52820006u, 0x52830007u, /* ConvWriterParam VPC[4/13] */
+    0x02222A80u, 0x52810006u, 0x52818007u, /* ConvWriterParam VPC[5/7] */
+    0x01223FDCu, 0x14000024u,              /* BuildVideoStsd */
+    0x0122562Cu, 0x7130007Fu,              /* GetVprfProfile avc1 */
+    0x02225A14u, 0x7130001Fu, 0x540009E0u, /* GetVprfProfile hvc1 */
+    0x06225A20u, 0x7130001Fu, 0x54000420u, 0x52830003u, 0x6B03001Fu, 0x54000780u, 0x17FFFEE4u,
+    0x01225A68u, 0x54FFFDC1u,
+    0x01225BF8u, 0x14000010u,              /* GetVprfSar */
+    0x012D165Cu, 0x08000C00u,              /* VPC[0] XAVC S 4K 4:2:0 8-bit */
+    0x012D168Cu, 0x08000C00u,              /* VPC[2] XAVC S 4K 4:2:2 10-bit */
+    0x012D16BCu, 0x10001800u,              /* VPC[4] XAVC HS 8K 4:2:0 10-bit */
+    0x012D16D4u, 0x08000C00u,              /* VPC[5] XAVC HS 4K 4:2:0 10-bit */
+    0x012D1704u, 0x08000C00u,              /* VPC[7] XAVC HS 4K 4:2:2 10-bit */
+    0x012D1734u, 0x08000C00u,              /* VPC[9] XAVC S-I 4K 4:2:2 10-bit */
+    0u,
 };
 
 __attribute__((section(".text.entry"), noreturn))
@@ -148,15 +125,35 @@ void _start(void)
     if (fd < 0) {
         rc_mp = 1;
     } else {
-        uint32_t n_patches = (uint32_t)(sizeof(g_libmpr_patches) / sizeof(g_libmpr_patches[0]));
-        for (uint32_t i = 0; i < n_patches; i++) {
-            uint32_t cur = 0u;
-            uint32_t repl = g_libmpr_patches[i].repl;
-            if (sc(SYS_pread64, fd, (long)&cur, 4L, (long)g_libmpr_patches[i].off, 0) != 4L ||
-                cur != g_libmpr_patches[i].expect ||
-                sc(SYS_pwrite64, fd, (long)&repl, 4L, (long)g_libmpr_patches[i].off, 0) != 4L) {
+        for (int pass = 0; pass < 2 && rc_mp == 0; pass++) {
+            const uint32_t *p = g_libmpr_runs;
+            uint32_t fnv = 0x811C9DC5u;
+            while (*p != 0u) {
+                uint32_t hdr = *p++;
+                uint32_t cnt = hdr >> 24;
+                uint32_t off = hdr & 0x00FFFFFFu;
+                for (uint32_t i = 0u; i < cnt; i++, off += 4u) {
+                    uint32_t repl = *p++;
+                    if (pass == 0) {
+                        uint32_t cur = 0u;
+                        if (sc(SYS_pread64, fd, (long)&cur, 4L, (long)off, 0) != 4L) {
+                            rc_mp = 2;
+                            break;
+                        }
+                        for (uint32_t b = 0u; b < 4u; b++) {
+                            fnv = (fnv ^ ((cur >> (b * 8u)) & 0xFFu)) * 0x01000193u;
+                        }
+                    } else if (sc(SYS_pwrite64, fd, (long)&repl, 4L, (long)off, 0) != 4L) {
+                        rc_mp = 2;
+                        break;
+                    }
+                }
+                if (rc_mp != 0) {
+                    break;
+                }
+            }
+            if (pass == 0 && fnv != LIBMPR_PRE_FNV1A) {
                 rc_mp = 2;
-                break;
             }
         }
         (void)sc(SYS_close, fd, 0, 0, 0, 0);
@@ -166,9 +163,8 @@ void _start(void)
         }
     }
 
-    char msg[12];
-    msg[0] = '['; msg[1] = 'o'; msg[2] = 'g'; msg[3] = ']'; msg[4] = ' ';
-    msg[5] = 'm'; msg[6] = '='; msg[7] = (char)('0' + rc_mp); msg[8] = '\n';
+    char msg[10] = "[og] m=0\n";
+    msg[7] = (char)('0' + rc_mp);
     fd = sc(SYS_openat, AT_FDCWD, (long)"/dev/kmsg", O_WRONLY, 0, 0);
     if (fd >= 0) {
         (void)sc(SYS_write, fd, (long)msg, 9, 0, 0);

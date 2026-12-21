@@ -74,4 +74,44 @@ void     r5_usb_bulk_stall_in(void);
 void     r5_fastboot_on_command(const uint8_t *cmd, uint32_t len);
 void     r5_fastboot_on_reset(void);
 
+/*
+ * opengate/sfx_stub.S & opengate/sfx_lzma.c (LZMA1 SFX Stage-0 decompressor):
+ *   - r5_sfx_lzma_unpack(const uint8_t *hdr, uint8_t *dst):
+ *       LZMA1 (lc=0, lp=0, pb=0, dict_size=16384) self-extractor invoked by
+ *       sfx_stub.S (_start @ 0xFE020000) with SP=0xFE110000 (USBDMA stack) and
+ *       5228 B probability table (5264 B struct lzma_state) in USBDMA
+ *       (0xFE100000..0xFE10148F), unpacking r5_og_lzma_hdr -> 0xFE028000 (disjoint from SFX & state), followed by
+ *       dc cvau + dsb sy + ic iallu + dsb sy + isb and br 0xFE028000.
+ */
+uint8_t *r5_sfx_lzma_unpack(const uint8_t *hdr, uint8_t *dst);
+
+/*
+ * chainload/main.c (Route A Stage 2 extension ABI):
+ *   - r5_mira_pre_krne_hook(void *ctx):
+ *       Hooked at loader_emmc.bin 0xFE04F474 (PATCH_PREKRNE_BL_VA) right before
+ *       MIRA_SEND_KRNE_VA(ctx). Maps Cetus DRAM (0x8_00108000 / 0x00108000) via
+ *       Mira's PCIe outbound iATU, polls cp_va load-completion sentinels
+ *       (0x858B5C == 0x6842BDF0u, 0x15E5DC == 0xF5B16801u, CP_CAVE_PRE_OFF ==
+ *       CP_CAVE_PRE_MAGIC, 0x00B1DF24 == 0x0FEDA740u, and 0x00CAB6DC == 0x00005000u)
+ *       BEFORE applying any writes, checks cave zero regions and verifies all
+ *       pre-image block-run words via 32-bit FNV-1a (run_patch_table), flushes
+ *       modified lines via dc cvac + dsb sy + readback, and hands off to
+ *       MIRA_SEND_KRNE_VA(ctx).
+ *   - r5_mira_pre_kernel_hook(void) / post-Cetus handoff:
+ *       Hooked at loader_emmc.bin 0xFE04EB00 (PATCH_PREKERN_BL_VA) after Cetus
+ *       KRNE + Ld Config MEM. Patches av-cam.bin (0x401000000) and initrd.img
+ *       (0x408000000) in Mira DRAM with strict FNV-1a / pre-image verification,
+ *       issues dsb sy, and calls MIRA_CACHE_CLEAN_ALL_VA() (dc cisw).
+ *       (Note: r5_mira_post_cetus_hook alias in Milestone specs refers to this
+ *       post-Cetus / pre-Kernel DRAM patching stage before Linux boot.)
+ *   - Cache maintenance contract for external hook modules:
+ *       1. Mira eSRAM/code patches: dc cvau + dsb sy + ic iallu + dsb sy + isb.
+ *       2. Cetus DRAM over PCIe outbound window: dc cvac per modified 64B line
+ *          + dsb sy + MMIO readback of the last modified word.
+ */
+static inline void r5_dcache_clean_poc(uint64_t va)
+{
+    __asm__ volatile("dc cvac, %0" :: "r"(va) : "memory");
+}
+
 #endif /* R5_PAYLOAD_H */
