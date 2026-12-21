@@ -114,6 +114,27 @@ typedef int      (*r5_mira_pcie_map_outbound_fn)(uint64_t pci_addr, uint64_t siz
 #define CPAPP_FN_SYNCYCOUT_SETPIN_VA    0x0013DA18u
 #define CPAPP_FN_VDF_SET_ASPECT_VA      0x001F1D60u
 
+/*
+ * =========================================================================
+ * ROUTE A RED-LINE FORBIDDEN RANGE (DO NOT WRITE): 0x0119E040..0x0119E33F
+ * =========================================================================
+ * Cetus DRAM 0x0119E040..0x0119E33F is NOT scratch RAM: it is the live NVRAM
+ * shadow buffer for Sony BACKUP.BIN subsystem 0xbc (mapping tables at
+ * 0x01102188 / 0x011021A0 / 0x011021B8):
+ *   - 0x00BC0016 -> 0x0119E040 (0x100 B)
+ *   - 0x00BC0017 -> 0x0119E140 (0x100 B)
+ *   - 0x00BC0015 -> 0x0119E240 (0x80  B, factory stock all 0xFF)
+ *   - 0x00BC0018 -> 0x0119E2C0 (0x40  B)
+ *   - 0x00BC001C -> 0x0119E300 (0x40  B, factory stock all 0x00, SLVS-EC err)
+ *
+ * Writes to this range can be flushed to camera flash (nflasha2/BACKUP.BIN)
+ * by BOTH normal power-off (0x0095CCFC -> 0x0095DE80) AND SLVS-EC error
+ * handling (0x00381144 -> 0x0095E046 -> 0x0095DE6A + 0x0095DEB6).
+ *
+ * ALL Route A feature and probe payloads are STRICTLY FORBIDDEN from writing
+ * anywhere in 0x0119E040..0x0119E33F. See docs/INCIDENT_ROUTE_A_BC0015.md.
+ */
+
 /* =========================================================================
  * 4. Mira RTOS av-cam.bin (FW 4.00, AArch64, loaded at DRAM 0x401000000)
  * ========================================================================= */

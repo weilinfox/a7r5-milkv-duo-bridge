@@ -97,6 +97,7 @@ _FLAGS_SYNC := $(shell \
             $(BUILD)/opengate_raw.elf $(BUILD)/opengate_raw.bin \
             $(BUILD)/opengate_raw.lzss $(BUILD)/opengate_lzss_blob.S \
             $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_mvp1.bin \
+            $(BUILD)/opengate_reset_bc0015.elf $(BUILD)/opengate_reset_bc0015.bin \
             $(BUILD)/og_patch.elf $(BUILD)/og_patch.elf.raw $(BUILD)/og_patch_blob.S \
             $(BUILD)/.cflags.stamp; \
     fi; \
@@ -121,13 +122,20 @@ OPENGATE_OBJS  := $(BUILD)/mira_entry.o $(BUILD)/cetus_cl_blob.o \
                   $(BUILD)/soc_basic.o $(BUILD)/cetus_link.o \
                   $(BUILD)/emmc_sdhci.o $(BUILD)/crypto_spacc.o
 
-.PHONY: all chainload opengate clean check-toolchain verify verify-chainload verify-opengate
+RESET_BC0015_OBJS := $(BUILD)/mira_entry.o $(BUILD)/reset_bc0015.o \
+                     $(BUILD)/soc_basic.o $(BUILD)/emmc_sdhci.o \
+                     $(BUILD)/crypto_spacc.o
+
+.PHONY: all chainload opengate reset-bc0015 clean check-toolchain \
+        verify verify-chainload verify-opengate verify-reset-bc0015
 
 all: check-toolchain $(BUILD)/fastboot.bin verify
 
 chainload: check-toolchain $(BUILD)/chainload.bin verify-chainload
 
 opengate: check-toolchain $(BUILD)/opengate_mvp1.bin verify-opengate
+
+reset-bc0015: check-toolchain $(BUILD)/opengate_reset_bc0015.bin verify-reset-bc0015
 
 check-toolchain:
 	@if [ "$(ACTIVE_TC)" = "missing" ]; then \
@@ -358,6 +366,44 @@ verify-opengate: $(BUILD)/opengate_mvp1.elf $(BUILD)/opengate_raw.elf $(BUILD)/c
 		fi; \
 	 done; \
 	 echo "Built $(BUILD)/opengate_mvp1.bin ($$sz B LZSS <= 7200 B Cetus SPI budget, raw=$$rawsz B @0xFE028000, og_patch=$$ogsz B <= 2048 B, 0 FP/NEON insns, entry 0xFE020000, toolchain=$(ACTIVE_TC))"
+
+# Standalone single-purpose 0x00BC0015 / 0x00BC001C recovery payload
+# (strictly isolated from all/chainload/opengate; zero Open Gate / av-cam / initrd patches)
+$(BUILD)/reset_bc0015.o: chainload/reset_bc0015.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/opengate_reset_bc0015.elf: $(RESET_BC0015_OBJS) mira.ld
+	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $(RESET_BC0015_OBJS)
+
+$(BUILD)/opengate_reset_bc0015.bin: $(BUILD)/opengate_reset_bc0015.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
+verify-reset-bc0015: $(BUILD)/opengate_reset_bc0015.elf $(BUILD)/opengate_reset_bc0015.bin
+	@sig=$$(od -An -tx1 -N4 $(BUILD)/opengate_reset_bc0015.elf | tr -d ' \n'); \
+	 mach=$$(od -An -tx1 -j18 -N2 $(BUILD)/opengate_reset_bc0015.elf | tr -d ' \n'); \
+	 entry=$$(od -An -tx1 -j24 -N8 $(BUILD)/opengate_reset_bc0015.elf | tr -d ' \n'); \
+	 sz=$$(wc -c < $(BUILD)/opengate_reset_bc0015.bin | tr -d ' '); \
+	 if [ "$$sig" != "7f454c46" ] || [ "$$mach" != "b700" ] || [ "$$entry" != "000002fe00000000" ]; then \
+		echo "ERROR: Invalid AArch64 ELF header for opengate_reset_bc0015.elf (sig=$$sig mach=$$mach entry=$$entry)"; exit 1; \
+	 fi; \
+	 if [ "$$sz" -le 0 ] || [ "$$sz" -gt 7200 ]; then \
+		echo "ERROR: opengate_reset_bc0015.bin ($$sz bytes) exceeds 7200 B Cetus 3.0s SPI timeout budget"; exit 1; \
+	 fi; \
+	 if [ -z "$(OBJDUMP)" ]; then \
+		echo "ERROR: No objdump found to verify zero FP/ASIMD instructions"; exit 1; \
+	 fi; \
+	 dis_tmp=$$(mktemp); \
+	 if ! $(OBJDUMP) -d $(BUILD)/opengate_reset_bc0015.elf > "$$dis_tmp"; then \
+		rm -f "$$dis_tmp"; echo "ERROR: $(OBJDUMP) -d $(BUILD)/opengate_reset_bc0015.elf failed"; exit 1; \
+	 fi; \
+	 fp_hits=$$(awk '/^[[:space:]]*[0-9a-f]+:/ { sub(/^[[:space:]]*[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, ""); if ($$0 ~ /(^|[[:space:],{\[])([vq][0-9]+|[dsbh][0-9]+[,\]])|^(fmov|movi|ld1|st1|dup|fmla|fadd|fsub|fmul|fdiv)[[:space:]]/) print }' "$$dis_tmp" | wc -l | tr -d ' '); \
+	 rm -f "$$dis_tmp"; \
+	 if [ "$$fp_hits" != "0" ]; then \
+		echo "ERROR: $(BUILD)/opengate_reset_bc0015.elf contains $$fp_hits FP/ASIMD instructions"; exit 1; \
+	 fi; \
+	 echo "Built $(BUILD)/opengate_reset_bc0015.bin ($$sz B uncompressed <= 7200 B Cetus SPI budget, 0 FP/NEON insns, AArch64 entry 0xFE020000, toolchain=$(ACTIVE_TC))"
 
 clean:
 	rm -rf $(BUILD)
