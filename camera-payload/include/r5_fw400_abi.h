@@ -115,6 +115,50 @@ typedef int      (*r5_mira_pcie_map_outbound_fn)(uint64_t pci_addr, uint64_t siz
 #define CPAPP_FN_VDF_SET_ASPECT_VA      0x001F1D60u
 
 /*
+ * SLVS-EC error monitor Backup-flush / ElectrostaticError crash call site
+ * inside 0x00380FAC (cpapp-b.bin .text):
+ *   - VA 0x00381144 (file off 0x00279144): stock `bl 0x0095E046` (0xF77FF1DCu),
+ *     which increments [0x0119E300] and flushes subsystem 0xbc to BACKUP.BIN
+ *     (0x0095DE6A + 0x0095DEB6), followed by ElectrostaticError null-deref crash.
+ *   - Safe-return bypass (0xBF00E014u = `b.n 0x00381170; nop`): skips both the
+ *     0x0095E046 flash write and the crash, returning cleanly via stock 0x00381170.
+ */
+#define CPAPP_SLVSEC_ERR_HOOK_VA        0x00381144u
+#define CPAPP_SLVSEC_ERR_HOOK_OFF       0x00279144u
+#define CPAPP_SLVSEC_ERR_HOOK_ORIG      0xF77FF1DCu /* bl 0x0095E046 */
+#define CPAPP_SLVSEC_ERR_SAFE_VA        0x00381170u /* stock non-crashing return path */
+#define CPAPP_SLVSEC_ERR_SAFE_BRANCH    0xBF00E014u /* b.n 0x00381170; nop */
+
+/*
+ * Word-aligned RegMatrix col=11 (C11 4K 24p/30p idx=23/24) .rodata patch sites
+ * (col=11 occupies byte[3] of each 4-byte word below; all VAs <= 0x01102DC8,
+ * strictly disjoint from 0x0119E040..0x0119E33F Backup shadow):
+ */
+#define CPAPP_REGMAT_C11_R0_VA          0x011024C0u /* row 0, reg 0x0001 readout mode (orig 0x45) */
+#define CPAPP_REGMAT_C11_R0_OFF         0x00FFA4C0u
+#define CPAPP_REGMAT_C11_R2_VA          0x011024F0u /* row 2, reg 0x0005 WINWV_EN/ZAF (orig 0x04) */
+#define CPAPP_REGMAT_C11_R2_OFF         0x00FFA4F0u
+#define CPAPP_REGMAT_C11_R7_VA          0x01102568u /* row 7, reg 0x000E ZAF_WIN0     (orig 0x05) */
+#define CPAPP_REGMAT_C11_R7_OFF         0x00FFA568u
+#define CPAPP_REGMAT_C11_R8_VA          0x01102580u /* row 8, reg 0x0010 ZAF_WIN1     (orig 0x1C) */
+#define CPAPP_REGMAT_C11_R8_OFF         0x00FFA580u
+#define CPAPP_REGMATRIX_COL11_SEL_VA    0x01102DC8u /* modeoff[23] == 11 (0x0B) load sentinel */
+#define CPAPP_REGMATRIX_COL11_SEL_OFF   0x00FFADC8u
+
+_Static_assert((CPAPP_SLVSEC_ERR_HOOK_OFF + CPAPP_LOAD_VA) == CPAPP_SLVSEC_ERR_HOOK_VA,
+               "CPAPP_SLVSEC_ERR_HOOK_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R0_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R0_VA,
+               "CPAPP_REGMAT_C11_R0_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R2_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R2_VA,
+               "CPAPP_REGMAT_C11_R2_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R7_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R7_VA,
+               "CPAPP_REGMAT_C11_R7_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R8_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R8_VA,
+               "CPAPP_REGMAT_C11_R8_OFF mismatch");
+_Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRIX_COL11_SEL_VA,
+               "CPAPP_REGMATRIX_COL11_SEL_OFF mismatch");
+
+/*
  * =========================================================================
  * ROUTE A RED-LINE FORBIDDEN RANGE (DO NOT WRITE): 0x0119E040..0x0119E33F
  * =========================================================================
