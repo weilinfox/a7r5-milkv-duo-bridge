@@ -220,13 +220,22 @@ _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRI
  * 6. Linux Userspace /usr/lib/libmpr.so & appFw.so (FW 4.00, AArch64)
  * ========================================================================= */
 #define LIBMPR_OFF_XAVCS_MOVIE_READER   0x10D054u
+#define LIBMPR_OFF_CONVERT_VPC_TO_LEVEL 0x117388u   /* XavcsMovieWriter::ConvertVPCToLevel */
+#define LIBMPR_OFF_GET_RES_FROM_VCODEC  0x185270u   /* GetResolutionFromVideoCodecType */
+#define LIBMPR_OFF_TRANS_ASPECT_STR     0x187E88u   /* TransAspectRatio2String */
 #define LIBMPR_OFF_CONV_RES_ENUM        0x2222A8u   /* ConvertSizeToResolutionEnum */
 #define LIBMPR_OFF_GET_LEVEL_IDC        0x2225F0u   /* GetLevelIdc */
 #define LIBMPR_OFF_CONV_WRITER_PARAM    0x222A34u   /* ConvWriterParam */
 #define LIBMPR_OFF_BUILD_VIDEO_STSD     0x223FDCu   /* BuildVideoStsd */
 #define LIBMPR_OFF_GET_VPRF_PROFILE     0x22562Cu   /* GetVprfProfile */
 #define LIBMPR_OFF_GET_VPRF_SAR         0x225BF8u   /* GetVprfSar */
+#define LIBMPR_OFF_NRTMETA_MAKE_KEY1    0x2456ACu   /* NrtMeta std::map key builder */
+#define LIBMPR_OFF_NRTMETA_MAP_INIT     0x24E1ACu   /* NrtMeta profile map init */
+#define LIBMPR_OFF_NRTMETA_LOOKUP       0x2503DCu   /* NrtMeta XML profile lookup */
 #define LIBMPR_OFF_VIDEO_PARAM_COMB     0x2D168Cu   /* g_videoParamComb[2/4/5/7/9] */
+#define LIBMPR_OFF_STR_3840             0x2D6380u   /* .rodata "3840" */
+#define LIBMPR_OFF_STR_3840_2160        0x2D6485u   /* .rodata "3840_2160" */
+#define LIBMPR_OFF_STR_16_9             0x2D64B6u   /* .rodata "16:9" */
 
 #define APPFW_OFF_SET_MOVIE_FORMAT_WRP  0x35074BCu  /* packet[18]: 0=10-bit, 1=8-bit */
 #define APPFW_OFF_SET_MOVIE_FORMAT_BLD  0x35651B0u

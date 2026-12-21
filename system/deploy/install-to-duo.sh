@@ -31,6 +31,10 @@ REQUIRE_BINARIES=0
 PAYLOAD_BIN=""
 SKIP_PAYLOAD=0
 BARE_DUO=0
+DEPLOY_MODE="readonly"
+MODE_EXPLICIT=0
+OPENGATE_PAYLOAD_BIN=""
+OPENGATE_REQUESTED=0
 
 usage() {
     cat <<'EOF'
@@ -48,6 +52,9 @@ Options:
   --keep-blink         Do not disable /mnt/system/blink.sh on target
   --payload FILE       Deploy explicit fastboot.bin payload (default: auto-detect camera-payload/build/fastboot.bin)
   --no-payload         Skip deploying fastboot.bin to /mnt/sd/r5-duo/fastboot.bin
+  --mode MODE          Set R5_MODE in /etc/r5-duo.conf: readonly | opengate | bridge (default: readonly)
+  --opengate-payload FILE
+                       Deploy explicit opengate_mvp1.bin payload (auto-detected when --mode opengate)
   --bare-duo           Set ENABLE_MODE_BUTTON="0" in /etc/r5-duo.conf (for bare Milk-V Duo without carrier PCB pull-up)
   --require-binaries   Fail if duo_uart_boot, r5_fastboot_cli, or fastboot.bin are not built yet
   --dry-run            Show planned deployment actions without modifying target
@@ -151,6 +158,10 @@ deploy_local_rootfs() {
         run_cmd cp "$PAYLOAD_BIN" "${ROOTFS_DIR}/mnt/sd/r5-duo/fastboot.bin"
         run_cmd chmod 644 "${ROOTFS_DIR}/mnt/sd/r5-duo/fastboot.bin"
     fi
+    if [ -n "$OPENGATE_PAYLOAD_BIN" ]; then
+        run_cmd cp "$OPENGATE_PAYLOAD_BIN" "${ROOTFS_DIR}/mnt/sd/r5-duo/opengate_mvp1.bin"
+        run_cmd chmod 644 "${ROOTFS_DIR}/mnt/sd/r5-duo/opengate_mvp1.bin"
+    fi
 
     # Optional Python workflow scripts & config template
     if [ -d "${REPO_ROOT}/usb-fastboot/python" ]; then
@@ -173,6 +184,16 @@ deploy_local_rootfs() {
         run_cmd chmod 644 "${ROOTFS_DIR}/etc/r5-duo.conf"
     else
         log_msg "Preserving existing ${ROOTFS_DIR}/etc/r5-duo.conf (use --force-conf to overwrite)"
+    fi
+    if [ "$MODE_EXPLICIT" -eq 1 ] || [ "$DEPLOY_MODE" != "readonly" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            log_msg "[dry-run] would set R5_MODE=\"${DEPLOY_MODE}\" in ${ROOTFS_DIR}/etc/r5-duo.conf (--mode ${DEPLOY_MODE})"
+        else
+            sed "s/^R5_MODE=.*/R5_MODE=\"${DEPLOY_MODE}\"/" "${ROOTFS_DIR}/etc/r5-duo.conf" > "${ROOTFS_DIR}/etc/r5-duo.conf.tmp"
+            mv "${ROOTFS_DIR}/etc/r5-duo.conf.tmp" "${ROOTFS_DIR}/etc/r5-duo.conf"
+            chmod 644 "${ROOTFS_DIR}/etc/r5-duo.conf"
+            log_msg "Configured R5_MODE=\"${DEPLOY_MODE}\" in ${ROOTFS_DIR}/etc/r5-duo.conf (--mode ${DEPLOY_MODE})"
+        fi
     fi
     if [ "$BARE_DUO" -eq 1 ]; then
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -216,6 +237,9 @@ deploy_local_rootfs() {
         if [ -n "$PAYLOAD_BIN" ]; then
             run_cmd cp "$PAYLOAD_BIN" "${BOOT_DIR}/r5-duo/fastboot.bin"
         fi
+        if [ -n "$OPENGATE_PAYLOAD_BIN" ]; then
+            run_cmd cp "$OPENGATE_PAYLOAD_BIN" "${BOOT_DIR}/r5-duo/opengate_mvp1.bin"
+        fi
     fi
 
     log_msg "Local rootfs deployment complete."
@@ -247,12 +271,18 @@ deploy_ssh() {
     else
         remote_cmd="${remote_cmd}; if [ ! -f /etc/r5-duo.conf ]; then cp /etc/r5-duo.conf.example /etc/r5-duo.conf; fi"
     fi
+    if [ "$MODE_EXPLICIT" -eq 1 ] || [ "$DEPLOY_MODE" != "readonly" ]; then
+        remote_cmd="${remote_cmd}; sed 's/^R5_MODE=.*/R5_MODE=\"${DEPLOY_MODE}\"/' /etc/r5-duo.conf > /etc/r5-duo.conf.tmp && mv /etc/r5-duo.conf.tmp /etc/r5-duo.conf"
+    fi
     if [ "$BARE_DUO" -eq 1 ]; then
         remote_cmd="${remote_cmd}; sed 's/^ENABLE_MODE_BUTTON=.*/ENABLE_MODE_BUTTON=\"0\"/' /etc/r5-duo.conf > /etc/r5-duo.conf.tmp && mv /etc/r5-duo.conf.tmp /etc/r5-duo.conf"
     fi
     remote_cmd="${remote_cmd}; if [ -d /boot ] && [ -w /boot ]; then mkdir -p /boot/r5-duo && cp /etc/r5-duo.conf.example /boot/r5-duo/r5-duo.conf.example || true; fi"
     if [ -n "$PAYLOAD_BIN" ]; then
         remote_cmd="${remote_cmd}; if [ -d /boot ] && [ -w /boot ] && [ -f /mnt/sd/r5-duo/fastboot.bin ]; then mkdir -p /boot/r5-duo && cp /mnt/sd/r5-duo/fastboot.bin /boot/r5-duo/fastboot.bin || true; fi"
+    fi
+    if [ -n "$OPENGATE_PAYLOAD_BIN" ]; then
+        remote_cmd="${remote_cmd}; if [ -d /boot ] && [ -w /boot ] && [ -f /mnt/sd/r5-duo/opengate_mvp1.bin ]; then mkdir -p /boot/r5-duo && cp /mnt/sd/r5-duo/opengate_mvp1.bin /boot/r5-duo/opengate_mvp1.bin || true; fi"
     fi
     remote_cmd="${remote_cmd}; chown -R 0:0 /opt/r5-duo /etc/r5-duo.conf /etc/r5-duo.conf.example /etc/init.d/S99z-r5-duo-bridge /mnt/system/auto.sh"
     remote_cmd="${remote_cmd}; chmod 755 /opt/r5-duo/bin/* /etc/init.d/S99z-r5-duo-bridge /mnt/system/auto.sh"
@@ -296,6 +326,10 @@ deploy_ssh() {
         cp "$PAYLOAD_BIN" "${stage_dir}/mnt/sd/r5-duo/fastboot.bin"
         chmod 644 "${stage_dir}/mnt/sd/r5-duo/fastboot.bin"
     fi
+    if [ -n "$OPENGATE_PAYLOAD_BIN" ]; then
+        cp "$OPENGATE_PAYLOAD_BIN" "${stage_dir}/mnt/sd/r5-duo/opengate_mvp1.bin"
+        chmod 644 "${stage_dir}/mnt/sd/r5-duo/opengate_mvp1.bin"
+    fi
 
     if [ -d "${REPO_ROOT}/usb-fastboot/python" ]; then
         for pyf in "${REPO_ROOT}/usb-fastboot/python"/*.py; do
@@ -320,6 +354,9 @@ deploy_ssh() {
     set -- opt/r5-duo etc/r5-duo.conf.example etc/init.d/S99z-r5-duo-bridge mnt/system/auto.sh
     if [ -n "$PAYLOAD_BIN" ]; then
         set -- "$@" mnt/sd/r5-duo/fastboot.bin
+    fi
+    if [ -n "$OPENGATE_PAYLOAD_BIN" ]; then
+        set -- "$@" mnt/sd/r5-duo/opengate_mvp1.bin
     fi
     if COPYFILE_DISABLE=1 tar --format=ustar -C "$stage_dir" -cf "$tar_file" "$@" 2>/dev/null; then
         :
@@ -385,6 +422,26 @@ while [ "$#" -gt 0 ]; do
             PAYLOAD_BIN=""
             SKIP_PAYLOAD=1
             shift
+            ;;
+        --mode)
+            [ "$#" -ge 2 ] || { log_msg "ERROR: --mode requires readonly|opengate|bridge"; exit 2; }
+            case "$2" in
+                readonly|opengate|bridge)
+                    DEPLOY_MODE="$2"
+                    MODE_EXPLICIT=1
+                    ;;
+                *)
+                    log_msg "ERROR: invalid --mode '$2' (expected readonly, opengate, or bridge)"
+                    exit 2
+                    ;;
+            esac
+            shift 2
+            ;;
+        --opengate-payload)
+            [ "$#" -ge 2 ] || { log_msg "ERROR: --opengate-payload requires a file path"; exit 2; }
+            OPENGATE_PAYLOAD_BIN="$2"
+            OPENGATE_REQUESTED=1
+            shift 2
             ;;
         --bare-duo)
             BARE_DUO=1
@@ -470,13 +527,54 @@ if [ "$SKIP_PAYLOAD" -eq 0 ]; then
     fi
 fi
 
+if [ "$DEPLOY_MODE" = "opengate" ] || [ "$OPENGATE_REQUESTED" -eq 1 ]; then
+    if [ -z "$OPENGATE_PAYLOAD_BIN" ]; then
+        OPENGATE_PAYLOAD_BIN="$(find_binary opengate_mvp1.bin \
+            "${REPO_ROOT}/camera-payload/build/opengate_mvp1.bin" \
+            "${REPO_ROOT}/build/opengate_mvp1.bin" || true)"
+    fi
+    if [ -n "$OPENGATE_PAYLOAD_BIN" ]; then
+        if [ ! -s "$OPENGATE_PAYLOAD_BIN" ]; then
+            log_msg "ERROR: opengate_mvp1.bin payload is missing or empty: ${OPENGATE_PAYLOAD_BIN}"
+            exit 1
+        fi
+        og_psz="$(wc -c < "$OPENGATE_PAYLOAD_BIN" | tr -d ' ')"
+        if [ "$og_psz" -gt 65536 ]; then
+            log_msg "ERROR: opengate_mvp1.bin payload (${og_psz} bytes) exceeds 64 KiB camera eSRAM!"
+            exit 1
+        fi
+        if [ "$og_psz" -gt 7200 ]; then
+            log_msg "WARN: opengate_mvp1.bin payload (${og_psz} bytes) exceeds 7200 B Cetus SPI 1st-boot window budget"
+        fi
+        if command -v od >/dev/null 2>&1; then
+            og_magic="$(od -An -tx1 -N4 "$OPENGATE_PAYLOAD_BIN" 2>/dev/null | tr -d ' \t\r\n')"
+            if [ "$og_magic" = "7f454c46" ]; then
+                log_msg "ERROR: --opengate-payload points to an ELF file (${OPENGATE_PAYLOAD_BIN}); pass raw flat binary opengate_mvp1.bin instead!"
+                exit 1
+            fi
+        fi
+        log_msg "Found camera opengate_mvp1.bin payload: ${OPENGATE_PAYLOAD_BIN} (${og_psz} bytes)"
+    else
+        log_msg "WARN: camera-payload/build/opengate_mvp1.bin not built yet (run: make build-opengate)"
+        if [ "$REQUIRE_BINARIES" -eq 1 ]; then
+            exit 1
+        fi
+    fi
+fi
+
 if [ -n "$ROOTFS_DIR" ]; then
     deploy_local_rootfs
 else
     deploy_ssh
 fi
 
-if [ -n "$PAYLOAD_BIN" ]; then
+if [ "$DEPLOY_MODE" = "opengate" ]; then
+    if [ -n "$OPENGATE_PAYLOAD_BIN" ]; then
+        log_msg "Configured R5_MODE=\"opengate\" and deployed opengate_mvp1.bin to /mnt/sd/r5-duo/opengate_mvp1.bin (and /boot/r5-duo/opengate_mvp1.bin if writable). Ensure UNLOCK_CODE is set in /boot/r5-duo/r5-duo.conf."
+    else
+        log_msg "Configured R5_MODE=\"opengate\". NEXT STEP: Build with 'make build-opengate' and copy camera-payload/build/opengate_mvp1.bin to /boot/r5-duo/opengate_mvp1.bin (plus UNLOCK_CODE in /boot/r5-duo/r5-duo.conf)."
+    fi
+elif [ -n "$PAYLOAD_BIN" ]; then
     log_msg "Deployed fastboot.bin to /mnt/sd/r5-duo/fastboot.bin (and /boot/r5-duo/fastboot.bin if writable). Milk-V Duo is ready for standalone standby/backup."
 else
     log_msg "NEXT STEP: Build and deploy camera payload with 'make build-fastboot' then re-run install-to-duo.sh."

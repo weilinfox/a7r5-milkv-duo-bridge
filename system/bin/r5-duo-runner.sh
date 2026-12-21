@@ -11,6 +11,9 @@
 #                        dump of nflasha2 + partition table + BootROM + dual
 #                        SHA-256/SHA-512 manifests -> reboot camera -> LED solid ON.
 #                        NEVER auto-flashes camera eMMC!
+#   opengate           : One-shot offline BootROM RAM injection of opengate_mvp1.bin
+#                        (--no-wait-ready) over Multi UART, then exit cleanly.
+#                        Zero USB Host / Fastboot dependency & zero flash writes.
 #   bridge             : Pinmux setup + stay in uart_boot 1 bridge mode
 #                        (keeps RNDIS SSH unless BRIDGE_ENABLE_USB_HOST=1).
 #   manual             : Pinmux + USB Host setup only, wait idle for SSH or
@@ -64,6 +67,13 @@ BOOT_DATA_DIR="/boot/r5-duo"
 PAYLOAD_PATH="/mnt/sd/r5-duo/fastboot.bin"
 PAYLOAD_SHA256=""
 UNLOCK_CODE=""
+OPENGATE_PAYLOAD_PATH="/mnt/sd/r5-duo/opengate_mvp1.bin"
+OPENGATE_PAYLOAD_SHA256=""
+OPENGATE_WAIT_BUTTON="0"
+OPENGATE_TRANSMIT_START_MS="700"
+OPENGATE_RECORD_GAP_MS="5"
+OPENGATE_READY_TIMEOUT_MS="500"
+OPENGATE_LOG_OUT=""
 BACKUP_ROOT="/mnt/sd/r5-duo/backups"
 LOG_DIR="/mnt/sd/r5-duo/logs"
 FALLBACK_LOG_DIR="/var/log/r5-duo"
@@ -95,7 +105,7 @@ Usage: r5-duo-runner.sh [OPTIONS]
 Options:
   --dry-run                Validate flow and print actions without touching hardware
   --config FILE            Load explicit configuration file
-  --mode MODE              Override mode: readonly | bridge | manual
+  --mode MODE              Override mode: readonly | opengate | bridge | manual
   --backend BACKEND        Override backend: auto | python | c
   --once                   Run a single pass (do not loop in manual mode)
   --daemon                 Run in service/daemon mode (default)
@@ -368,11 +378,11 @@ trap 'exit 129' HUP
 validate_mode() {
     mode="$1"
     case "$mode" in
-        readonly|bridge|manual)
+        readonly|opengate|bridge|manual)
             return 0
             ;;
         *)
-            log_msg "ERROR: Unsupported or unsafe mode '${mode}'. Allowed modes: readonly, bridge, manual (auto-flashing is never allowed)."
+            log_msg "ERROR: Unsupported or unsafe mode '${mode}'. Allowed modes: readonly, opengate, bridge, manual (auto-flashing is never allowed)."
             set_led error
             exit 2
             ;;
@@ -502,35 +512,45 @@ select_backend() {
 }
 
 validate_unlock_code() {
-    [ -n "$UNLOCK_CODE" ] || return 0
+    _vuc_status="${1:-err_payload}"
+    _vuc_require="${2:-0}"
+    if [ -z "$UNLOCK_CODE" ]; then
+        if [ "$_vuc_require" = "1" ]; then
+            log_msg "ERROR: UNLOCK_CODE is empty (required in '${R5_MODE}' mode; set UNLOCK_CODE in /boot/r5-duo/r5-duo.conf or /mnt/sd/r5-duo/r5-duo.conf)"
+            write_last_status "$_vuc_status" "err-payload" "Missing UNLOCK_CODE"
+            set_led err-payload
+            return 1
+        fi
+        return 0
+    fi
     case "$UNLOCK_CODE" in
         0[xX][0-9a-fA-F]*)
             hex_part="${UNLOCK_CODE#??}"
             case "$hex_part" in
                 ''|*[!0-9a-fA-F]*)
                     log_msg "ERROR: Invalid UNLOCK_CODE='${UNLOCK_CODE}' (expected 32-bit hex e.g. 0x12345678 or decimal)"
-                    write_last_status "err_payload" "err-payload" "Invalid UNLOCK_CODE format"
+                    write_last_status "$_vuc_status" "err-payload" "Invalid UNLOCK_CODE format"
                     set_led err-payload
                     return 1
                     ;;
             esac
             if [ "${#hex_part}" -gt 8 ]; then
                 log_msg "ERROR: UNLOCK_CODE='${UNLOCK_CODE}' exceeds 32-bit width"
-                write_last_status "err_payload" "err-payload" "Invalid UNLOCK_CODE width"
+                write_last_status "$_vuc_status" "err-payload" "Invalid UNLOCK_CODE width"
                 set_led err-payload
                 return 1
             fi
             ;;
         *[!0-9]*)
             log_msg "ERROR: Invalid UNLOCK_CODE='${UNLOCK_CODE}' (expected 32-bit hex e.g. 0x12345678 or decimal)"
-            write_last_status "err_payload" "err-payload" "Invalid UNLOCK_CODE format"
+            write_last_status "$_vuc_status" "err-payload" "Invalid UNLOCK_CODE format"
             set_led err-payload
             return 1
             ;;
         *)
             if [ "${#UNLOCK_CODE}" -gt 10 ]; then
                 log_msg "ERROR: UNLOCK_CODE='${UNLOCK_CODE}' exceeds 32-bit range"
-                write_last_status "err_payload" "err-payload" "Invalid UNLOCK_CODE range"
+                write_last_status "$_vuc_status" "err-payload" "Invalid UNLOCK_CODE range"
                 set_led err-payload
                 return 1
             fi
@@ -1373,6 +1393,196 @@ run_readonly_mode() {
     return 0
 }
 
+run_opengate_mode() {
+    log_msg "=== Starting SAFE PURE-RAM OPEN GATE AUTO-INJECTION mode (one-shot, zero flash writes) ==="
+
+    opengate_marker="${RUN_DIR}/opengate.done"
+    if [ "$DRY_RUN" -eq 0 ] && [ "$ONCE_MODE" -eq 0 ] && [ -f "$opengate_marker" ]; then
+        log_msg "One-shot guard: ${opengate_marker} already present for this Duo boot; skipping unattended re-injection."
+        return 0
+    fi
+
+    if [ -z "$UNLOCK_CODE" ] && [ -n "${R5_UNLOCK_CODE:-}" ]; then
+        UNLOCK_CODE="$R5_UNLOCK_CODE"
+    fi
+    if ! validate_unlock_code "err_config" 1; then
+        return 1
+    fi
+
+    case "$OPENGATE_WAIT_BUTTON" in
+        0|1) ;;
+        *)
+            log_msg "ERROR: Invalid OPENGATE_WAIT_BUTTON='${OPENGATE_WAIT_BUTTON}' (expected 0 or 1)"
+            write_last_status "err_config" "err-payload" "Invalid OPENGATE_WAIT_BUTTON"
+            set_led err-payload
+            return 1
+            ;;
+    esac
+    for _tpair in \
+        "OPENGATE_TRANSMIT_START_MS:${OPENGATE_TRANSMIT_START_MS}" \
+        "OPENGATE_RECORD_GAP_MS:${OPENGATE_RECORD_GAP_MS}" \
+        "OPENGATE_READY_TIMEOUT_MS:${OPENGATE_READY_TIMEOUT_MS}"; do
+        _tk="${_tpair%%:*}"
+        _tv="${_tpair#*:}"
+        case "$_tv" in
+            ''|*[!0-9]*)
+                log_msg "ERROR: Invalid ${_tk}='${_tv}' (expected non-negative integer ms)"
+                write_last_status "err_config" "err-payload" "Invalid ${_tk}"
+                set_led err-payload
+                return 1
+                ;;
+        esac
+    done
+
+    if [ -n "$OPENGATE_PAYLOAD_SHA256" ]; then
+        OPENGATE_PAYLOAD_SHA256="$(printf '%s' "$OPENGATE_PAYLOAD_SHA256" | tr 'A-F' 'a-f')"
+        case "$OPENGATE_PAYLOAD_SHA256" in
+            *[!0-9a-f]*)
+                log_msg "ERROR: Invalid OPENGATE_PAYLOAD_SHA256='${OPENGATE_PAYLOAD_SHA256}' (must be 64 hex chars)"
+                write_last_status "err_payload" "err-payload" "Invalid OPENGATE_PAYLOAD_SHA256 format"
+                set_led err-payload
+                return 1
+                ;;
+        esac
+        if [ "${#OPENGATE_PAYLOAD_SHA256}" -ne 64 ]; then
+            log_msg "ERROR: Invalid OPENGATE_PAYLOAD_SHA256 length (${#OPENGATE_PAYLOAD_SHA256}, expected 64 hex chars)"
+            write_last_status "err_payload" "err-payload" "Invalid OPENGATE_PAYLOAD_SHA256 length"
+            set_led err-payload
+            return 1
+        fi
+    fi
+
+    # Automatically fall back to FAT32 /boot/r5-duo/opengate_mvp1.bin if primary path is absent
+    if [ ! -s "$OPENGATE_PAYLOAD_PATH" ] && [ -s "${BOOT_DATA_DIR}/opengate_mvp1.bin" ]; then
+        OPENGATE_PAYLOAD_PATH="${BOOT_DATA_DIR}/opengate_mvp1.bin"
+        log_msg "Using Open Gate payload from FAT32 boot partition: ${OPENGATE_PAYLOAD_PATH}"
+    fi
+
+    if [ -f "$OPENGATE_PAYLOAD_PATH" ] && [ ! -s "$OPENGATE_PAYLOAD_PATH" ]; then
+        log_msg "ERROR: Open Gate payload is empty (0 bytes): ${OPENGATE_PAYLOAD_PATH}"
+        write_last_status "err_payload" "err-payload" "Empty opengate_mvp1.bin"
+        set_led err-payload
+        return 1
+    fi
+
+    if [ -s "$OPENGATE_PAYLOAD_PATH" ]; then
+        psize="$(wc -c < "$OPENGATE_PAYLOAD_PATH" 2>/dev/null | tr -d ' ')"
+        log_msg "Found Open Gate payload: ${OPENGATE_PAYLOAD_PATH} (${psize} bytes)"
+        if [ -n "$OPENGATE_PAYLOAD_SHA256" ]; then
+            actual_sha=""
+            if command -v sha256sum >/dev/null 2>&1; then
+                actual_sha="$(sha256sum "$OPENGATE_PAYLOAD_PATH" | awk '{print $1}' | tr 'A-F' 'a-f')"
+            elif command -v shasum >/dev/null 2>&1; then
+                actual_sha="$(shasum -a 256 "$OPENGATE_PAYLOAD_PATH" | awk '{print $1}' | tr 'A-F' 'a-f')"
+            elif command -v openssl >/dev/null 2>&1; then
+                actual_sha="$(openssl dgst -sha256 "$OPENGATE_PAYLOAD_PATH" | awk '{print $NF}' | tr 'A-F' 'a-f')"
+            fi
+            if [ -z "$actual_sha" ] || [ "$actual_sha" != "$OPENGATE_PAYLOAD_SHA256" ]; then
+                log_msg "ERROR: opengate_mvp1.bin SHA-256 mismatch (expected=${OPENGATE_PAYLOAD_SHA256}, actual=${actual_sha})"
+                write_last_status "err_payload" "err-payload" "opengate_mvp1.bin SHA-256 mismatch"
+                set_led err-payload
+                return 1
+            fi
+            log_msg "Verified Open Gate payload SHA-256: ${actual_sha}"
+        fi
+    elif [ "$DRY_RUN" -eq 1 ]; then
+        log_msg "[dry-run] payload '${OPENGATE_PAYLOAD_PATH}' (and '${BOOT_DATA_DIR}/opengate_mvp1.bin') not present on host (on Milk-V Duo, missing payload sets LED 'err-payload' 3-blink and aborts)"
+    else
+        log_msg "ERROR: Missing Open Gate payload: ${OPENGATE_PAYLOAD_PATH} (also checked ${BOOT_DATA_DIR}/opengate_mvp1.bin)"
+        write_last_status "err_payload" "err-payload" "Missing opengate_mvp1.bin"
+        set_led err-payload
+        return 1
+    fi
+
+    og_log_out="$OPENGATE_LOG_OUT"
+    if [ -z "$og_log_out" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            og_log_out="${LOG_DIR}/opengate-last.log"
+        elif mkdir -p "$LOG_DIR" 2>/dev/null && [ -w "$LOG_DIR" ]; then
+            og_log_out="${LOG_DIR}/opengate-last.log"
+        elif mkdir -p "$FALLBACK_LOG_DIR" 2>/dev/null && [ -w "$FALLBACK_LOG_DIR" ]; then
+            og_log_out="${FALLBACK_LOG_DIR}/opengate-last.log"
+        else
+            og_log_out="/tmp/r5-duo-opengate-last.log"
+        fi
+    elif [ "$DRY_RUN" -eq 0 ]; then
+        mkdir -p "$(dirname "$og_log_out")" 2>/dev/null || true
+    fi
+
+    set -- inject \
+        --no-wait-ready \
+        --uart "$UART_DEV" \
+        --reset-gpio "$RESET_GPIO" \
+        --multi-en-gpio "$MULTI_EN_GPIO" \
+        --transmit-start-ms "$OPENGATE_TRANSMIT_START_MS" \
+        --record-gap-ms "$OPENGATE_RECORD_GAP_MS" \
+        --ready-timeout-ms "$OPENGATE_READY_TIMEOUT_MS" \
+        --log-out "$og_log_out" \
+        --payload "$OPENGATE_PAYLOAD_PATH" \
+        --unlock-code "$UNLOCK_CODE"
+    if [ -n "$OPENGATE_PAYLOAD_SHA256" ]; then
+        set -- "$@" --expected-sha256 "$OPENGATE_PAYLOAD_SHA256"
+    fi
+    if [ "$OPENGATE_WAIT_BUTTON" = "1" ]; then
+        set -- "$@" --wait-button --button-gpio "$MODE_BUTTON_GPIO"
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log_msg "[dry-run] one-shot guard marker: ${opengate_marker}"
+        if [ "$OPENGATE_WAIT_BUTTON" != "1" ]; then
+            set_multi_en 1
+        else
+            log_msg "[dry-run] OPENGATE_WAIT_BUTTON=1: keeping MULTI_EN=0 (Hi-Z isolated) until duo_uart_boot --wait-button triggers"
+        fi
+        log_msg "[dry-run] opengate: ${DUO_UART_BOOT_BIN} $* ${DUO_UART_BOOT_EXTRA_ARGS}"
+        set_multi_en 0
+        log_msg "[dry-run] opengate: on rc=0 would write status 'opengate_ok' and set LED 'on'"
+        return 0
+    fi
+
+    if [ ! -x "$DUO_UART_BOOT_BIN" ] || [ ! -c "$UART_DEV" ]; then
+        log_msg "ERROR: Missing duo_uart_boot or UART device (uart_boot=${DUO_UART_BOOT_BIN}, uart=${UART_DEV})"
+        write_last_status "err_io" "err-io" "Missing duo_uart_boot or UART device"
+        set_led err-io
+        return 1
+    fi
+
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    printf '%s\n' "$(timestamp_utc)" > "$opengate_marker" 2>/dev/null || true
+
+    if [ "$OPENGATE_WAIT_BUTTON" = "1" ]; then
+        set_led slow
+        log_msg "Waiting for GP7 trigger button (GPIO ${MODE_BUTTON_GPIO}) with MULTI_EN=0 (Hi-Z isolated) before one-shot Open Gate injection..."
+    else
+        set_led fast
+        set_multi_en 1
+    fi
+
+    inj_rc=0
+    # shellcheck disable=SC2086
+    "$DUO_UART_BOOT_BIN" "$@" $DUO_UART_BOOT_EXTRA_ARGS || inj_rc=$?
+    set_multi_en 0
+
+    if [ -r "$og_log_out" ] && [ -n "$LOG_FILE" ]; then
+        cat "$og_log_out" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+
+    if [ "$inj_rc" -eq 0 ]; then
+        set_led on
+        write_last_status "opengate_ok" "on" "Open Gate RAM payload injected (${OPENGATE_PAYLOAD_PATH})"
+        log_msg "=== Open Gate one-shot injection SUCCEEDED (rc=0, LED=on, GP8=0 isolated) ==="
+        return 0
+    elif [ "$inj_rc" -eq 3 ]; then
+        write_last_status "err_payload" "err-payload" "Open Gate payload rejected by duo_uart_boot (rc=3)"
+        set_led err-payload
+        return 1
+    else
+        write_last_status "err_io" "err-io" "Open Gate UART injection failed (rc=${inj_rc})"
+        set_led err-io
+        return 1
+    fi
+}
+
 run_bridge_mode() {
     log_msg "=== Starting UART BRIDGE mode (uart_boot 1) ==="
     usb_bin="$(find_helper duo-usb-host.sh)"
@@ -1502,7 +1712,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --mode)
             if [ "$#" -lt 2 ]; then
-                printf '[r5-duo-runner] ERROR: --mode requires readonly|bridge|manual\n' >&2
+                printf '[r5-duo-runner] ERROR: --mode requires readonly|opengate|bridge|manual\n' >&2
                 exit 2
             fi
             MODE_OVERRIDE="$2"
@@ -1567,6 +1777,9 @@ log_msg "Effective mode: ${effective_mode}"
 case "$effective_mode" in
     readonly)
         run_readonly_mode
+        ;;
+    opengate)
+        run_opengate_mode
         ;;
     bridge)
         run_bridge_mode

@@ -640,103 +640,128 @@ static int load_payload_file(const char *path, uint8_t **out_buf, size_t *out_le
  * Subcommand 1: `inject` (Standalone Milk-V Duo Offline BootROM Injection)
  * ============================================================================ */
 
-static int cmd_inject(int argc, char **argv)
+typedef struct {
+    const char *uart_dev;
+    int         reset_gpio;
+    int         multi_en_gpio;
+    const char *payload_path;
+    const char *expected_sha256;
+    const char *log_out_path;
+    const char *backend_str;
+    bool        carrier_before_reset;
+    bool        fallback_linux;
+    bool        wait_button;
+    bool        no_wait_ready;
+    bool        has_entry_addr;
+    bool        has_unlock_code;
+    int         button_gpio;
+    uint32_t    reset_ms;
+    uint32_t    transmit_start_ms;
+    uint32_t    record_gap_ms;
+    uint32_t    ready_timeout_ms;
+    uint32_t    load_addr;
+    uint32_t    entry_addr;
+    uint32_t    unlock_code;
+    uint32_t    brom_baud;
+} inject_opts_t;
+
+static void inject_opts_init(inject_opts_t *opts)
 {
-    const char *uart_dev = DUO_DEFAULT_UART_DEV;
-    int reset_gpio = DUO_DEFAULT_RESET_GPIO;
-    int multi_en_gpio = DUO_DEFAULT_MULTI_EN_GPIO;
-    const char *payload_path = NULL;
-    const char *expected_sha256 = NULL;
-    const char *log_out_path = NULL;
-    const char *backend_str = "linux";
-    bool carrier_before_reset = false;
-    bool fallback_linux = false;
-    bool wait_button = false;
-    bool has_entry_addr = false;
-    bool has_unlock_code = false;
-    int button_gpio = DUO_DEFAULT_BUTTON_GPIO;
-    uint32_t reset_ms = BROM_DEFAULT_RESET_MS;
-    uint32_t transmit_start_ms = BROM_DEFAULT_TRANSMIT_START_MS;
-    uint32_t record_gap_ms = BROM_DEFAULT_RECORD_GAP_MS;
-    uint32_t ready_timeout_ms = BROM_DEFAULT_READY_TIMEOUT_MS;
-    uint32_t load_addr = BROM_DEFAULT_ESRAM_LOAD_ADDR;
-    uint32_t entry_addr = BROM_DEFAULT_ESRAM_LOAD_ADDR;
-    uint32_t unlock_code = 0U;
-    uint32_t brom_baud = BROM_BAUD_RATE;
+    memset(opts, 0, sizeof(*opts));
+    opts->uart_dev = DUO_DEFAULT_UART_DEV;
+    opts->reset_gpio = DUO_DEFAULT_RESET_GPIO;
+    opts->multi_en_gpio = DUO_DEFAULT_MULTI_EN_GPIO;
+    opts->backend_str = "linux";
+    opts->button_gpio = DUO_DEFAULT_BUTTON_GPIO;
+    opts->reset_ms = BROM_DEFAULT_RESET_MS;
+    opts->transmit_start_ms = BROM_DEFAULT_TRANSMIT_START_MS;
+    opts->record_gap_ms = BROM_DEFAULT_RECORD_GAP_MS;
+    opts->ready_timeout_ms = BROM_DEFAULT_READY_TIMEOUT_MS;
+    opts->load_addr = BROM_DEFAULT_ESRAM_LOAD_ADDR;
+    opts->entry_addr = BROM_DEFAULT_ESRAM_LOAD_ADDR;
+    opts->brom_baud = BROM_BAUD_RATE;
+}
+
+static int parse_inject_args(int argc, char **argv, inject_opts_t *opts)
+{
+    inject_opts_init(opts);
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--uart") == 0 && i + 1 < argc) {
-            uart_dev = argv[++i];
+            opts->uart_dev = argv[++i];
         } else if (strcmp(argv[i], "--reset-gpio") == 0 && i + 1 < argc) {
-            if (parse_int_strict(argv[++i], &reset_gpio) < 0) {
+            if (parse_int_strict(argv[++i], &opts->reset_gpio) < 0) {
                 fprintf(stderr, "error: invalid --reset-gpio '%s'\n", argv[i]);
                 return 2;
             }
         } else if (strcmp(argv[i], "--multi-en-gpio") == 0 && i + 1 < argc) {
-            if (parse_int_strict(argv[++i], &multi_en_gpio) < 0) {
+            if (parse_int_strict(argv[++i], &opts->multi_en_gpio) < 0) {
                 fprintf(stderr, "error: invalid --multi-en-gpio '%s'\n", argv[i]);
                 return 2;
             }
         } else if (strcmp(argv[i], "--no-multi-en") == 0) {
-            multi_en_gpio = -1;
+            opts->multi_en_gpio = -1;
         } else if (strcmp(argv[i], "--payload") == 0 && i + 1 < argc) {
-            payload_path = argv[++i];
+            opts->payload_path = argv[++i];
         } else if (strcmp(argv[i], "--expected-sha256") == 0 && i + 1 < argc) {
-            expected_sha256 = argv[++i];
+            opts->expected_sha256 = argv[++i];
         } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
-            backend_str = argv[++i];
+            opts->backend_str = argv[++i];
         } else if (strcmp(argv[i], "--carrier-before-reset") == 0) {
-            carrier_before_reset = true;
+            opts->carrier_before_reset = true;
         } else if (strcmp(argv[i], "--log-out") == 0 && i + 1 < argc) {
-            log_out_path = argv[++i];
+            opts->log_out_path = argv[++i];
         } else if (strcmp(argv[i], "--fallback-linux") == 0) {
-            fallback_linux = true;
+            opts->fallback_linux = true;
         } else if (strcmp(argv[i], "--wait-button") == 0) {
-            wait_button = true;
+            opts->wait_button = true;
+        } else if (strcmp(argv[i], "--no-wait-ready") == 0) {
+            opts->no_wait_ready = true;
         } else if (strcmp(argv[i], "--button-gpio") == 0 && i + 1 < argc) {
-            if (parse_int_strict(argv[++i], &button_gpio) < 0) {
+            if (parse_int_strict(argv[++i], &opts->button_gpio) < 0) {
                 fprintf(stderr, "error: invalid --button-gpio '%s'\n", argv[i]);
                 return 2;
             }
         } else if (strcmp(argv[i], "--reset-ms") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &reset_ms) < 0) {
+            if (parse_u32_strict(argv[++i], &opts->reset_ms) < 0) {
                 fprintf(stderr, "error: invalid --reset-ms '%s'\n", argv[i]);
                 return 2;
             }
         } else if (strcmp(argv[i], "--transmit-start-ms") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &transmit_start_ms) < 0) {
+            if (parse_u32_strict(argv[++i], &opts->transmit_start_ms) < 0) {
                 fprintf(stderr, "error: invalid --transmit-start-ms '%s'\n", argv[i]);
                 return 2;
             }
         } else if (strcmp(argv[i], "--record-gap-ms") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &record_gap_ms) < 0) {
+            if (parse_u32_strict(argv[++i], &opts->record_gap_ms) < 0) {
                 fprintf(stderr, "error: invalid --record-gap-ms '%s'\n", argv[i]);
                 return 2;
             }
         } else if (strcmp(argv[i], "--ready-timeout-ms") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &ready_timeout_ms) < 0) {
+            if (parse_u32_strict(argv[++i], &opts->ready_timeout_ms) < 0) {
                 fprintf(stderr, "error: invalid --ready-timeout-ms '%s'\n", argv[i]);
                 return 2;
             }
         } else if (strcmp(argv[i], "--load-addr") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &load_addr) < 0) {
+            if (parse_u32_strict(argv[++i], &opts->load_addr) < 0) {
                 fprintf(stderr, "error: invalid --load-addr '%s'\n", argv[i]);
                 return 2;
             }
         } else if (strcmp(argv[i], "--entry-addr") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &entry_addr) < 0) {
+            if (parse_u32_strict(argv[++i], &opts->entry_addr) < 0) {
                 fprintf(stderr, "error: invalid --entry-addr '%s'\n", argv[i]);
                 return 2;
             }
-            has_entry_addr = true;
+            opts->has_entry_addr = true;
         } else if (strcmp(argv[i], "--unlock-code") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &unlock_code) < 0) {
+            if (parse_u32_strict(argv[++i], &opts->unlock_code) < 0) {
                 fprintf(stderr, "error: invalid --unlock-code '%s'\n", argv[i]);
                 return 2;
             }
-            has_unlock_code = true;
+            opts->has_unlock_code = true;
         } else if (strcmp(argv[i], "--brom-baud") == 0 && i + 1 < argc) {
-            if (parse_u32_strict(argv[++i], &brom_baud) < 0 || brom_baud < 9600U || brom_baud > 230400U) {
+            if (parse_u32_strict(argv[++i], &opts->brom_baud) < 0 ||
+                opts->brom_baud < 9600U || opts->brom_baud > 230400U) {
                 fprintf(stderr, "error: invalid --brom-baud '%s'\n", argv[i]);
                 return 2;
             }
@@ -746,9 +771,114 @@ static int cmd_inject(int argc, char **argv)
         }
     }
 
-    if (!has_entry_addr) {
-        entry_addr = load_addr;
+    if (!opts->has_entry_addr) {
+        opts->entry_addr = opts->load_addr;
     }
+    return 0;
+}
+
+static int run_uart_ready_wait(duo_hw_ctx_t *hw,
+                               FILE *out_fp,
+                               FILE *log_fp,
+                               uint32_t ready_timeout_ms,
+                               bool no_wait_ready)
+{
+    uint64_t deadline = monotonic_ms() + (uint64_t)ready_timeout_ms;
+    char ring[256];
+    size_t ring_len = 0;
+    bool ready_seen = false;
+
+    while (!g_stop) {
+        uint64_t now = monotonic_ms();
+        if (now >= deadline) {
+            break;
+        }
+        uint64_t rem = deadline - now;
+        int poll_ms = (rem > 100ULL) ? 100 : (int)rem;
+        uint8_t rx[256];
+        ssize_t n = hw_read_uart(hw, rx, sizeof(rx), poll_ms);
+        if (n < 0) {
+            fprintf(stderr, "[duo] error: UART read failed: %s\n", strerror(errno));
+            break;
+        }
+        if (n == 0) {
+            continue;
+        }
+        if (out_fp) {
+            fwrite(rx, 1, (size_t)n, out_fp);
+            fflush(out_fp);
+        }
+        if (log_fp) {
+            fwrite(rx, 1, (size_t)n, log_fp);
+            fflush(log_fp);
+        }
+
+        if (!no_wait_ready) {
+            /* Maintain rolling tail buffer to detect banner across chunk boundaries */
+            for (ssize_t k = 0; k < n; k++) {
+                if (ring_len == sizeof(ring) - 1U) {
+                    memmove(ring, ring + 1, sizeof(ring) - 2U);
+                    ring_len--;
+                }
+                ring[ring_len++] = (rx[k] == '\0') ? ' ' : (char)rx[k];
+                ring[ring_len] = '\0';
+            }
+            if (strstr(ring, A7R5_FASTBOOT_READY_BANNER) != NULL) {
+                ready_seen = true;
+                break;
+            }
+        }
+    }
+
+    if (g_stop) {
+        return 130;
+    }
+    if (no_wait_ready) {
+        fprintf(stderr,
+                "\n[duo] injection complete (--no-wait-ready, drained UART %u ms)\n",
+                ready_timeout_ms);
+        return 0;
+    }
+    if (ready_seen) {
+        fprintf(stderr, "\n[duo] observed banner: %s\n", A7R5_FASTBOOT_READY_BANNER);
+        return 0;
+    }
+    fprintf(stderr,
+            "\n[duo] note: '%s' not seen within %u ms "
+            "(camera USB fastboot 18d1:4ee0 may still be active)\n",
+            A7R5_FASTBOOT_READY_BANNER, ready_timeout_ms);
+    return 1;
+}
+
+static int cmd_inject(int argc, char **argv)
+{
+    inject_opts_t opts;
+    int parse_rc = parse_inject_args(argc, argv, &opts);
+    if (parse_rc != 0) {
+        return parse_rc;
+    }
+
+    const char *uart_dev = opts.uart_dev;
+    int reset_gpio = opts.reset_gpio;
+    int multi_en_gpio = opts.multi_en_gpio;
+    const char *payload_path = opts.payload_path;
+    const char *expected_sha256 = opts.expected_sha256;
+    const char *log_out_path = opts.log_out_path;
+    const char *backend_str = opts.backend_str;
+    bool carrier_before_reset = opts.carrier_before_reset;
+    bool fallback_linux = opts.fallback_linux;
+    bool wait_button = opts.wait_button;
+    bool no_wait_ready = opts.no_wait_ready;
+    bool has_unlock_code = opts.has_unlock_code;
+    int button_gpio = opts.button_gpio;
+    uint32_t reset_ms = opts.reset_ms;
+    uint32_t transmit_start_ms = opts.transmit_start_ms;
+    uint32_t record_gap_ms = opts.record_gap_ms;
+    uint32_t ready_timeout_ms = opts.ready_timeout_ms;
+    uint32_t load_addr = opts.load_addr;
+    uint32_t entry_addr = opts.entry_addr;
+    uint32_t unlock_code = opts.unlock_code;
+    uint32_t brom_baud = opts.brom_baud;
 
     if (!has_unlock_code) {
         const char *env_unlock = getenv("R5_UNLOCK_CODE");
@@ -1018,59 +1148,19 @@ static int cmd_inject(int argc, char **argv)
     }
 
     if (backend == BACKEND_DRYRUN) {
-        fprintf(stderr, "[duo:dry-run] injection sequence complete\n");
+        if (no_wait_ready) {
+            fprintf(stderr,
+                    "[duo:dry-run] injection sequence complete (--no-wait-ready, would drain UART %u ms and exit 0)\n",
+                    ready_timeout_ms);
+        } else {
+            fprintf(stderr, "[duo:dry-run] injection sequence complete\n");
+        }
         exit_code = 0;
         goto cleanup;
     }
 
-    /* Monitor UART RX for "[mira] fastboot ready" */
-    uint64_t deadline = monotonic_ms() + (uint64_t)ready_timeout_ms;
-    char ring[256];
-    size_t ring_len = 0;
-    bool ready_seen = false;
-
-    while (!g_stop && monotonic_ms() < deadline) {
-        uint8_t rx[256];
-        ssize_t n = hw_read_uart(&hw, rx, sizeof(rx), 100);
-        if (n < 0) {
-            fprintf(stderr, "[duo] error: UART read failed: %s\n", strerror(errno));
-            break;
-        }
-        if (n == 0) {
-            continue;
-        }
-        fwrite(rx, 1, (size_t)n, stdout);
-        fflush(stdout);
-        if (log_fp) {
-            fwrite(rx, 1, (size_t)n, log_fp);
-            fflush(log_fp);
-        }
-
-        /* Maintain rolling tail buffer to detect banner across chunk boundaries */
-        for (ssize_t k = 0; k < n; k++) {
-            if (ring_len == sizeof(ring) - 1U) {
-                memmove(ring, ring + 1, sizeof(ring) - 2U);
-                ring_len--;
-            }
-            ring[ring_len++] = (rx[k] == '\0') ? ' ' : (char)rx[k];
-            ring[ring_len] = '\0';
-        }
-        if (strstr(ring, A7R5_FASTBOOT_READY_BANNER) != NULL) {
-            ready_seen = true;
-            break;
-        }
-    }
-
-    if (ready_seen) {
-        fprintf(stderr, "\n[duo] observed banner: %s\n", A7R5_FASTBOOT_READY_BANNER);
-        exit_code = 0;
-    } else {
-        fprintf(stderr,
-                "\n[duo] note: '%s' not seen within %u ms "
-                "(camera USB fastboot 18d1:4ee0 may still be active)\n",
-                A7R5_FASTBOOT_READY_BANNER, ready_timeout_ms);
-        exit_code = 1;
-    }
+    /* Monitor UART RX for "[mira] fastboot ready" (or drain diagnostics when --no-wait-ready) */
+    exit_code = run_uart_ready_wait(&hw, stdout, log_fp, ready_timeout_ms, no_wait_ready);
 
 cleanup:
     if (g_stop && exit_code != 0) {
@@ -1573,6 +1663,93 @@ static int cmd_selfcheck(void)
         printf("PASS: SHA-256 FIPS 180-4 verification\n");
     }
 
+    /* 6. CLI parsing & --no-wait-ready UART wait/drain behavior */
+    {
+        inject_opts_t opts;
+        char *argv_default[] = { (char *)"--payload", (char *)"/tmp/p.bin" };
+        char *argv_og[] = {
+            (char *)"--payload", (char *)"/tmp/og.bin",
+            (char *)"--no-wait-ready",
+            (char *)"--transmit-start-ms", (char *)"700",
+            (char *)"--record-gap-ms", (char *)"5",
+            (char *)"--ready-timeout-ms", (char *)"500",
+            (char *)"--unlock-code", (char *)"0x12345678"
+        };
+        char *argv_bad[] = { (char *)"--bogus-flag" };
+
+        if (parse_inject_args(2, argv_default, &opts) != 0 || opts.no_wait_ready) {
+            fprintf(stderr, "FAIL: default inject options should have no_wait_ready=false\n");
+            failures++;
+        } else if (parse_inject_args(11, argv_og, &opts) != 0 ||
+                   !opts.no_wait_ready ||
+                   opts.transmit_start_ms != 700U ||
+                   opts.record_gap_ms != 5U ||
+                   opts.ready_timeout_ms != 500U ||
+                   !opts.has_unlock_code ||
+                   opts.unlock_code != 0x12345678U) {
+            fprintf(stderr, "FAIL: --no-wait-ready inject option parsing\n");
+            failures++;
+        } else if (parse_inject_args(1, argv_bad, &opts) == 0) {
+            fprintf(stderr, "FAIL: invalid inject flag should be rejected\n");
+            failures++;
+        } else {
+            printf("PASS: inject CLI parsing (--no-wait-ready & timing options)\n");
+        }
+
+        int pfd[2];
+        if (pipe(pfd) != 0) {
+            fprintf(stderr, "FAIL: pipe() for --no-wait-ready UART wait check\n");
+            failures++;
+        } else {
+            int fl = fcntl(pfd[0], F_GETFL, 0);
+            if (fl >= 0) {
+                (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+            }
+            duo_hw_ctx_t mock_hw;
+            memset(&mock_hw, 0, sizeof(mock_hw));
+            mock_hw.kind = BACKEND_LINUX;
+            mock_hw.uart.fd = pfd[0];
+            mock_hw.uart_open = true;
+            mock_hw.active_baud = FASTBOOT_LOG_BAUD_RATE;
+
+            const char *boot_msg = "[cetus] linux boot diagnostics\n";
+            FILE *mem_log = tmpfile();
+            ssize_t w1 = write(pfd[1], boot_msg, strlen(boot_msg));
+            int rc_nwr = run_uart_ready_wait(&mock_hw, NULL, mem_log, 20U, true);
+            char drained[128];
+            size_t drained_len = 0;
+            if (mem_log) {
+                rewind(mem_log);
+                drained_len = fread(drained, 1, sizeof(drained) - 1U, mem_log);
+                drained[drained_len] = '\0';
+                fclose(mem_log);
+            }
+
+            ssize_t w2 = write(pfd[1], boot_msg, strlen(boot_msg));
+            int rc_wait_miss = run_uart_ready_wait(&mock_hw, NULL, NULL, 20U, false);
+
+            const char *banner_msg = "[cetus] ok\n" A7R5_FASTBOOT_READY_BANNER "\n";
+            ssize_t w3 = write(pfd[1], banner_msg, strlen(banner_msg));
+            int rc_wait_hit = run_uart_ready_wait(&mock_hw, NULL, NULL, 200U, false);
+
+            close(pfd[0]);
+            close(pfd[1]);
+
+            if (w1 < 0 || w2 < 0 || w3 < 0 ||
+                rc_nwr != 0 ||
+                strstr(drained, "[cetus] linux boot diagnostics") == NULL ||
+                rc_wait_miss != 1 ||
+                rc_wait_hit != 0) {
+                fprintf(stderr,
+                        "FAIL: --no-wait-ready UART wait behavior (nwr=%d miss=%d hit=%d)\n",
+                        rc_nwr, rc_wait_miss, rc_wait_hit);
+                failures++;
+            } else {
+                printf("PASS: --no-wait-ready drains UART diagnostics and exits 0 (normal wait preserves rc=1/0)\n");
+            }
+        }
+    }
+
     if (failures == 0) {
         printf("ALL SELFCHECK TESTS PASSED\n");
         return 0;
@@ -1591,7 +1768,7 @@ static void print_usage(const char *prog)
             "            [--carrier-before-reset] [--log-out uart.log]\n"
             "            [--wait-button] [--button-gpio 374]\n"
             "            [--reset-ms 10] [--transmit-start-ms 1200] [--record-gap-ms 15]\n"
-            "            [--ready-timeout-ms 15000] [--load-addr 0xFE020000]\n"
+            "            [--ready-timeout-ms 15000] [--no-wait-ready] [--load-addr 0xFE020000]\n"
             "            [--entry-addr 0xFE020000] [--unlock-code <u32>]\n"
             "  %s bridge [--listen-tcp 192.168.42.1:4800 | --listen-serial /dev/ttyGS0]\n"
             "            [--uart /dev/ttyS2] [--reset-gpio 375] [--multi-en-gpio 373 | --no-multi-en]\n"

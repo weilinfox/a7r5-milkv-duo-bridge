@@ -57,30 +57,35 @@ Milk-V Duo's factory Buildroot image sources `/mnt/system/blink.sh` from `/etc/i
 
 | Pattern (`duo-led.sh`) | Visual Signal | Meaning |
 |---|---|---|
-| `slow` | Slow blink (1 Hz) | Standby / Waiting for camera (`GP8=0` isolated; Multi UART + `USB1` to camera side Type-C, or Multi front-row USB 2.0 if built with `USB_PORT=multi`) |
-| `fast` | Fast blink (5 Hz) | Camera detected — dumping & dual-hash verifying (do not unplug) |
-| `on` | **Solid ON** | **Backup & SHA-256 + SHA-512 cold-readback verification SUCCEEDED** (safe to unplug) |
+| `slow` | Slow blink (1 Hz) | Standby / Waiting for camera (`GP8=0` isolated; in `readonly`: Multi UART + `USB1` to camera; in `opengate` with `OPENGATE_WAIT_BUTTON="1"`: waiting for `GP7` trigger) |
+| `fast` | Fast blink (5 Hz) | Active operation (`readonly`: dumping & dual-hash verifying; `opengate`: injecting `opengate_mvp1.bin` over Multi UART — do not unplug) |
+| `on` | **Solid ON** | **`readonly`: Backup & SHA-256 + SHA-512 cold-readback SUCCEEDED; `opengate`: one-shot RAM injection SUCCEEDED** (`opengate_ok`) |
 | `double` | 2 blinks + 1.2s pause | Debug / UART Bridge mode (`SW1` held LOW at boot) |
-| `err-payload` (`error`) | 3 blinks + 1.5s pause | Missing/invalid `/mnt/sd/r5-duo/fastboot.bin` |
+| `err-payload` (`error`) | 3 blinks + 1.5s pause | Missing/invalid `fastboot.bin` or `opengate_mvp1.bin`, SHA-256 mismatch, or invalid `UNLOCK_CODE` / `opengate` config (`err_payload` / `err_config`) |
 | `err-space` | 4 blinks + 1.5s pause | SD card full (even after automatic first-boot expansion; old backups never deleted) |
-| `err-io` | 5 blinks + 1.5s pause | Camera transfer error or SD card readback dual-hash mismatch |
+| `err-io` | 5 blinks + 1.5s pause | Camera transfer error, SD card readback dual-hash mismatch, or UART injection failure (`err_io`) |
 | `off` | LED OFF | Service stopped |
 
 ---
 
 ## 4. Operating Modes & Pure-C Fallback
 
-Configured via `R5_MODE` in `/etc/r5-duo.conf` or overridden on the TF card at `/mnt/sd/r5-duo/r5-duo.conf`:
+Configured via `R5_MODE` in `/etc/r5-duo.conf` or overridden on the TF card at `/mnt/sd/r5-duo/r5-duo.conf` (or FAT32 `/boot/r5-duo/r5-duo.conf`, highest priority):
 
-1. **`readonly` (Default — Headless Safe Read-Only Backup & Verify)**
+1. **`readonly` (Factory Default — Headless Safe Read-Only Backup & Verify)**
    - **Boot self-check & auto-expand**: Configures pinmux (`GP8=0` Hi-Z isolated, `GP6` RESET Hi-Z, `GP4`/`GP5` UART), runs `duo-expand-rootfs.sh --auto` (automatically expands `/dev/mmcblk0p2` online on fresh SD cards when >= 128 MiB unallocated space exists after the last partition; zero SSH required), verifies `/mnt/sd/r5-duo/fastboot.bin` (`3 blinks` if missing) and pre-flight free space (`4 blinks` if full; existing backups are never auto-deleted), then switches USB to **Host** mode.
    - **Standby loop**: When no camera is detected yet, Milk-V Duo does **not** report an error — it holds `GP8=0` isolated with a **1 Hz slow blink** and probes periodically until `18d1:4ee0` enumerates over the camera's side USB Type-C port (`USB1`, default; or Multi front-row USB 2.0 if built with `USB_PORT=multi`). (Connect Multi UART + `USB1` while the camera is OFF, then turn the camera ON.)
    - **Active backup & dual-hash cold readback (`fast` 5 Hz)**: Once `18d1:4ee0` appears, queries `--check-darwin` + `oem partition`, validates exact total dump budget + ext4 headroom against `df` (`4 blinks` + clean camera reboot if insufficient), and dumps via atomic `.part` files with unconditional **SHA-256 + SHA-512** wire-vs-cold-disk readback verification. Under default `BACKUP_SCOPE="full"` (live-verified **~20 min**, `~1.95 GiB` including MicroSD cold-readback dual hashing; ensure camera battery >= 25%), dumps Mira & Cetus BootROMs, XTS key, full Cetus OSPI-NOR (`64 MiB`), eMMC `boot0`/`boot1`, `nflasha2` (decrypted + raw), complete raw eMMC user area (`1.74 GiB`), and captures a passive `20 s` stock cold-boot UART log right after rebooting the camera (`BACKUP_SCOPE="minimal"` runs a `~20 s` `nflasha2` + BootROM backup). Writes `SHA256SUMS.txt`, `SHA512SUMS.txt`, and `/mnt/sd/r5-duo/LAST_STATUS.txt`, drops `GP8=0`, turns the Blue LED **Solid ON**, and stops (never loop-resets the camera).
-2. **`bridge` (UART Bridge / Recovery Mode)**
+2. **`opengate` (Offline Boot-Time Pure-RAM Open Gate Auto-Injection)**
+   - **Zero USB Host / Fastboot dependency & zero flash writes**: Injects `opengate_mvp1.bin` strictly into camera RAM over the 1.8V Multi UART (`GP4`/`GP5` + `GP6` RESET + `GP8` `MULTI_EN`) by calling `duo_uart_boot inject --no-wait-ready` with Cetus `SPI 1st` window timing (`--transmit-start-ms 700 --record-gap-ms 5 --ready-timeout-ms 500`, configurable via `OPENGATE_TRANSMIT_START_MS`, `OPENGATE_RECORD_GAP_MS`, `OPENGATE_READY_TIMEOUT_MS`), logging UART diagnostics to `OPENGATE_LOG_OUT` (default `${LOG_DIR}/opengate-last.log` or `/var/log/r5-duo/opengate-last.log`). Never touches USB Host/Fastboot and never writes camera eMMC or OSPI-NOR (power-cycling restores 100% stock firmware).
+   - **Payload resolution & validation**: Checks `OPENGATE_PAYLOAD_PATH` (`/mnt/sd/r5-duo/opengate_mvp1.bin`) and automatically falls back to FAT32 `${BOOT_DATA_DIR}/opengate_mvp1.bin` (`/boot/r5-duo/opengate_mvp1.bin`) so macOS/Windows users can copy `opengate_mvp1.bin` directly onto the FAT32 boot partition. Strictly validates `UNLOCK_CODE` (missing/malformed writes `STATE=err_config` to `LAST_STATUS.txt` and flashes `err-payload` 3 blinks), validates optional `OPENGATE_PAYLOAD_SHA256` (64 hex chars, case-insensitive; mismatch writes `err_payload`), and validates `OPENGATE_WAIT_BUTTON` / timing integers (`err_config`).
+   - **Per-boot anti-loop guard & optional `GP7` button trigger**: Records `/var/run/r5-duo/opengate.done` on the first run of each Milk-V Duo boot so unattended service restarts never loop-reset the camera (`--once` overrides this guard for manual runs). Set `OPENGATE_WAIT_BUTTON="1"` in `r5-duo.conf` to wait with `LED=slow` and `GP8=0` (`MULTI_EN` Hi-Z isolated) until `GP7` is triggered (`duo_uart_boot ... --wait-button --button-gpio 374`). On success (`rc=0`), drops `GP8=0`, sets LED **Solid ON**, and writes `STATE=opengate_ok` to `LAST_STATUS.txt` (mirrored to `/boot/r5-duo/LAST_STATUS.txt`).
+   - **Important**: `R5_MODE="readonly"` remains the factory default. Enable `opengate` explicitly via `install-to-duo.sh --mode opengate` or by setting `R5_MODE="opengate"` in `r5-duo.conf`; reset back to factory default at any time with `install-to-duo.sh --mode readonly` or `R5_MODE="readonly"`.
+3. **`bridge` (UART Bridge / Recovery Mode)**
    - Configures pinmux and launches `duo_uart_boot` in bridge mode (`uart_boot 1`).
-   - Leaves Milk-V Duo USB untouched by default (`BRIDGE_ENABLE_USB_HOST="0"`), preserving RNDIS SSH access at `192.168.42.1`.
+   - Leaves Milk-V Duo USB untouched by default (`BRIDGE_ENABLE_USB_HOST="0"`), preserving RNDIS/CDC-NCM SSH access at `192.168.42.1`.
    - Can be entered at boot without editing config by **holding `GP7` (Pin 10) LOW** while powering on Milk-V Duo.
-3. **`manual` (Manual / Trigger-on-Demand Mode)**
+4. **`manual` (Manual / Trigger-on-Demand Mode)**
    - Configures pinmux and USB Host, then idles with a slow 1 Hz blink.
    - Trigger a single safe backup either via SSH (`r5-duo-runner.sh --once --mode readonly`) or by pressing `GP7` LOW (`MANUAL_BUTTON_TRIGGER="1"`).
 
@@ -130,9 +135,10 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
 
 ```text
 /mnt/sd/r5-duo/
-├── r5-duo.conf              # Optional user override config (editable on PC)
+├── r5-duo.conf              # Optional user override config (editable on PC; /boot/r5-duo/r5-duo.conf takes highest priority)
 ├── fastboot.bin             # Built from camera-payload/ (GPL-2.0-only, 0 hardcoded keys)
-├── LAST_STATUS.txt          # Flat summary of most recent run (STATE, LED, FREE_MIB, BACKUP_DIR)
+├── opengate_mvp1.bin        # Optional Route A pure-RAM Open Gate payload (used when R5_MODE="opengate"; fallback: /boot/r5-duo/opengate_mvp1.bin)
+├── LAST_STATUS.txt          # Flat summary of most recent run (STATE: ok|opengate_ok|standby|err_*, LED, FREE_MIB, BACKUP_DIR)
 ├── backups/
 │   └── seq_0001_YYYYMMDD-HHMMSS/ # Collision-free read-only backup folder
 │       ├── darwin.txt
@@ -154,12 +160,13 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
 │       └── SHA512SUMS.txt    # Verified SHA-512 manifest (wire == cold disk readback)
 └── logs/
     ├── latest.log           # Symlink to most recent run log
+    ├── opengate-last.log    # Default UART diagnostic log for R5_MODE="opengate" (OPENGATE_LOG_OUT)
     └── r5-duo-*.log         # Timestamped orchestrator logs
 ```
 
-> **Payload & Required Local `UNLOCK_CODE` Policy:** `make build-fastboot` compiles `camera-payload/build/fastboot.bin` directly from this repository's `camera-payload/` (`GPL-2.0-only`, zero hardcoded Sony keys), and `install-to-duo.sh` automatically deploys it to `/mnt/sd/r5-duo/fastboot.bin` (and `/boot/r5-duo/fastboot.bin` when writable). If missing at boot in `readonly` mode, Milk-V Duo immediately flashes **3 blinks + 1.5s pause (`err-payload`)** and mirrors `LAST_STATUS.txt` to both `/mnt/sd/r5-duo/LAST_STATUS.txt` and `/boot/r5-duo/LAST_STATUS.txt`.
+> **Payload & Required Local `UNLOCK_CODE` Policy:** `make build-fastboot` compiles `camera-payload/build/fastboot.bin` directly from this repository's `camera-payload/` (`GPL-2.0-only`, zero hardcoded Sony keys), and `install-to-duo.sh` automatically deploys it to `/mnt/sd/r5-duo/fastboot.bin` (and `/boot/r5-duo/fastboot.bin` when writable). When deploying with `--mode opengate` (or `--opengate-payload FILE`), `install-to-duo.sh` also deploys `opengate_mvp1.bin` to `/mnt/sd/r5-duo/opengate_mvp1.bin` and `/boot/r5-duo/opengate_mvp1.bin`; if missing or invalid at boot in `readonly` / `opengate` mode, Milk-V Duo flashes **3 blinks + 1.5s pause (`err-payload`)** and mirrors `LAST_STATUS.txt` to both `/mnt/sd/r5-duo/LAST_STATUS.txt` and `/boot/r5-duo/LAST_STATUS.txt`.
 >
-> **Required on A7R V (`UNLOCK_CODE`):** Because this clean-room repository intentionally omits proprietary Sony constants, `UNLOCK_CODE=""` is blank in the template. However, the CXD90057 BootROM requires a valid 32-bit `SET_UNLOCK` record before jumping to `fastboot.bin` (`0xFE020000`) — leaving it blank will not boot Fastboot. Obtain the 32-bit unlock code for your camera model from the upstream reference repository [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE) and set `UNLOCK_CODE="0xXXXXXXXX"` once in your local `/boot/r5-duo/r5-duo.conf` (or `/mnt/sd/r5-duo/r5-duo.conf`, CRLF-safe for macOS/Windows editing). Optional `PAYLOAD_SHA256` (64-hex pin) and `ENABLE_MODE_BUTTON="0"` (if using a bare Duo without external pull-up on `GP7`) can also be configured in the same file.
+> **Required on A7R V (`UNLOCK_CODE`):** Because this clean-room repository intentionally omits proprietary Sony constants, `UNLOCK_CODE=""` is blank in the template. However, the CXD90057 BootROM requires a valid 32-bit `SET_UNLOCK` record before jumping to RAM (`0xFE020000`) in both `readonly` and `opengate` modes — leaving it blank in `opengate` mode immediately halts with `STATE=err_config` (`err-payload` 3 blinks). Obtain the 32-bit unlock code for your camera model from the upstream reference repository [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE) and set `UNLOCK_CODE="0xXXXXXXXX"` once in your local `/boot/r5-duo/r5-duo.conf` (or `/mnt/sd/r5-duo/r5-duo.conf`, CRLF-safe for macOS/Windows editing). Optional `PAYLOAD_SHA256` / `OPENGATE_PAYLOAD_SHA256` (64-hex pin), `OPENGATE_WAIT_BUTTON="1"`, and `ENABLE_MODE_BUTTON="0"` (if using a bare Duo without external pull-up on `GP7`) can also be configured in the same file.
 
 ---
 
@@ -167,15 +174,22 @@ Out of the box, Milk-V Duo's Buildroot image configures its USB controller in **
 
 ### Option A — Deploy Over RNDIS SSH (Default `root@192.168.42.1`)
 
-Connect Milk-V Duo to your computer over USB (RNDIS SSH active), then run:
+Connect Milk-V Duo to your computer over USB (RNDIS/CDC-NCM SSH active), then run:
 
 ```sh
 # Preview deployment without modifying Milk-V Duo
 ./system/deploy/install-to-duo.sh --dry-run
 
-# Deploy scripts, compiled binaries (including camera-payload/build/fastboot.bin),
-# config, SysVinit service, and /mnt/system/auto.sh
+# Default factory mode (R5_MODE="readonly"): deploy scripts, compiled binaries
+# (including camera-payload/build/fastboot.bin), config, SysVinit service, and /mnt/system/auto.sh
 ./system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries
+
+# Optional: configure R5_MODE="opengate" and deploy opengate_mvp1.bin for offline boot-time RAM injection
+./system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries \
+    --mode opengate --opengate-payload camera-payload/build/opengate_mvp1.bin
+
+# Reset back to factory default R5_MODE="readonly" at any time
+./system/deploy/install-to-duo.sh --host root@192.168.42.1 --mode readonly
 ```
 
 ### Option B — Deploy Directly to a Mounted Milk-V Duo SD Card
@@ -187,6 +201,7 @@ If your Milk-V Duo TF card rootfs (and optional FAT boot/data partition) is moun
     --rootfs-dir /mnt/duo-rootfs \
     --boot-dir /mnt/duo-boot
 ```
+(Add `--mode opengate --opengate-payload camera-payload/build/opengate_mvp1.bin` to stage `R5_MODE="opengate"` and copy `opengate_mvp1.bin` to both `/mnt/sd/r5-duo/` and the FAT32 `/boot/r5-duo/` partition, or `--mode readonly` to reset back to factory default.)
 
 ### Managing the Service on Milk-V Duo
 
@@ -203,7 +218,7 @@ If your Milk-V Duo TF card rootfs (and optional FAT boot/data partition) is moun
 
 ## 8. Host Verification Suite
 
-Run the syntax, BusyBox POSIX compliance, safety-guard, and `--dry-run` verification suite on your workstation before deploying:
+Run the syntax, BusyBox POSIX compliance, safety-guard, and `--dry-run` verification suite (**90 assertions**) on your workstation before deploying:
 
 ```sh
 ./system/deploy/verify-system-scripts.sh
@@ -215,10 +230,10 @@ Run the syntax, BusyBox POSIX compliance, safety-guard, and `--dry-run` verifica
 
 | Symptom | Likely Cause | Resolution |
 |---|---|---|
-| LED blinks **3× + pause** (`err-payload`) right after boot | Missing `/mnt/sd/r5-duo/fastboot.bin` | Build with `make build-fastboot` and deploy via `install-to-duo.sh` (or copy `camera-payload/build/fastboot.bin` to `/mnt/sd/r5-duo/fastboot.bin`). |
+| LED blinks **3× + pause** (`err-payload`) right after boot | Missing/empty `fastboot.bin` or `opengate_mvp1.bin`, SHA-256 mismatch (`PAYLOAD_SHA256` / `OPENGATE_PAYLOAD_SHA256`), or invalid/missing `UNLOCK_CODE` / timing config in `opengate` mode (`STATE=err_config`) | Check `/mnt/sd/r5-duo/LAST_STATUS.txt` (or `/boot/r5-duo/LAST_STATUS.txt`), deploy the required binary (`make build-fastboot` / `make build-opengate` + `install-to-duo.sh`), and verify `UNLOCK_CODE="0x..."` in `r5-duo.conf`. |
 | LED blinks **4× + pause** (`err-space`) | SD card full even after automatic boot-time rootfs expansion | Move old backups off `/mnt/sd/r5-duo/backups/` (existing backups are never auto-deleted). |
-| LED blinks **5× + pause** (`err-io`) | USB drop mid-backup, missing runtime binary/UART, or SD card cold-readback dual-hash mismatch | Re-seat USB/Multi cables, inspect SD card health, or check `/mnt/sd/r5-duo/LAST_STATUS.txt`. |
-| LED stays in **slow 1 Hz blink** (`slow`) | Standby: no camera `18d1:4ee0` enumerated yet (`GP8=0` isolated), or `UNLOCK_CODE` is blank in `r5-duo.conf` | Verify `UNLOCK_CODE="0x..."` is set in `/mnt/sd/r5-duo/r5-duo.conf`, unplug Duo onboard Type-C completely, connect Multi UART + camera side USB Type-C on `USB1` (or Multi front-row USB 2.0 if built with `USB_PORT=multi`) while camera is OFF, then turn camera ON. |
+| LED blinks **5× + pause** (`err-io`) | USB drop mid-backup, missing runtime binary/UART, SD card cold-readback dual-hash mismatch, or `opengate` UART injection failure | Re-seat USB/Multi cables, inspect SD card health, or check `/mnt/sd/r5-duo/LAST_STATUS.txt` and `/mnt/sd/r5-duo/logs/opengate-last.log`. |
+| LED stays in **slow 1 Hz blink** (`slow`) | In `readonly`: standby waiting for camera `18d1:4ee0` (`GP8=0` isolated) or blank `UNLOCK_CODE`; in `opengate` with `OPENGATE_WAIT_BUTTON="1"`: waiting for `GP7` button press (`GP8=0` isolated) | Verify `UNLOCK_CODE="0x..."` in `r5-duo.conf`; for `readonly`, unplug Duo onboard Type-C, connect Multi UART + `USB1` while camera is OFF, then turn camera ON; for `opengate` with `OPENGATE_WAIT_BUTTON="1"`, trigger `GP7`. |
 | LED flickers erratically / ignores patterns | Default `/mnt/system/blink.sh` still sourced by `S99user` | Rename it: `mv /mnt/system/blink.sh /mnt/system/blink.sh.disabled` and reboot (note: `chmod -x` does not stop `. /mnt/system/blink.sh`). |
 | Cannot SSH to `192.168.42.1` after installing | Milk-V Duo booted into `readonly` Work Mode (USB Host) | Push `SW1` (`GP7` Pin 10 LOW) before booting to enter Debug/Bridge mode (2 blinks, keeps RNDIS SSH), or use UART0 console (`GP12`/`GP13`). |
 | First `MULTI_EN` pulse resets camera without starting backup; second pulse logs `usb 1-1: error -71` then backup starts | Normal timing recovery: 1st probe caught power-on transient, camera began stock boot, 2nd probe interrupted stock USB enumeration and triggered automatic `dwc2` `reset-host` | No action needed — wait for 5 Hz fast blink to finish and turn Solid ON (~20 min for `BACKUP_SCOPE="full"`, ~20 s for `minimal`). Any mid-backup error automatically reboots the camera cleanly (`REBOOT_CAMERA_AFTER_BACKUP="1"`). |

@@ -297,7 +297,199 @@ if grep -q 'probe ncm' "${SYSTEM_DIR}/bin/duo-usb-host.sh"; then
 else
     fail_check "duo-usb-host.sh device prefers CDC-NCM (macOS/Linux/Win compatible) over RNDIS"
 fi
-rm -rf "$TMP_PAY_DIR"
+
+# 9. Milestone 3a checks: R5_MODE="opengate" & install-to-duo.sh --mode opengate
+if (
+    R5_MODE=""
+    # shellcheck disable=SC1090
+    . "$CONF_FILE"
+    [ "$R5_MODE" = "readonly" ]
+); then
+    pass_check "r5-duo.conf preserves R5_MODE=\"readonly\" as factory default"
+else
+    fail_check "r5-duo.conf preserves R5_MODE=\"readonly\" as factory default"
+fi
+
+TMP_OG_DIR="$(mktemp -d /tmp/r5-duo-ogtest.XXXXXX)"
+trap 'rm -f "$TMP_BAD_CONF"; rm -rf "$TMP_PAY_DIR" "$TMP_OG_DIR"' EXIT INT TERM
+mkdir -p "${TMP_OG_DIR}/boot"
+printf '\000\000\000\024opengate-test' > "${TMP_OG_DIR}/opengate_mvp1.bin"
+: > "${TMP_OG_DIR}/empty.bin"
+
+# 9a. Valid opengate dry-run with explicit OPENGATE_PAYLOAD_PATH
+OG_CONF="${TMP_OG_DIR}/og.conf"
+cat "$CONF_FILE" > "$OG_CONF"
+cat >> "$OG_CONF" <<EOF
+R5_MODE="opengate"
+UNLOCK_CODE="0x12345678"
+OPENGATE_PAYLOAD_PATH="${TMP_OG_DIR}/opengate_mvp1.bin"
+BOOT_DATA_DIR="${TMP_OG_DIR}/boot"
+EOF
+
+OG_OUT="$("${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_CONF" --once 2>&1 || true)"
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_CONF" --once >/dev/null 2>&1 && \
+   printf '%s\n' "$OG_OUT" | grep -q -- '--no-wait-ready' && \
+   printf '%s\n' "$OG_OUT" | grep -q -- '--transmit-start-ms 700' && \
+   printf '%s\n' "$OG_OUT" | grep -q -- '--record-gap-ms 5' && \
+   printf '%s\n' "$OG_OUT" | grep -q -- '--ready-timeout-ms 500' && \
+   printf '%s\n' "$OG_OUT" | grep -q -- '--unlock-code 0x12345678' && \
+   ! printf '%s\n' "$OG_OUT" | grep -q 'r5_fastboot_cli'; then
+    pass_check "r5-duo-runner.sh --dry-run --mode opengate uses --no-wait-ready without fastboot/USB host"
+else
+    fail_check "r5-duo-runner.sh --dry-run --mode opengate uses --no-wait-ready without fastboot/USB host"
+fi
+
+# 9b. Fallback to /boot/r5-duo/opengate_mvp1.bin (${BOOT_DATA_DIR}/opengate_mvp1.bin)
+cp "${TMP_OG_DIR}/opengate_mvp1.bin" "${TMP_OG_DIR}/boot/opengate_mvp1.bin"
+OG_FB_CONF="${TMP_OG_DIR}/og_fb.conf"
+cat "$CONF_FILE" > "$OG_FB_CONF"
+cat >> "$OG_FB_CONF" <<EOF
+R5_MODE="opengate"
+UNLOCK_CODE="0x12345678"
+OPENGATE_PAYLOAD_PATH="${TMP_OG_DIR}/missing_sd_payload.bin"
+BOOT_DATA_DIR="${TMP_OG_DIR}/boot"
+EOF
+
+OG_FB_OUT="$("${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_FB_CONF" --once 2>&1 || true)"
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_FB_CONF" --once >/dev/null 2>&1 && \
+   printf '%s\n' "$OG_FB_OUT" | grep -q "${TMP_OG_DIR}/boot/opengate_mvp1.bin"; then
+    pass_check "r5-duo-runner.sh opengate falls back to BOOT_DATA_DIR/opengate_mvp1.bin"
+else
+    fail_check "r5-duo-runner.sh opengate falls back to BOOT_DATA_DIR/opengate_mvp1.bin"
+fi
+
+# 9c. Missing UNLOCK_CODE fail-safe in opengate mode
+OG_NO_UL_CONF="${TMP_OG_DIR}/og_no_ul.conf"
+cat "$CONF_FILE" > "$OG_NO_UL_CONF"
+cat >> "$OG_NO_UL_CONF" <<EOF
+R5_MODE="opengate"
+UNLOCK_CODE=""
+OPENGATE_PAYLOAD_PATH="${TMP_OG_DIR}/opengate_mvp1.bin"
+EOF
+if R5_UNLOCK_CODE="" "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_NO_UL_CONF" --once >/dev/null 2>&1; then
+    fail_check "r5-duo-runner.sh opengate rejects missing UNLOCK_CODE"
+else
+    pass_check "r5-duo-runner.sh opengate rejects missing UNLOCK_CODE"
+fi
+
+# 9d. Invalid UNLOCK_CODE fail-safe in opengate mode
+OG_BAD_UL_CONF="${TMP_OG_DIR}/og_bad_ul.conf"
+cat "$CONF_FILE" > "$OG_BAD_UL_CONF"
+cat >> "$OG_BAD_UL_CONF" <<EOF
+R5_MODE="opengate"
+UNLOCK_CODE="not_hex_code"
+OPENGATE_PAYLOAD_PATH="${TMP_OG_DIR}/opengate_mvp1.bin"
+EOF
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_BAD_UL_CONF" --once >/dev/null 2>&1; then
+    fail_check "r5-duo-runner.sh opengate rejects invalid UNLOCK_CODE"
+else
+    pass_check "r5-duo-runner.sh opengate rejects invalid UNLOCK_CODE"
+fi
+
+# 9e. Empty payload fail-safe in opengate mode
+OG_EMPTY_CONF="${TMP_OG_DIR}/og_empty.conf"
+cat "$CONF_FILE" > "$OG_EMPTY_CONF"
+cat >> "$OG_EMPTY_CONF" <<EOF
+R5_MODE="opengate"
+UNLOCK_CODE="0x12345678"
+OPENGATE_PAYLOAD_PATH="${TMP_OG_DIR}/empty.bin"
+BOOT_DATA_DIR="${TMP_OG_DIR}/boot-empty"
+EOF
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_EMPTY_CONF" --once >/dev/null 2>&1; then
+    fail_check "r5-duo-runner.sh opengate rejects empty 0-byte payload"
+else
+    pass_check "r5-duo-runner.sh opengate rejects empty 0-byte payload"
+fi
+
+# 9f. OPENGATE_PAYLOAD_SHA256 mismatch fail-safe & valid match
+OG_BAD_SHA_CONF="${TMP_OG_DIR}/og_bad_sha.conf"
+cat "$CONF_FILE" > "$OG_BAD_SHA_CONF"
+cat >> "$OG_BAD_SHA_CONF" <<EOF
+R5_MODE="opengate"
+UNLOCK_CODE="0x12345678"
+OPENGATE_PAYLOAD_PATH="${TMP_OG_DIR}/opengate_mvp1.bin"
+OPENGATE_PAYLOAD_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+EOF
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_BAD_SHA_CONF" --once >/dev/null 2>&1; then
+    fail_check "r5-duo-runner.sh opengate rejects OPENGATE_PAYLOAD_SHA256 mismatch"
+else
+    pass_check "r5-duo-runner.sh opengate rejects OPENGATE_PAYLOAD_SHA256 mismatch"
+fi
+
+ACTUAL_OG_SHA=""
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_OG_SHA="$(sha256sum "${TMP_OG_DIR}/opengate_mvp1.bin" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_OG_SHA="$(shasum -a 256 "${TMP_OG_DIR}/opengate_mvp1.bin" | awk '{print $1}')"
+elif command -v openssl >/dev/null 2>&1; then
+    ACTUAL_OG_SHA="$(openssl dgst -sha256 "${TMP_OG_DIR}/opengate_mvp1.bin" | awk '{print $NF}')"
+fi
+if [ -n "$ACTUAL_OG_SHA" ]; then
+    OG_GOOD_SHA_CONF="${TMP_OG_DIR}/og_good_sha.conf"
+    cat "$CONF_FILE" > "$OG_GOOD_SHA_CONF"
+    cat >> "$OG_GOOD_SHA_CONF" <<EOF
+R5_MODE="opengate"
+UNLOCK_CODE="0x12345678"
+OPENGATE_PAYLOAD_PATH="${TMP_OG_DIR}/opengate_mvp1.bin"
+OPENGATE_PAYLOAD_SHA256="$(printf '%s' "$ACTUAL_OG_SHA" | tr 'a-f' 'A-F')"
+EOF
+    run_test "r5-duo-runner.sh opengate accepts matching uppercase OPENGATE_PAYLOAD_SHA256" \
+        "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_GOOD_SHA_CONF" --once
+fi
+
+# 9g. OPENGATE_WAIT_BUTTON=1 passes --wait-button --button-gpio and keeps MULTI_EN=0 during idle wait
+OG_BTN_CONF="${TMP_OG_DIR}/og_btn.conf"
+cat "$CONF_FILE" > "$OG_BTN_CONF"
+cat >> "$OG_BTN_CONF" <<EOF
+R5_MODE="opengate"
+UNLOCK_CODE="0x12345678"
+OPENGATE_PAYLOAD_PATH="${TMP_OG_DIR}/opengate_mvp1.bin"
+OPENGATE_WAIT_BUTTON="1"
+EOF
+OG_BTN_OUT="$("${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_BTN_CONF" --once 2>&1 || true)"
+if "${SYSTEM_DIR}/bin/r5-duo-runner.sh" --dry-run --config "$OG_BTN_CONF" --once >/dev/null 2>&1 && \
+   printf '%s\n' "$OG_BTN_OUT" | grep -q -- '--wait-button --button-gpio 374' && \
+   ! printf '%s\n' "$OG_BTN_OUT" | grep -q 'would set MULTI_EN (GPIO 373) = 1' && \
+   printf '%s\n' "$OG_BTN_OUT" | grep -q 'would set MULTI_EN (GPIO 373) = 0'; then
+    pass_check "r5-duo-runner.sh opengate passes --wait-button and keeps MULTI_EN=0 before trigger"
+else
+    fail_check "r5-duo-runner.sh opengate passes --wait-button and keeps MULTI_EN=0 before trigger"
+fi
+
+# 9h. install-to-duo.sh --mode opengate, --mode readonly reset, & --opengate-payload checks
+run_test "install-to-duo.sh --dry-run --mode opengate --opengate-payload <raw-bin> (SSH)" \
+    "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --mode opengate --opengate-payload "${TMP_PAY_DIR}/good.bin"
+run_test "install-to-duo.sh --dry-run --mode opengate --opengate-payload <raw-bin> (local rootfs)" \
+    "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --rootfs-dir /tmp/duo-rootfs --boot-dir /tmp/duo-boot --mode opengate --opengate-payload "${TMP_PAY_DIR}/good.bin"
+
+RO_RESET_LOCAL_OUT="$("${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --rootfs-dir /tmp/duo-rootfs --mode readonly --no-payload 2>&1 || true)"
+RO_RESET_SSH_OUT="$("${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --mode readonly --no-payload 2>&1 || true)"
+if printf '%s\n' "$RO_RESET_LOCAL_OUT" | grep -q 'would set R5_MODE="readonly"' && \
+   printf '%s\n' "$RO_RESET_SSH_OUT" | grep -q 'R5_MODE="readonly"'; then
+    pass_check "install-to-duo.sh --mode readonly explicitly resets R5_MODE=\"readonly\" (local rootfs & SSH)"
+else
+    fail_check "install-to-duo.sh --mode readonly explicitly resets R5_MODE=\"readonly\" (local rootfs & SSH)"
+fi
+
+if "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --mode opengate --opengate-payload "${TMP_PAY_DIR}/bad.elf" >/dev/null 2>&1; then
+    fail_check "install-to-duo.sh rejects ELF file passed to --opengate-payload"
+else
+    pass_check "install-to-duo.sh rejects ELF file passed to --opengate-payload"
+fi
+
+if "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --mode opengate --opengate-payload "${TMP_PAY_DIR}/big.bin" >/dev/null 2>&1; then
+    fail_check "install-to-duo.sh rejects >64 KiB file passed to --opengate-payload"
+else
+    pass_check "install-to-duo.sh rejects >64 KiB file passed to --opengate-payload"
+fi
+
+if "${SYSTEM_DIR}/deploy/install-to-duo.sh" --dry-run --mode bogus >/dev/null 2>&1; then
+    fail_check "install-to-duo.sh rejects invalid --mode"
+else
+    pass_check "install-to-duo.sh rejects invalid --mode"
+fi
+
+rm -rf "$TMP_PAY_DIR" "$TMP_OG_DIR"
 
 printf '\n=== Summary: %d passed, %d failed ===\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [ "$FAIL_COUNT" -ne 0 ]; then
