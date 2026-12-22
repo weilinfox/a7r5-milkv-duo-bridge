@@ -27,7 +27,7 @@ static uint8_t  g_boot0_sec[1024] R5_DMA_BUF;
 static int g_user_key_valid;
 static uint8_t g_user_key[64];
 
-static void spacc_write_ctx(uint32_t off, const uint8_t *data, uint32_t len)
+static __attribute__((noinline)) void spacc_write_ctx(uint32_t off, const uint8_t *data, uint32_t len)
 {
     for (uint32_t i = 0; i < len; i += 4u) {
         uint32_t w = (uint32_t)data[i] |

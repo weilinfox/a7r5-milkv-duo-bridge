@@ -1,11 +1,7 @@
 /*
  * SPDX-License-Identifier: GPL-2.0-only
  *
- * Minimal AArch64 EL3 LZMA1 self-extracting stub for Mira (CXD90057) eSRAM.
- * Loaded at 0xFE020000 by BootROM UART serial-boot; sets up stack at 0xFE110000
- * (USBDMA, clear of 0xFE100000 probs and 0xFE028000 unpacked payload), calls
- * r5_sfx_lzma_unpack(), cleans D-cache PoU + invalidates I-cache, and jumps to
- * 0xFE028000. Uses integer registers only (zero FP/SIMD).
+ * Minimal AArch64 EL3 ARM64-BCJ + LZMA1 self-extracting stub for Mira eSRAM.
  */
 
     .arch armv8-a
@@ -17,16 +13,24 @@ _start:
     movz    x9, #0xfe11, lsl #16        /* sp = 0xFE110000 (USBDMA stack) */
     mov     sp, x9
     adr     x0, r5_og_lzma_hdr
-    movz    x1, #0x8000
-    movk    x1, #0xfe02, lsl #16        /* x1 = 0xFE028000 (dst_base) */
-    mov     x19, x1
+    sub     x19, x9, #0xe8, lsl #12     /* x19 = 0xFE028000 (dst_base) */
+    mov     x1, x19
     bl      r5_sfx_lzma_unpack          /* returns x0 = dst_end */
     mov     x9, x19
-.Lcache_clean:
+.Lbcj_and_clean:
+    ldr     w10, [x9]
+    ubfx    w11, w10, #26, #5
+    cmp     w11, #5                     /* B (0x05) or BL (0x25) */
+    b.ne    1f
+    sub     w11, w9, w19
+    sub     w11, w10, w11, lsr #2
+    bfxil   w10, w11, #0, #26
+    str     w10, [x9]
+1:
     dc      cvau, x9
-    add     x9, x9, #64
+    add     x9, x9, #4
     cmp     x9, x0
-    b.lo    .Lcache_clean
+    b.lo    .Lbcj_and_clean
     dsb     sy
     ic      iallu
     dsb     sy

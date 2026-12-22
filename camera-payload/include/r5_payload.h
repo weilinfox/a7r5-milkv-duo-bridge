@@ -75,13 +75,14 @@ void     r5_fastboot_on_command(const uint8_t *cmd, uint32_t len);
 void     r5_fastboot_on_reset(void);
 
 /*
- * opengate/sfx_stub.S & opengate/sfx_lzma.c (LZMA1 SFX Stage-0 decompressor):
+ * opengate/sfx_stub.S & opengate/sfx_lzma.c (ARM64 BCJ + LZMA1 SFX Stage-0 decompressor):
  *   - r5_sfx_lzma_unpack(const uint8_t *hdr, uint8_t *dst):
- *       LZMA1 (lc=0, lp=0, pb=0, dict_size=16384) self-extractor invoked by
- *       sfx_stub.S (_start @ 0xFE020000) with SP=0xFE110000 (USBDMA stack) and
- *       5228 B probability table (5264 B struct lzma_state) in USBDMA
- *       (0xFE100000..0xFE10148F), unpacking r5_og_lzma_hdr -> 0xFE028000 (disjoint from SFX & state), followed by
- *       dc cvau + dsb sy + ic iallu + dsb sy + isb and br 0xFE028000.
+ *       ARM64 B/BL BCJ + LZMA1 (lc=0, lp=2, pb=2, dict_size=16384) self-extractor
+ *       invoked by sfx_stub.S (_start @ 0xFE020000) with SP=0xFE110000 (USBDMA stack)
+ *       and 4246-prob (8492 B) probability table in USBDMA (0xFE100000..0xFE10214F),
+ *       unpacking r5_og_lzma_hdr -> 0xFE028000 (disjoint from SFX & state), followed
+ *       by inline AArch64 B/BL reverse BCJ + dc cvau + dsb sy + ic iallu + dsb sy +
+ *       isb and br 0xFE028000.
  */
 uint8_t *r5_sfx_lzma_unpack(const uint8_t *hdr, uint8_t *dst);
 

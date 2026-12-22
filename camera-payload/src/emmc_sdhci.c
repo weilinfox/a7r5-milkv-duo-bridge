@@ -44,7 +44,7 @@ static void sdhci_sw_reset(uint8_t bits)
     }
 }
 
-static void sdhci_clear_fault(void)
+static __attribute__((noinline)) void sdhci_clear_fault(void)
 {
     sdhci_sw_reset(R5_BIT(1) | R5_BIT(2));
     mmio_w16(R5_SDHCI_INT_STS, mmio_r16(R5_SDHCI_INT_STS));
@@ -241,7 +241,6 @@ int r5_mmc_init(void)
     mmio_w16(R5_SDHCI_CLKCTL, saved_clk);
     r5_udelay(100u);
     g_mmc_ready = 1;
-    g_boot_sectors = mmc_read_ext_csd_boot_sectors();
     return 0;
 
 restore_err:
@@ -260,6 +259,9 @@ uint32_t r5_mmc_boot_sectors(void)
 {
     if (!g_mmc_ready && r5_mmc_init() != 0) {
         return 0u;
+    }
+    if (g_boot_sectors == 0u) {
+        g_boot_sectors = mmc_read_ext_csd_boot_sectors();
     }
     return g_boot_sectors;
 }
