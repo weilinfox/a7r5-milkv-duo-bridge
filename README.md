@@ -1,6 +1,10 @@
-# Milk-V Duo — Sony A7R V 脱机引导与备份套件（`milkv-duo-r5-bridge`）
+# Milk-V Duo — Sony A7R V 纯内存 Open Gate 注入、引导与脱机备份套件（`milkv-duo-r5-bridge`）
 
-本独立项目专为 **Milk-V Duo（CV1800B / Duo 256M）** 设计，利用板载 **40-pin 排针 + USB Host（底板 `USB1` 默认接相机侧面 USB Type-C，也支持编译切回 Multi 前排 USB 2.0）+ 板载 MicroSD 卡槽 + 蓝色状态 LED + 双核异构 RISC-V（Linux 大核 + C906 实时小核）**，实现针对 **Sony A7R V（ILCE-7RM5）** 的 BootROM 底层串口 RAM 注入与 480 Mbps 高速 USB Fastboot 脱机只读备份、校验及开机自启动。
+本独立项目专为 **Milk-V Duo（CV1800B / Duo 256M）** 设计，利用板载 **40-pin 排针 + USB Host（底板 `USB1` 默认接相机侧面 USB Type-C，也支持编译切回 Multi 前排 USB 2.0）+ 板载 MicroSD 卡槽 + 蓝色状态 LED + 双核异构 RISC-V（Linux 大核 + C906 实时小核）**，围绕 **Sony A7R V（`ILCE-7RM5`，FW 4.00）** 提供一套完整的 **Route A 纯内存 BootROM 串口注入与底层研究平台**：
+
+- **纯内存 3:2 Open Gate 视频注入（零闪存写入）**：通过 `opengate_mvp1.bin`（AArch64 BCJ + LZMA1 SFX，`7188 B <= 7200 B`）在相机冷启阶段纯内存注入 Mira/Cetus 双芯片，实现全画幅 4K/8K 统一 3:2 Open Gate 录制、满屏 3:2 取景回放与纯 RAM 静/动态坏点屏蔽修复，支持 Milk-V Duo 脱机开机自动注入（`R5_MODE="opengate"`），**断电重启即 100% 恢复原厂固件**；
+- **IMX451 传感器纯 RAM 探测与研究框架**：提供独立隔离的 `chainload`、`regmatrix-probe`、`winwv-probe`（及应急 `reset-bc0015`）裸机载荷，在严格零写闪存与零触碰 Backup NVRAM 影子区的前提下验证传感器寄存器、垂直窗口平移与高分辨率读出方案（已实机定量证实 `0x45` 具备完整 3:2 垂直扫描范围 `[97, 6433)`，正向全幅 `4752×3168 → 3840×2560 @ 30p` 推进）；
+- **480 Mbps 高速 USB Fastboot 脱机只读备份与双哈希校验**：出厂默认 `R5_MODE="readonly"`，自动脱机导出 Mira/Cetus BootROM、Cetus OSPI-NOR、eMMC 全盘及解密 `nflasha2`，并完成流式 + 清缓存冷重读 **SHA-256 + SHA-512** 双哈希校验。
 
 > **安全与硬件连接硬性规则（实机验证）**
 > 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
@@ -11,7 +15,7 @@
 >    - **默认编译（`USB_PORT=typec`，[camera-payload/include/r5_config.h](camera-payload/include/r5_config.h) 默认 `R5_USB_PORT_TYPEC 1`）**：通过 A7R V 实机验证的 `GPIO(17,16)` 切口开关与 `GPIO(13,1)` 正反插 CC1/CC2 自动翻转，让裸机 Fastboot（`18d1:4ee0`）直接走**机身侧面 USB Type-C 口**（480 Mbps High-Speed）。此时 Multi 只需接后排 4 根 1.8V 串口线，底板 `USB1` 用普通双头 Type-C 线直连相机侧面 Type-C 口即可（正反插均可）；
 >    - **可选切回 Multi 前排 USB 2.0（`make build-fastboot USB_PORT=multi`，或在 [camera-payload/include/r5_config.h](camera-payload/include/r5_config.h) 中设 `R5_USB_PORT_TYPEC 0`）**：保持冷复位默认路由，让 Fastboot（`18d1:4ee0`）走相机 **Multi 15 针前排 USB 2.0 引脚（`A1=5V, A2=D-, A3=D+, A5=GND`）**；
 >    - 无论哪种路由，都请先在相机**关机状态**下插好底板 `USB1` 与 `Multi` 串口线，再将相机电源打到 **ON**；不要等相机开机进入正常拍照模式后再插 `USB1`。
-> 4. **默认只读**：开机自启动默认运行 **`readonly` 只读备份模式**，绝不会在开机时自动向相机 eMMC 发送任何 `flash:` 写入命令。
+> 4. **Route A 零闪存写入与默认只读**：开机自启动出厂默认运行 **`readonly` 只读备份模式**，绝不会向相机 eMMC / OSPI-NOR 发送任何 `flash:` 写入命令；即使切至 **`opengate` 纯内存注入**或运行传感器纯 RAM 探针，亦严格禁止写入任何机内闪存及 Backup NVRAM 影子区（详见 [docs/INCIDENT_ROUTE_A_BC0015.md](docs/INCIDENT_ROUTE_A_BC0015.md)），断电重启即 100% 恢复原厂固件。
 > 5. **零硬编码密钥与必填 `UNLOCK_CODE`**：
 >    - `camera-payload/`（独立 `GPL-2.0-only` 目录，无硬编码索尼密钥、无原厂固件）可由本仓库直接编译产出 `fastboot.bin`，运行时在相机内存动态推导 eMMC 解密密钥，并随 `install-to-duo.sh` 一键部署到 Milk-V Duo；
 >    - **重要**：出于合规原则，本仓库**绝不内置** CXD90057 BootROM 的 32 位解锁码（模板 [r5-duo.conf](system/init/r5-duo.conf) 中默认留空 `UNLOCK_CODE=""`），但 A7R V BootROM 在缺少合法 `SET_UNLOCK` 时不会跳转执行 `fastboot.bin`（不填无法启动）。请用户自行参考上游仓库 [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE) 获取对应机型的 32 位解锁码，并填写到本地 Duo SD 卡的 `/boot/r5-duo/r5-duo.conf`（或 `/mnt/sd/r5-duo/r5-duo.conf`）中 `UNLOCK_CODE="0x..."`（写一次即可，脱机开机自启会自动读取，无需每次在命令行传参；支持 Windows CRLF 换行）。
@@ -65,7 +69,7 @@ milkv-duo-r5-bridge/
 +-------------------------------------------------------------------------------+
 |                     Milk-V Duo (CV1800B / Duo 256M)                           |
 |                                                                               |
-|  [MicroSD Slot]       /mnt/sd/r5-duo/fastboot.bin & backups/ & r5-duo.conf   |
+|  [MicroSD Slot]       /mnt/sd/r5-duo/{fastboot,opengate_mvp1}.bin & backups/  |
 |  [Blue LED Auto: 440/354] 慢闪待机 / 快闪备份 / 常亮成功 / 2闪Debug / 3-5闪错误码 |
 |  [GP12/GP13 UART0]    保留为 Milk-V Duo Linux 调试串口（不接相机）              |
 |                                                                               |
@@ -132,6 +136,7 @@ make check
 - `camera-payload/build/chainload.bin`（纯内存冷启链式引导载荷，`3348 B`，零闪存写入）
 - `camera-payload/build/opengate_mvp1.bin`（路线 A 纯内存 3:2 Open Gate 载荷，AArch64 BCJ + LZMA1 (`lc=0, lp=2, pb=2`) SFX **`7188 B <= 7200 B`**，解压 `10076 B` 至 `0xFE028000`，SHA-256 `b715d491...`，断电即恢复 100% 原厂固件）
 - `camera-payload/build/regmatrix_probe_p5_46.bin` / `p6_44.bin` / `p7_43.bin`（独立纯 RAM RegMatrix col=11 传感器模式探测载荷，各未压缩 **`3740 B <= 7200 B`**，零触碰 Backup NVRAM 影子区，需显式运行 `make -C camera-payload regmatrix-probe` 编译）
+- `camera-payload/build/winwv_probe_p1_center.bin` / `p2a_top_zaf.bin` / `p2b_top_nozaf.bin` / `p3a_bot_zaf.bin` / `p3b_bot_nozaf.bin`（独立纯 RAM `0x45` 定高垂直窗口平移探测载荷，各未压缩 **`3752/3776 B <= 7200 B`**，零触碰 Backup NVRAM 影子区，需显式运行 `make -C camera-payload winwv-probe` 编译）
 
 #### Fastboot USB 端口编译选项速查
 
@@ -232,7 +237,7 @@ sh system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries -
 ## 日常模式切换与常见排障
 
 - **进入 Debug / SSH 模式（`root@192.168.42.1`）**：先**彻底拔空底板 `USB1`**（连另一头悬空的线也不能插），按住载板 **`SW1`（`GP7`）** 给 Milk-V Duo 本体 Type-C 上电（蓝灯呈 **2 闪 + 停顿**），即可通过 USB-NCM / RNDIS SSH 登录或更新文件。
-- **切回工作模式（自动备份）**：**彻底拔空 Duo 本体 Type-C**，确认相机处于**关机状态**，接好 **Multi 后排串口线**与**底板 `USB1` → 相机侧面 Type-C 线**，给 Milk-V Duo 上电看到 **1 Hz 慢闪** 后再打开相机电源。
+- **切回工作模式（只读备份 / Open Gate 脱机注入）**：**彻底拔空 Duo 本体 Type-C**，确认相机处于**关机状态**，接好 **Multi 后排串口线**（`readonly` 模式还需接**底板 `USB1` → 相机侧面 Type-C 线**；`opengate` 模式仅需 Multi 串口），给 Milk-V Duo 上电看到 **1 Hz 慢闪** 后再打开相机电源。
 - **串口救砖（载板 `USB2` 板载 CH343G）**：任何时候均可通过载板 `USB2`（`GP12/GP13 UART0`，`115200 8N1`）进入 Milk-V Duo Linux 控制台，查看 `/mnt/sd/r5-duo/logs/latest.log`、执行 `/opt/r5-duo/bin/duo-usb-host.sh device` 临时切回 USB 网卡，或停止后台服务 `/etc/init.d/S99z-r5-duo-bridge stop` 进行手动调试。
 - **常见现象速查**：
   - **Debug 模式下电脑看不到 RNDIS / USB 网卡**：检查底板 `USB1` 是否还插着线（包括悬空线），必须完全拔空后重新上电；
@@ -247,7 +252,7 @@ sh system/deploy/install-to-duo.sh --host root@192.168.42.1 --require-binaries -
 
 ## 免责声明（Disclaimer）
 
-本项目仅提供面向 **Milk-V Duo** 的开源串口与 USB Fastboot 通信、只读备份及校验工具。连接相机 1.8V Multi 接口或操作相机存储存在硬件损坏与保修失效风险，使用前请务必确认外部 1.8V 电平隔离电路与引脚连线，任何操作风险均由使用者自行承担。
+本项目仅提供面向 **Milk-V Duo** 的开源串口 BootROM 纯内存注入（含 Route A 3:2 Open Gate、传感器纯 RAM 探测）与 USB Fastboot 只读备份及校验工具。连接相机 1.8V Multi 接口、运行实验性相机内存载荷或操作相机存储均存在硬件损坏与保修失效风险，使用前请务必确认外部 1.8V 电平隔离电路与引脚连线，任何操作风险均由使用者自行承担。
 
 ## 致谢与上游参考（Credits & Upstream）
 
