@@ -282,13 +282,21 @@ _Static_assert((CPAPP_C01_ZAF_RO_CAVE_OFF + 0x4E0u) == CPAPP_C01_RO_CAVE_END_OFF
  * (col=11 occupies byte[3] of each 4-byte word below; all VAs <= 0x01102DC8,
  * strictly disjoint from 0x0119E040..0x0119E33F Backup shadow):
  */
-#define CPAPP_REGMAT_C11_R0_VA          0x011024C0u /* row 0, reg 0x0001 readout mode (orig 0x45) */
+#define CPAPP_REGMAT_C11_R0_VA          0x011024C0u /* row 0, reg 0x0001 readout mode   (orig 0x45) */
 #define CPAPP_REGMAT_C11_R0_OFF         0x00FFA4C0u
-#define CPAPP_REGMAT_C11_R2_VA          0x011024F0u /* row 2, reg 0x0005 WINWV_EN/ZAF (orig 0x04) */
+#define CPAPP_REGMAT_C11_R2_VA          0x011024F0u /* row 2, reg 0x0005 WINWV_EN/ZAF   (orig 0x04) */
 #define CPAPP_REGMAT_C11_R2_OFF         0x00FFA4F0u
-#define CPAPP_REGMAT_C11_R7_VA          0x01102568u /* row 7, reg 0x000E ZAF_WIN0     (orig 0x05) */
+#define CPAPP_REGMAT_C11_R3_VA          0x01102508u /* row 3, reg 0x0006 WINWV_ST[7:0]  (orig 0x47, word 0x4745DBDD) */
+#define CPAPP_REGMAT_C11_R3_OFF         0x00FFA508u
+#define CPAPP_REGMAT_C11_R4_VA          0x01102520u /* row 4, reg 0x0007 WINWV_ST[15:8] (orig 0x00, word 0x00040505) */
+#define CPAPP_REGMAT_C11_R4_OFF         0x00FFA520u
+#define CPAPP_REGMAT_C11_R5_VA          0x01102538u /* row 5, reg 0x0008 WINWV_SZ[7:0]  (orig 0x7A, word 0x7A3D614B) */
+#define CPAPP_REGMAT_C11_R5_OFF         0x00FFA538u
+#define CPAPP_REGMAT_C11_R6_VA          0x01102550u /* row 6, reg 0x0009 WINWV_SZ[15:8] (orig 0x0C, word 0x0C040102) */
+#define CPAPP_REGMAT_C11_R6_OFF         0x00FFA550u
+#define CPAPP_REGMAT_C11_R7_VA          0x01102568u /* row 7, reg 0x000E ZAF_WIN0       (orig 0x05) */
 #define CPAPP_REGMAT_C11_R7_OFF         0x00FFA568u
-#define CPAPP_REGMAT_C11_R8_VA          0x01102580u /* row 8, reg 0x0010 ZAF_WIN1     (orig 0x1C) */
+#define CPAPP_REGMAT_C11_R8_VA          0x01102580u /* row 8, reg 0x0010 ZAF_WIN1       (orig 0x1C) */
 #define CPAPP_REGMAT_C11_R8_OFF         0x00FFA580u
 #define CPAPP_REGMATRIX_COL11_SEL_VA    0x01102DC8u /* modeoff[23] == 11 (0x0B) load sentinel */
 #define CPAPP_REGMATRIX_COL11_SEL_OFF   0x00FFADC8u
@@ -299,6 +307,14 @@ _Static_assert((CPAPP_REGMAT_C11_R0_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R0_
                "CPAPP_REGMAT_C11_R0_OFF mismatch");
 _Static_assert((CPAPP_REGMAT_C11_R2_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R2_VA,
                "CPAPP_REGMAT_C11_R2_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R3_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R3_VA,
+               "CPAPP_REGMAT_C11_R3_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R4_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R4_VA,
+               "CPAPP_REGMAT_C11_R4_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R5_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R5_VA,
+               "CPAPP_REGMAT_C11_R5_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R6_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R6_VA,
+               "CPAPP_REGMAT_C11_R6_OFF mismatch");
 _Static_assert((CPAPP_REGMAT_C11_R7_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R7_VA,
                "CPAPP_REGMAT_C11_R7_OFF mismatch");
 _Static_assert((CPAPP_REGMAT_C11_R8_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R8_VA,

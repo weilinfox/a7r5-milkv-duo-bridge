@@ -104,6 +104,11 @@ _FLAGS_SYNC := $(shell \
             $(BUILD)/regmatrix_probe_p5_46.elf $(BUILD)/regmatrix_probe_p5_46.bin \
             $(BUILD)/regmatrix_probe_p6_44.elf $(BUILD)/regmatrix_probe_p6_44.bin \
             $(BUILD)/regmatrix_probe_p7_43.elf $(BUILD)/regmatrix_probe_p7_43.bin \
+            $(BUILD)/winwv_probe_p1_center.elf $(BUILD)/winwv_probe_p1_center.bin \
+            $(BUILD)/winwv_probe_p2a_top_zaf.elf $(BUILD)/winwv_probe_p2a_top_zaf.bin \
+            $(BUILD)/winwv_probe_p2b_top_nozaf.elf $(BUILD)/winwv_probe_p2b_top_nozaf.bin \
+            $(BUILD)/winwv_probe_p3a_bot_zaf.elf $(BUILD)/winwv_probe_p3a_bot_zaf.bin \
+            $(BUILD)/winwv_probe_p3b_bot_nozaf.elf $(BUILD)/winwv_probe_p3b_bot_nozaf.bin \
             $(BUILD)/sfx_lzma.o $(BUILD)/sfx_lzma_host \
             $(BUILD)/og_patch.elf $(BUILD)/og_patch.elf.raw $(BUILD)/og_patch_blob.S \
             $(BUILD)/.cflags.stamp; \
@@ -146,8 +151,19 @@ REGMAT_PROBE_ELFS  := $(BUILD)/regmatrix_probe_p5_46.elf \
                       $(BUILD)/regmatrix_probe_p6_44.elf \
                       $(BUILD)/regmatrix_probe_p7_43.elf
 
-.PHONY: all chainload opengate reset-bc0015 regmatrix-probe clean check-toolchain \
-        verify verify-chainload verify-opengate verify-reset-bc0015 verify-regmatrix-probe
+WINWV_PROBE_BINS   := $(BUILD)/winwv_probe_p1_center.bin \
+                      $(BUILD)/winwv_probe_p2a_top_zaf.bin \
+                      $(BUILD)/winwv_probe_p2b_top_nozaf.bin \
+                      $(BUILD)/winwv_probe_p3a_bot_zaf.bin \
+                      $(BUILD)/winwv_probe_p3b_bot_nozaf.bin
+WINWV_PROBE_ELFS   := $(BUILD)/winwv_probe_p1_center.elf \
+                      $(BUILD)/winwv_probe_p2a_top_zaf.elf \
+                      $(BUILD)/winwv_probe_p2b_top_nozaf.elf \
+                      $(BUILD)/winwv_probe_p3a_bot_zaf.elf \
+                      $(BUILD)/winwv_probe_p3b_bot_nozaf.elf
+
+.PHONY: all chainload opengate reset-bc0015 regmatrix-probe winwv-probe clean check-toolchain \
+        verify verify-chainload verify-opengate verify-reset-bc0015 verify-regmatrix-probe verify-winwv-probe
 
 all: check-toolchain $(BUILD)/fastboot.bin verify
 
@@ -158,6 +174,8 @@ opengate: check-toolchain $(BUILD)/opengate_mvp1.bin verify-opengate
 reset-bc0015: check-toolchain $(BUILD)/opengate_reset_bc0015.bin verify-reset-bc0015
 
 regmatrix-probe: check-toolchain $(REGMAT_PROBE_BINS) verify-regmatrix-probe
+
+winwv-probe: check-toolchain $(WINWV_PROBE_BINS) verify-winwv-probe
 
 check-toolchain:
 	@if [ "$(ACTIVE_TC)" = "missing" ]; then \
@@ -319,6 +337,31 @@ $(BUILD)/regmatrix_probe_%.bin: $(BUILD)/regmatrix_probe_%.elf
 	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
 	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
 
+# Standalone pure-RAM RegMatrix col=11 (Reg 0x0001 = 0x45 untouched) vertical window shift probes
+# Strictly excluded from all/chainload/opengate; zero Backup NVRAM writes, zero code caves.
+$(BUILD)/winwv_probe_p1_center.o: chainload/winwv_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_R05=0x05u -DPROBE_WINWV_ST=0x0239u -DPROBE_WINWV_SZ=0x0543u -DPROBE_CLEAR_ZAF=0u -c -o $@ $<
+
+$(BUILD)/winwv_probe_p2a_top_zaf.o: chainload/winwv_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_R05=0x05u -DPROBE_WINWV_ST=0x0049u -DPROBE_WINWV_SZ=0x0543u -DPROBE_CLEAR_ZAF=0u -c -o $@ $<
+
+$(BUILD)/winwv_probe_p2b_top_nozaf.o: chainload/winwv_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_R05=0x01u -DPROBE_WINWV_ST=0x0049u -DPROBE_WINWV_SZ=0x0543u -DPROBE_CLEAR_ZAF=1u -c -o $@ $<
+
+$(BUILD)/winwv_probe_p3a_bot_zaf.o: chainload/winwv_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_R05=0x05u -DPROBE_WINWV_ST=0x0429u -DPROBE_WINWV_SZ=0x0543u -DPROBE_CLEAR_ZAF=0u -c -o $@ $<
+
+$(BUILD)/winwv_probe_p3b_bot_nozaf.o: chainload/winwv_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_R05=0x01u -DPROBE_WINWV_ST=0x0429u -DPROBE_WINWV_SZ=0x0543u -DPROBE_CLEAR_ZAF=1u -c -o $@ $<
+
+$(BUILD)/winwv_probe_%.elf: $(BUILD)/winwv_probe_%.o $(REGMAT_COMMON_OBJS) mira.ld
+	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $< $(REGMAT_COMMON_OBJS)
+
+$(BUILD)/winwv_probe_%.bin: $(BUILD)/winwv_probe_%.elf
+	$(OBJCOPY) -O binary $< $@
+	@sz=$$(wc -c < $@ | tr -d ' '); pad=$$(((4 - (sz % 4)) % 4)); \
+	 if [ $$pad -gt 0 ]; then dd if=/dev/zero bs=1 count=$$pad >> $@ 2>/dev/null; fi
+
 verify: $(BUILD)/fastboot.elf $(BUILD)/cetus_agent.elf $(BUILD)/fastboot.bin
 	@sig=$$(od -An -tx1 -N4 $(BUILD)/fastboot.elf | tr -d ' \n'); \
 	 mach=$$(od -An -tx1 -j18 -N2 $(BUILD)/fastboot.elf | tr -d ' \n'); \
@@ -460,6 +503,35 @@ verify-regmatrix-probe: $(REGMAT_PROBE_ELFS) $(REGMAT_PROBE_BINS)
 	 for name in p5_46 p6_44 p7_43; do \
 		elf="$(BUILD)/regmatrix_probe_$$name.elf"; \
 		bin="$(BUILD)/regmatrix_probe_$$name.bin"; \
+		sig=$$(od -An -tx1 -N4 "$$elf" | tr -d ' \n'); \
+		mach=$$(od -An -tx1 -j18 -N2 "$$elf" | tr -d ' \n'); \
+		entry=$$(od -An -tx1 -j24 -N8 "$$elf" | tr -d ' \n'); \
+		sz=$$(wc -c < "$$bin" | tr -d ' '); \
+		if [ "$$sig" != "7f454c46" ] || [ "$$mach" != "b700" ] || [ "$$entry" != "000002fe00000000" ]; then \
+			echo "ERROR: Invalid AArch64 ELF header for $$elf (sig=$$sig mach=$$mach entry=$$entry)"; exit 1; \
+		fi; \
+		if [ "$$sz" -le 0 ] || [ "$$sz" -gt 7200 ]; then \
+			echo "ERROR: $$bin ($$sz bytes) exceeds 7200 B Cetus 3.0s SPI timeout budget"; exit 1; \
+		fi; \
+		dis_tmp=$$(mktemp); \
+		if ! $(OBJDUMP) -d "$$elf" > "$$dis_tmp"; then \
+			rm -f "$$dis_tmp"; echo "ERROR: $(OBJDUMP) -d $$elf failed"; exit 1; \
+		fi; \
+		fp_hits=$$(awk '/^[[:space:]]*[0-9a-f]+:/ { sub(/^[[:space:]]*[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, ""); if ($$0 ~ /(^|[[:space:],{\[])([vq][0-9]+|[dsbh][0-9]+[,\]])|^(fmov|movi|ld1|st1|dup|fmla|fadd|fsub|fmul|fdiv)[[:space:]]/) print }' "$$dis_tmp" | wc -l | tr -d ' '); \
+		rm -f "$$dis_tmp"; \
+		if [ "$$fp_hits" != "0" ]; then \
+			echo "ERROR: $$elf contains $$fp_hits FP/ASIMD instructions"; exit 1; \
+		fi; \
+		echo "Built $$bin ($$sz B uncompressed <= 7200 B Cetus SPI budget, 0 FP/NEON insns, AArch64 entry 0xFE020000, toolchain=$(ACTIVE_TC))"; \
+	 done
+
+verify-winwv-probe: $(WINWV_PROBE_ELFS) $(WINWV_PROBE_BINS)
+	@if [ -z "$(OBJDUMP)" ]; then \
+		echo "ERROR: No objdump found to verify zero FP/ASIMD instructions"; exit 1; \
+	 fi; \
+	 for name in p1_center p2a_top_zaf p2b_top_nozaf p3a_bot_zaf p3b_bot_nozaf; do \
+		elf="$(BUILD)/winwv_probe_$$name.elf"; \
+		bin="$(BUILD)/winwv_probe_$$name.bin"; \
 		sig=$$(od -An -tx1 -N4 "$$elf" | tr -d ' \n'); \
 		mach=$$(od -An -tx1 -j18 -N2 "$$elf" | tr -d ' \n'); \
 		entry=$$(od -An -tx1 -j24 -N8 "$$elf" | tr -d ' \n'); \

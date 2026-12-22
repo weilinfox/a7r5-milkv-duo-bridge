@@ -32,6 +32,7 @@ camera-payload/
 ├── chainload/
 │   ├── main.c              # Route A pure-RAM cold-boot chainloader, Plan A C01 & MVP-1 DRAM hooks
 │   ├── regmatrix_probe.c   # Standalone pure-RAM RegMatrix col=11 sensor mode probe (P=5/6/7, zero Backup writes)
+│   ├── winwv_probe.c       # Standalone pure-RAM RegMatrix col=11 (0x45) fixed-height vertical window shift probes
 │   └── reset_bc0015.c      # Standalone single-purpose 0x00BC0015/0x00BC001C Backup recovery payload (isolated)
 ├── opengate/
 │   ├── lzma_pack.py        # Clean-room host ARM64 B/BL BCJ + LZMA1 packer + verifier (lc=0,lp=2,pb=2,dict=16384)
@@ -92,13 +93,21 @@ make -C camera-payload opengate
 # 6. Standalone Pure-RAM RegMatrix col=11 Sensor Mode Probes (P=5/6/7: 0x46/0x44/0x43, 3740 B each <= 7200 B, zero Backup NVRAM writes)
 make -C camera-payload regmatrix-probe
 
+# 7. Standalone Pure-RAM RegMatrix col=11 (0x45) Fixed-Height Vertical Window Shift Probes (5 binaries, 3752/3776 B <= 7200 B, zero Backup NVRAM writes)
+make -C camera-payload winwv-probe
+
 # Output binaries (entry 0xFE020000, <= 64 KiB; Open Gate / probe payloads <= 7200 B Cetus SPI budget):
-#   camera-payload/build/fastboot.bin              (~24.3 KiB Type-C / ~23.7 KiB Multi, 0 FP/NEON)
-#   camera-payload/build/chainload.bin             (3348 B, 0 FP/NEON)
-#   camera-payload/build/opengate_mvp1.bin         (7188 B ARM64-BCJ+LZMA1 SFX <= 7200 B, raw 10076 B @ 0xFE028000, og_patch.elf 1336 B <= 2048 B, 0 FP/NEON, host sfx_lzma_host round-trip verified)
-#   camera-payload/build/regmatrix_probe_p5_46.bin (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x46)
-#   camera-payload/build/regmatrix_probe_p6_44.bin (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x44)
-#   camera-payload/build/regmatrix_probe_p7_43.bin (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x43)
+#   camera-payload/build/fastboot.bin                 (~24.3 KiB Type-C / ~23.7 KiB Multi, 0 FP/NEON)
+#   camera-payload/build/chainload.bin                (3348 B, 0 FP/NEON)
+#   camera-payload/build/opengate_mvp1.bin            (7188 B ARM64-BCJ+LZMA1 SFX <= 7200 B, raw 10076 B @ 0xFE028000, og_patch.elf 1336 B <= 2048 B, 0 FP/NEON, host sfx_lzma_host round-trip verified)
+#   camera-payload/build/regmatrix_probe_p5_46.bin    (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x46)
+#   camera-payload/build/regmatrix_probe_p6_44.bin    (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x44)
+#   camera-payload/build/regmatrix_probe_p7_43.bin    (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x43)
+#   camera-payload/build/winwv_probe_p1_center.bin    (3752 B uncompressed <= 7200 B, 0 FP/NEON, 0x45 ST=0x0239 SZ=0x0543 r05=0x05)
+#   camera-payload/build/winwv_probe_p2a_top_zaf.bin  (3752 B uncompressed <= 7200 B, 0 FP/NEON, 0x45 ST=0x0049 SZ=0x0543 r05=0x05)
+#   camera-payload/build/winwv_probe_p2b_top_nozaf.bin(3776 B uncompressed <= 7200 B, 0 FP/NEON, 0x45 ST=0x0049 SZ=0x0543 r05=0x01)
+#   camera-payload/build/winwv_probe_p3a_bot_zaf.bin  (3752 B uncompressed <= 7200 B, 0 FP/NEON, 0x45 ST=0x0429 SZ=0x0543 r05=0x05)
+#   camera-payload/build/winwv_probe_p3b_bot_nozaf.bin(3776 B uncompressed <= 7200 B, 0 FP/NEON, 0x45 ST=0x0429 SZ=0x0543 r05=0x01)
 ```
 
 ## Route A Pure-RAM 3:2 Open Gate (`opengate_mvp1.bin`)
@@ -137,7 +146,7 @@ Each binary applies exactly **5 pre-image-checked `u32` patches** in Cetus `cpap
 1. `0x00381144` (`+0x00279144`): `0xF77FF1DC -> 0xBF00E014` (`b.n 0x00381170; nop`) — bypasses the SLVS-EC error `0x0095E046` Backup flush and `ElectrostaticError` crash so non-viable modes remain safely observable without touching flash.
 2. `0x011024C0` / `0x011024F0` / `0x01102568` / `0x01102580`: in-place `.rodata` `RegMatrix col=11` updates (`Reg 0x0001 = PROBE_REG0001`, `0x0005 = 0x00`, `0x000E = 0x00`, `0x0010 = 0x00`).
 
-Full clean post-recovery hardware re-test results (`P=5/6/7` all confirmed non-viable, normal reboot restores 100% stock, **Plan B formally closed** in favor of Plan A `C01`) are documented in [../docs/PLAN_B_PROBE_FEASIBILITY.md](../docs/PLAN_B_PROBE_FEASIBILITY.md).
+Full clean post-recovery hardware re-test results (`P=5/6/7` non-viable, normal reboot restores 100% stock) and the reopened **`make -C camera-payload winwv-probe`** 5-binary `0x45` fixed-height vertical window shift suite (`chainload/winwv_probe.c`, keeping `Reg 0x0001 = 0x45` untouched and `WINWV_SZ = 0x0543` fixed while shifting `WINWV_ST` across `0x0239`/`0x0049`/`0x0429` with zero Backup NVRAM writes, zero code caves, and zero `0xFE04EB00` hooks) are documented in [../docs/PLAN_B_PROBE_FEASIBILITY.md](../docs/PLAN_B_PROBE_FEASIBILITY.md).
 
 ### Empirical `CxxxxM01.XML` Investigation Conclusion (Milestone 3b)
 Binary inspection of FW 4.00 `appFw.so`, `/usr/lib/libmpr.so`, and live-recorded sidecar XML clips (`C0162M01.XML`..`C0173M01.XML`, e.g. `C0163M01.XML`) established why `CxxxxM01.XML` intentionally retains stock values:

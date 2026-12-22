@@ -131,4 +131,75 @@ Analysis combining verified FW 4.00 Cetus (`cpapp-b.bin`) sensor tables (`01_sen
 
 - **PDAF (`ZAF_WIN`)**: `C11` (`0x0880`/`0x08C0`) normally sets `0x0005=0x04`, `0x000e=0x05`, `0x0010=0x1c`. The pure-RAM `regmatrix_probe` binaries zero `0x0005/0x000e/0x0010` (`0x00`) in `.rodata` `RegMatrix col=11` to prevent out-of-range PDAF window faults when probing alternate `Reg 0x0001` mode codes (`0x46`/`0x44`/`0x43`). Any future Phase-3 Plan B effort must recalibrate `ZAF_WIN` vertical window registers (`0x000e`/`0x0010`) proportionally to `~3168` lines after a clean post-recovery `regmatrix_probe` identifies a viable `Reg 0x0001` mode.
 - **Thermal & Power Envelope**: Reading `3168` lines instead of `2672` / `2160` cropped lines increases SLVS-EC active duty cycle by `+18%..+46%` (`RS = 22.43 ms` vs `~15-18 ms`), and encoding `3840x2560` (`+18.5%` pixels vs `3840x2160`) or `4736x3152` (`+80%` pixels) raises ISP/HEVC power by an estimated **~0.5-1.0 W** (still far below A7R V's `8K 24p` `7680x4320` thermal load, `33.18 MP`, where the body sustains continuous 8K recording).
-- **Status & Engineering Convergence**: With `0x43`/`0x44`/`0x45`/`0x46` cleanly ruled out on a verified stock baseline (Section 5.1–5.2), Plan B is **formally closed** and Section 6 is retained solely as architectural reference. Active Route A Open Gate development focuses exclusively on **Plan A (`C01` `3x3` full-frame 3:2 `3168x2112` -> `3072x2048` in `opengate_mvp1.bin`)**.
+- **Status & Engineering Convergence**: Section 5.1–5.2 cleanly ruled out alternate `Reg 0x0001` codes (`0x43`/`0x44`/`0x46`) on a verified stock baseline; however, **Plan B closure is now reopened pending the Section 7 `0x45` fixed-height vertical window shift (`winwv-probe`) experiment** testing whether stock `0x45` itself can scan physical rows `[73..568]` and `[5937..6433)` outside its default 16:9 zone. Meanwhile, production Route A Open Gate remains anchored on live-verified **Plan A (`C01` `3x3` full-frame 3:2 `3168x2112` -> `3072x2048` in `opengate_mvp1.bin`)**.
+
+---
+
+## 7. Reopened Plan B Experiment: Pure-RAM `0x45` Fixed-Height Vertical Window Shift (`make -C camera-payload winwv-probe`)
+
+> **Status (2026-12-22)**: **PLAN B BREAKTHROUGH — `0x45` FULL 3:2 VERTICAL SCAN RANGE HARDWARE-PROVEN (`[97, 6433)`)!**
+> While alternate `Reg 0x0001` codes `0x43`/`0x44`/`0x46` failed in Section 5, static analysis across all 20 FW 4.00 `RegMatrix` columns proved exact zero-error `WINWV_SZ` and `WINWV_ST` coordinate laws, and live hardware testing of all 5 Carbon-High-approved `winwv_probe_*.bin` payloads **definitively overturned the prior assumption that `Reg 0x0001 = 0x45` is silicon-locked to central 16:9 rows**.
+
+### 7.1 Static Coordinate Laws Verified Across All 20 `RegMatrix` Columns (`cpapp-b.bin`)
+
+Cross-referencing `RegMatrix` (`0x011024B4`, 92 rows × 20 cols) with `Table I0` (`0x00EA46C6`, `t52[11..15]` = `(Dt, Mt, H, Mb, Db)`) and `Table E` (`0x00EA51C2`, `t32[4]` = `Y`):
+
+1. **`C11` vs `C10` 92-Row Diff (`0x45` 4K30p `4752x2672` vs `0x45` 4K60p `3840x2160`)**: Only **7 of 92 rows** differ (`r02`: `0x04 -> 0x05`, `r03/r04`: `WINWV_ST 71 -> 1093`, `r05/r06`: `WINWV_SZ 3194 -> 1085`, `r07/r08`: `ZAF_WIN 0x05/0x1C -> 0x0B/0x16`). All 85 remaining rows (including `Reg 0x0019 = 66` and all 77 analog/ADC/SLVS registers) are 100% identical.
+2. **Exact `WINWV_SZ` Law (13/13 Active-ROI + Full-Frame Modes, `0`-line error)**:
+   - `2 * WINWV_SZ == Dt + Mt + ActiveH + Mb + Db` (total SLVS-EC image-zone output lines).
+   - Stock `C11` uses `(Dt, Mt, ActiveH, Mb, Db) = (2, 10, 2672, 10, 0)` -> `+22` margin/dummy lines -> `2694` total lines -> **`WINWV_SZ = 1347` (`0x0543`)**. (Stock `C11`'s `3194` is the inactive `1x1` default `6388 / 2`, NOT `3168 + 26`.)
+3. **Exact `WINWV_ST` Law (9/9 `B in {1, 2, 3}` Modes, `0`-line error)**:
+   - `WINWV_ST == 3265 - B * (Dt + Mt + ActiveH / 2)` (centered on physical row `3265.0`, accounting for asymmetric `(Dt, Db)`).
+   - Verified with `0` error across `C04` (`1171`), `C08` (`1501`), `C10` (`1093`), `C12` (`1501`), `C13` (`1101`), `C15/16` (`71`), `C17/18` (`1169`).
+   - `Table E Y` (`t32[4]`) corresponds to `ST + B * Dt` (first line after top dummy: `C15/16 = 71 + 6 = 77`, `C12/C13 = 1501 / 1101`, `C11 = 569 + 4 = 573` vs `574`).
+   - Derived `C11` fixed-height (`ActiveH = 2672`, `WINWV_SZ = 0x0543`) physical coordinates (`top margin = (2 + 10) * 2 = 24` phys rows):
+     - **Top-aligned (`3:2` top edge `[97, 5441)`)**: `WINWV_ST = 73` (`0x0049`, `-496` phys / `-248` binned rows)
+     - **Stock-centered (`16:9` `[593, 5937)`)**: `WINWV_ST = 569` (`0x0239`, `0` shift)
+     - **Bottom-aligned (`3:2` bottom edge `[1089, 6433)`)**: `WINWV_ST = 1065` (`0x0429`, `+496` phys / `+248` binned rows)
+     - Expected 2160p vertical shift: `+/-248 * 2160 / 2672 = +/-200.48 px` (total top-to-bottom shift **`400.96 px`**).
+4. **Note on `Table L RdLines` (`t68[7]`)**: `RdLines - WINWV_SZ` is `+46` on `C11` (`1393 - 1347`) vs `+52` on `C10` (`1137 - 1085`), so it is mode-derived rather than a universal constant; keeping `ActiveH = 2672` constant isolates sensor scan range from `RdLines`/Camcore/ISP buffer sizing.
+
+### 7.2 Safety Invariants & 5-Probe Matrix (`Carbon High APPROVED`, `0` FP/NEON, `<= 7200 B`)
+
+- Modeled directly on `regmatrix_probe.c` (`camera-payload/chainload/winwv_probe.c`, standalone target `make -C camera-payload winwv-probe`, excluded from `all`/`chainload`/`opengate` — `opengate_mvp1.bin` remains 100% unchanged).
+- **ZERO** writes to `0x0119E040..0x0119E33F` (`BACKUP.BIN` subsystem `0xbc` shadow; highest patched VA `0x01102580` is `622.7 KiB` below `0x0119E040`), **ZERO** writes to `0x0095CCFC` (read-only sentinel), **ZERO** writes to `0x011024C0` (`Reg 0x0001 = 0x45` untouched), **ZERO** `0xFE04EB00` / `av-cam` / `initrd` / `og_patch` / LZMA / code caves; includes `0x00381144 -> 0xBF00E014` (`b.n 0x00381170; nop`).
+- Independently byte-for-byte audited and **`APPROVED`** by Gemini Carbon (High) (`0e25672a`, 2026-12-22):
+
+| Binary (`camera-payload/build/`) | `r05` (`0x011024F0`) | `WINWV_ST` (`r03/r04`) | `WINWV_SZ` (`r05/r06`) | Clear ZAF (`r07/r08`) | Patches | Size | SHA-256 |
+|---|---|---|---|---|---:|---:|---|
+| `winwv_probe_p1_center.bin` | `0x05` | `0x0239` (`569`, center control) | `0x0543` (`1347`) | `0` (keep stock) | 6 | `3,752 B` | `8482f6dde78adb8bcc28e7ca3b7537e386f55875822168a5b8861355b9919df3` |
+| `winwv_probe_p2a_top_zaf.bin` | `0x05` | `0x0049` (`73`, top `-496`) | `0x0543` (`1347`) | `0` (keep stock) | 6 | `3,752 B` | `4ea3505694682f2b4428a490353f353c55c04f18e30dc6aec1c9151462f9e271` |
+| `winwv_probe_p2b_top_nozaf.bin` | `0x01` | `0x0049` (`73`, top `-496`) | `0x0543` (`1347`) | `1` (`0x00`/`0x00`) | 8 | `3,776 B` | `cd70b8ae173d82310dc137898bb67fe496c52ee44dec2cdcdf799f8b8254014c` |
+| `winwv_probe_p3a_bot_zaf.bin` | `0x05` | `0x0429` (`1065`, bot `+496`) | `0x0543` (`1347`) | `0` (keep stock) | 6 | `3,752 B` | `fd82e532c6770e3c9f6f0b285b935771d21537241de121bf9e4edca2f6e86dc5` |
+| `winwv_probe_p3b_bot_nozaf.bin` | `0x01` | `0x0429` (`1065`, bot `+496`) | `0x0543` (`1347`) | `1` (`0x00`/`0x00`) | 8 | `3,776 B` | `8e78aba0af74d6467ad3a24e348a57813ca314d3e5a137a8863692e4c1112fca` |
+
+### 7.3 Live Hardware Test Results & Quantitative Video Analysis (2026-12-22)
+
+Executed on physical Sony A7R V (`ILCE-7RM5`, FW 4.00, Full-Frame 4K 23.98p, `SAMYANG AF 14-24mm F2.8`, zero persistence across reboots). Recorded reference clips stored locally in `test-clips-p2a/` (`C0187.MP4` milky-white pillow for stripe analysis; `C0189.MP4` = `p2b_top_nozaf`; `C0190.MP4` = `p3b_bot_nozaf`):
+
+| Probe | LiveView & Recording Outcome | FOV Shift | Visual Artifacts |
+|---|---|---|---|
+| **`p1_center`** (`ST=569`, `r05=0x05`) | **PASS** — 100% stock-identical 4K 24p/30p LiveView & recording | `0 px` (stock baseline) | **None** (zero yellow stripes, zero defects) |
+| **`p2a_top_zaf`** (`ST=73`, `r05=0x05`) | **PASS (shifted)** — clean real scene pixels all the way to row `0` (`Y=97`), zero top black band | Shifted **UP** (`~-200.5 px` vs center) | Periodic horizontal faint yellow stripes |
+| **`p2b_top_nozaf`** (`ST=73`, `r05=0x01`, `C0189.MP4`) | **PASS (shifted)** — visually indistinguishable from `p2a_top_zaf` | Shifted **UP** (see NCC below) | Identical periodic yellow stripes |
+| **`p3a_bot_zaf`** (`ST=1065`, `r05=0x05`) | **PASS (shifted)** — clean real scene pixels all the way to row `2159` (`Y=6433`), zero bottom black band | Shifted **DOWN** (`~+200.5 px` vs center) | Periodic horizontal faint yellow stripes |
+| **`p3b_bot_nozaf`** (`ST=1065`, `r05=0x01`, `C0190.MP4`) | **PASS (shifted)** — visually indistinguishable from `p3a_bot_zaf` | Shifted **DOWN** (see NCC below) | Identical periodic yellow stripes |
+
+#### Quantitative Measurements (`C0187.MP4`, `C0189.MP4`, `C0190.MP4`)
+1. **Exact Vertical Displacement (`C0189` top `ST=73` vs `C0190` bottom `ST=1065`)**:
+   - **2D Box-Averaged Normalized Cross-Correlation**: **`dy = -400 px`** (`dx = -16 px`, **`NCC = 0.9764`**; dark pillow-bottom crease moved from `y = 1916` to `y = 1520`, `delta = -396 px`).
+   - **Theoretical prediction** (`992` physical rows = `496` binned rows × `2160 / 2672`): **`400.96 px`**.
+   - **Error**: **`< 1 px` (`< 0.25%`)**, with full sharp scene detail and **zero black truncation** at both the full 3:2 top edge (`Y = 97`) and full 3:2 bottom edge (`Y = 6433`).
+2. **Exact Root Cause of Periodic Yellow Stripes (`C0187.MP4`, milky-white pillow)**:
+   - **RGB Channel Signature** (peak rows vs local 17-row mean): **`dR = -3.3`, `dG = -5.4`, `dB = -38.0`** (mean across all detected peaks: `dR = -2.22`, `dG = -3.87`, `dB = -18.58`, `dYel = +15.53`) — a **pure Blue-channel drop**, turning neutral white into yellow.
+   - **Spatial Frequency DFT**: Overwhelming dominant peak at **`k = 89 cyc/frame`** -> **`24.270 px`** (in 2160p) = **`30.022` binned rows** (in `2672`) = **`60.045` physical sensor rows** (`amp = 11.501`, 3× stronger than any other bin; 2nd harmonic at `k = 178` = `15.011` binned / `30.022` physical rows). Secondary visual moiré beat occurs every `7 * 24.270 = 169.9 px ≈ 170 px` (`y = 55, 396, 566, 737, 906, 1075, 1756, 1926`) due to non-integer `2672 -> 2160` (`1.2370x`) vertical scaling.
+   - **Mechanism**: IMX451 embeds Blue-masked PDAF pixels on a **60-physical-row (`30`-binned-row)** vertical grid. Shifting `WINWV_ST` by `+/-496` physical rows (`496 % 60 = 16 != 0`, i.e., `8` binned rows out of phase) while leaving Cetus's `Table E Y = 574` and PDAF row-mask origin (`0x00DB3770` / `0x00D5840C`) untouched caused Cetus's ISP PDAF pixel-replacement engine to mask the wrong rows and expose the real Blue-dropped PDAF rows. (`p1_center` has `0` shift relative to `Table E Y = 574`, hence `0` yellow stripes.)
+3. **ZAF Window Invariance**: `p2a` vs `p2b` and `p3a` vs `p3b` produced identical output, showing `r05 bit2` / `ZAF_WIN0/1` does not block shifted `WINWV` scanning.
+
+### 7.4 Revised Verdict & Plan B Phase-2 Roadmap
+
+- **Revised Verdict**: The Section 5.2 conclusion that "`0x45` is silicon-cropped to 16:9" is **formally superseded**. Hardware evidence now proves `IMX451 Reg 0x0001 = 0x45` (`2x2` full-frame 11-bit) **physically scans the entire full-frame 3:2 active area `[97, 6433)`**.
+- **Next Engineering Round (Plan B Phase 2 — Single-Frame Height Expansion & PDAF Phase Sync)**:
+  1. **PDAF Stripe Elimination Verification**: Synchronize `Table E` (`0x00EA51C2`) `Y` origin and Cetus PDAF/DPC vertical mask phase (`0x00DB3770` / `0x00D5840C`) on `p2`/`p3` (or test a `60`-row-multiple shift) to confirm 100% elimination of the `60`-physical-row Blue-deficit yellow stripes.
+  2. **Single-Frame Vertical Expansion Probe (`ActiveH = 2672 -> 2800 -> 3168`)**: Expand `WINWV_SZ` (`0x0543 -> 0x0583 -> 0x063B`) and `WINWV_ST` (`0x0239 -> 0x01B9 -> 0x0049`) alongside `EA46C6` (`ActiveH`) and `Table L` (`RdLines`) to verify whether `0x45` outputs all **`4752x3168`** lines in a single frame — unlocking true uncropped **`1.00x` full-frame 4K 3:2 Open Gate (`3840x2560 @ 24p/25p/30p`, `1.2375x` isotropic oversampling, `22.43 ms` RS)**!
+
