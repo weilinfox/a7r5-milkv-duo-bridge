@@ -190,51 +190,29 @@ static uint32_t run_patch_table(uint64_t base, const uint32_t *runs,
  * Verified ILCE-7RM5 4.00 cpapp-b.bin native 1:1 Open Gate Thumb-2 cave
  * (placed in verified zero-padded executable .text at VA 0x00BEF168, file off
  * 0x00AE7168, 3,736 zero bytes available):
- *   Baseline MVP-1 caves (words 0..62, VA 0x00BEF168..0x00BEF264, 252 B):
- *   Open Gate active condition: (mov_size == 1) || (mov_size == 3 && yuvbit == 0)
- *   where yuvbit (SET_MOVIE_FORMAT r6[18] -> @0x0157AA6C) is 0=10-bit
- *   (XAVC HS 8K, XAVC HS 4K 4:2:0/4:2:2, XAVC S 4K 4:2:2, XAVC S-I 4K) and
- *   1=8-bit (XAVC S 4K 4:2:0 8-bit -> stock 3840x2160 16:9).
- *   Movie-mode gate uses Sony's native [ParamSet + 0x1c] == 0 predicate
- *   (0 = Movie, 1/2 = Still) and [ParamSet + 0x7c] = mov_size.
- *   1. cave_smf (VA 0x0033D55E): updates RAM main_table (0x01915B30):
- *        - 8K (mov_size=1):                      6144x4096 (exact 3:2, 256px aligned)
- *        - 4K 10-bit (mov_size=3, yuvbit==0):    3072x2048 (exact 3:2, 256px aligned)
- *        - 4K 8-bit  (mov_size=3, yuvbit!=0):    restores stock 3840x2160
- *   2. cave_wf_chk (VA 0x004B53E2): WF::CheckAspectValid gated on
- *      [ParamSet_vd + 0x1c]==0 && is_og -> r0 = 2 (matches cave_idt [fp,#0x458]=2
- *      so all 9 WF readout/LiveView/REC callers pass instead of logging
- *      "WF: No Read. cause:aspect not valid").
- *   3. cave_rc2 (VA 0x004B605A): SyncRCCalc #2a gated on [sl,#0x1c]==0 && is_og -> r3 = 2 (3:2).
- *   4. cave_rc2b (VA 0x004B60E6): SyncRCCalc #2b gated on [sl,#0x1c]==0 && is_og -> r0 = 2 (3:2).
- *   5. cave_idt (VA 0x004A1B3E): ImageParam_Sync aspect getter gated on
- *      [r8,#0x1c]==0 && is_og -> r0 = 2 (3:2) -> [fp,#0x458] -> feeds WF, IDT/AF
- *      (640x428), AND SyncYCOut::SetPinConfig ([r4,#0x50]=2 -> Pin.aspect=1 ->
- *      VDF::set_vph_aspect_info=2 -> full-screen 3:2 LCD 640x480 & EVF 640x428).
- *
- *   Unified Plan A C01 caves (77 u32 words, VA 0x00BEF168..0x00BEF29C, 308 B):
+ *   Unified Plan A C01 + Pure-RAM Static/Dynamic DPC caves
+ *   (133 u32 words, VA 0x00BEF168..0x00BEF37B, 532 B):
  *   GetInfo stays 100% stock (0x08C0/0x0880/0x0820), preserving stock
  *   ImgModeDefaultParam = {1, 0, 3, 14} and num_engine = 3 (2-stripe Tanz).
  *   8-bit & 10-bit 4K Movie are unified (NO CPAPP_YUVBIT_VA split):
+ *     - cave_smf (0x0033D55E): updates RAM main_table (0x01915B30) to 6144x4096
+ *       (8K) / 3072x2048 (4K) via Movie gate [ParamSet + 0x1c] == 0.
+ *     - cave_wf_chk / cave_rc2 / cave_rc2b / cave_idt: sets aspect=2 (3:2) for
+ *       WF, IDT/AF (640x428), and SyncYCOut full-screen 3:2 LCD/EVF.
  *     - cave_2665dc (0x002665DC): descriptor lookup returns g_c01_desc_s0
  *       (0x00C23EB0) / g_c01_desc_s1 (0x00C24A68) for 0x0820/0x0880/0x08C0.
- *     - cave_266c20 (0x00266C20): returns zaf_c01 (0x00C25620) for 0x0820/0x0880/0x08C0.
+ *     - cave_266c20 (0x00266C20): GetZafTable dispatches [r0, #0x0A] -> z0
+ *       (0x00C25620) / nz (0x00C25890) for 0x0820/0x0880/0x08C0.
+ *     - cave_380e3e (0x00380E3E): dynamic DPC curve selector returns 3x3 curve
+ *       index (2) for 0x0820/0x0880/0x08C0.
+ *     - cave_353fdc (0x00353FDC): DEFDET/0x02B1 lookup returns read-only Slot 0
+ *       (1x1 raw defect tables; ZERO writes to 0x01EC7410/0x01E50710 Backup shadow).
+ *     - cave_89ca12 (0x0089CA12 -> bl 0x0075943A): dual-locked (bit23==0 && width==0)
+ *       runtime 1x1->3x3 ConvThin (rm=18) static DPC unpack/convert/pack directly
+ *       into hardware DDX SRAM (76 KB x 2, non-persistent) for both DEFDET & 0x02B1.
  */
-static const uint32_t g_cpapp_cave[77] = {
-    /* Unified Plan A C01 Thumb-2 caves @ CP_CAVE_VA (0x00BEF168..0x00BEF29C, NO YUVBIT split) */
-    0x0034F8C8u, 0x3C30F645u, 0x1C91F2C0u, 0x29017A31u, 0xF641D10Cu, 0xF2410200u,
-    0xF8AC0300u, 0xF8AC2060u, 0xF8AC3062u, 0xF8AC2068u, 0xE00D306Au, 0xD10B2903u,
-    0x4200F640u, 0x0300F640u, 0x2080F8ACu, 0x3082F8ACu, 0x2088F8ACu, 0x308AF8ACu,
-    0x99D7F74Eu, 0x63D8F500u, 0x0744F8D0u, 0xB92969D9u, 0x29016FD9u, 0x2903D001u,
-    0x2002D100u, 0xB10BF4C6u, 0x3084F8DAu, 0x101CF8DAu, 0xF8DAB931u, 0x2901107Cu,
-    0x2903D001u, 0x2302D100u, 0xB739F4C6u, 0x0084F8DAu, 0x101CF8DAu, 0xF8DAB931u,
-    0x2901107Cu, 0x2903D001u, 0x2002D100u, 0xB771F4C6u, 0x0084F8D8u, 0x101CF8D8u,
-    0xF8D8B931u, 0x2901107Cu, 0x2903D001u, 0x2002D100u, 0xB48FF4B2u, 0xF6406801u,
-    0x42910220u, 0xF640D007u, 0x42910280u, 0xF640D003u, 0x429102C0u, 0x8982D111u,
-    0xD10E2A00u, 0x2A0E6882u, 0x2A1AD006u, 0xF644D109u, 0xF2C02068u, 0x477000C2u,
-    0x60B0F643u, 0x00C2F2C0u, 0xF5B14770u, 0xF6774FA0u, 0x680199BCu, 0x0220F640u,
-    0xD0074291u, 0x0280F640u, 0xD0034291u, 0x02C0F640u, 0xD1074291u, 0x2A008902u,
-    0xF245D104u, 0xF2C06020u, 0x477000C2u, 0x4FA0F5B1u, 0x9CC5F677u,
+static const uint32_t g_cpapp_cave[133] = {
+    0x0034F8C8u, 0x3C30F645u, 0x1C91F2C0u, 0x29017A31u, 0xF641D10Cu, 0xF2410200u, 0xF8AC0300u, 0xF8AC2060u, 0xF8AC3062u, 0xF8AC2068u, 0xE00D306Au, 0xD10B2903u, 0x4200F640u, 0x0300F640u, 0x2080F8ACu, 0x3082F8ACu, 0x2088F8ACu, 0x308AF8ACu, 0x99D7F74Eu, 0x63D8F500u, 0x0744F8D0u, 0xB92969D9u, 0x29016FD9u, 0x2903D001u, 0x2002D100u, 0xB10BF4C6u, 0x3084F8DAu, 0x101CF8DAu, 0xF8DAB931u, 0x2901107Cu, 0x2903D001u, 0x2302D100u, 0xB739F4C6u, 0x0084F8DAu, 0x101CF8DAu, 0xF8DAB931u, 0x2901107Cu, 0x2903D001u, 0x2002D100u, 0xB771F4C6u, 0x0084F8D8u, 0x101CF8D8u, 0xF8D8B931u, 0x2901107Cu, 0x2903D001u, 0x2002D100u, 0xB48FF4B2u, 0xF0216801u, 0xF5B202E0u, 0xD10D6F00u, 0xB95A8982u, 0xF6436882u, 0xF2C060B0u, 0x2A0E00C2u, 0x2A1AD003u, 0xF600D102u, 0x477030B8u, 0x4FA0F5B1u, 0x99C7F677u, 0xF0216801u, 0xF5B202E0u, 0xD10A6F00u, 0xB9428902u, 0xF2457A82u, 0xF2C06020u, 0xB10A00C2u, 0x2070F200u, 0xF5B14770u, 0xF6774FA0u, 0xF0219CD4u, 0xF5B000E0u, 0xD1016F00u, 0x47702013u, 0x60E0F5A1u, 0x9DE7F791u, 0x03E0F021u, 0x6F00F5B3u, 0x1E53D104u, 0xD8012B01u, 0x47702000u, 0xAF03B5F0u, 0x9E98F764u, 0xC004F8D0u, 0x0F00F41Cu, 0xC01CF8DDu, 0xB123D105u, 0xC01AF8BCu, 0x0F00F1BCu, 0xF76AD001u, 0xE92DB0B6u, 0xB0A047F0u, 0x468A4681u, 0x461F4690u, 0x21004668u, 0x24102200u, 0x3C01C006u, 0x4648D1FCu, 0xF122F76Au, 0x200108BCu, 0x780BE9CDu, 0x400EE9CDu, 0xF8D99410u, 0xF24A0004u, 0xF4100700u, 0xBF0C1F80u, 0x7708F6CFu, 0x770BF6CFu, 0x3198F44Fu, 0x187B463Au, 0x1212E9CDu, 0x1319E9CDu, 0xA911A80Au, 0xDB6EF763u, 0x2103E9D6u, 0xF06F2003u, 0xFB010301u, 0xFB023110u, 0xEAC13210u, 0x91094102u, 0xAA18A911u, 0xA8052312u, 0x0006E880u, 0x2307E9CDu, 0xDC4AF762u, 0xA911A818u, 0xDC3EF763u, 0xF8CD9500u, 0x4648B00Cu, 0x463A4651u, 0x009B9B17u, 0xF063F76Au, 0xE8BDB020u, 0xBF0087F0u
 };
 
 /*
@@ -242,53 +220,9 @@ static const uint32_t g_cpapp_cave[77] = {
  *   each run = { (cnt << 24) | delta_words, repl[0..cnt-1] }, 0u-terminated;
  *   pre-image verified across all patched words via 32-bit FNV-1a.
  */
-#define CPAPP_MVP1_PRE_FNV1A 0x5038A75Du
+#define CPAPP_MVP1_PRE_FNV1A 0xAC61447Fu
 static const uint32_t g_cpapp_mvp1_runs[] = {
-    0x02057977u, 0x9E22F188u, 0xDB17BF00u,
-    0x0200018Fu, 0x9B23F188u, 0xDB12BF00u,
-    0x02035A4Du, 0xF0B12005u, 0x68F09E03u,
-    0x01058D70u, 0xBF00E008u,
-    0x01000006u, 0xD1040F63u,
-    0x01000067u, 0xBF00E013u,
-    0x0100000Bu, 0x0F63F1B8u,
-    0x0200038Au, 0xF34D1627u, 0x2101B363u,
-    0x02004E27u, 0xF33968C8u, 0x4290B6E7u,
-    0x0200031Cu, 0xF3395594u, 0xF2C0B0B9u,
-    0x02000021u, 0xF3398114u, 0x2804B081u,
-    0x0119063Cu, 0xE011E04Au,
-    0x01000012u, 0xD10C0F63u,
-    0x02098294u, 0x00020202u, 0x00040000u,
-    0x02000004u, 0x00020202u, 0x00040000u,
-    0x02000001u, 0x00020202u, 0x00040000u,
-    0x05016D1Bu, 0x00000012u, 0x00040006u, 0x00000039u, 0x00040000u, 0x00040031u,
-    0x0A000005u, 0x00000012u, 0x00040006u, 0x00000039u, 0x00040000u, 0x00040031u, 0x00000012u, 0x00040006u, 0x00000039u, 0x00040000u, 0x00040031u,
-    0x010000D0u, 0x00000303u,
-    0x0200000Du, 0x00000303u, 0x010B0001u,
-    0x02000005u, 0x00000303u, 0x010B0001u,
-    0x05000145u, 0x00000208u, 0x00000906u, 0x00000000u, 0x00000208u, 0x00000906u,
-    0x05000007u, 0x00000208u, 0x00000906u, 0x00000000u, 0x00000208u, 0x00000906u,
-    0x05000001u, 0x0000020Du, 0x00000B2Cu, 0x00000000u, 0x0000020Du, 0x00000B2Cu,
-    0x050000C7u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u,
-    0x05000007u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u,
-    0x05000001u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u,
-    0x02000171u, 0x00020204u, 0x00010002u,
-    0x0200000Cu, 0x00020204u, 0x00010002u,
-    0x02000005u, 0x00020204u, 0x00010002u,
-    0x0803BF77u, 0x00040000u, 0x0004000Cu, 0x00040C60u, 0x00000008u, 0x00180640u, 0x00040008u, 0x08400002u, 0x00040002u,
-    0x0800000Bu, 0x00040000u, 0x0004000Cu, 0x00040C60u, 0x00000008u, 0x00180640u, 0x00040008u, 0x08400002u, 0x00040002u,
-    0x08000002u, 0x000C0004u, 0x0C600004u, 0x00080004u, 0x06400000u, 0x00080018u, 0x00020004u, 0x00020840u, 0x00000004u,
-    0x0400013Fu, 0x00040018u, 0x00000004u, 0x00000039u, 0x0000001Du,
-    0x0400000Fu, 0x00040018u, 0x00000004u, 0x00000039u, 0x0000001Du,
-    0x04000005u, 0x00180000u, 0x00040004u, 0x00390000u, 0x001D0000u,
-    0x040000BDu, 0x02030008u, 0x0033FFFFu, 0x00E2005Bu, 0x00080218u,
-    0x07000003u, 0x02030008u, 0x0033FFFFu, 0x00E2005Bu, 0x00080218u, 0xFFFF0203u, 0x005B0033u, 0x021800E2u,
-    0x03000088u, 0x0006019Au, 0x002D000Au, 0x07D0000Cu,
-    0x01000001u, 0x04380438u,
-    0x03000004u, 0x00060471u, 0x002D000Au, 0x07D0000Cu,
-    0x06000001u, 0x04380438u, 0x000A0006u, 0x000C002Du, 0x000007D0u, 0x04380000u, 0x00080438u,
-    0x0109760Du, 0x00000001u,
-    0x02000001u, 0x00000001u, 0x00000001u,
-    0u,
+    0x02057977u, 0x9E22F188u, 0xDB17BF00u, 0x0200018Fu, 0x9B18F188u, 0xDB12BF00u, 0x02035A4Du, 0xF0B12005u, 0x68F09E03u, 0x01005A9Eu, 0x995AF09Bu, 0x0200B397u, 0xF06ED30Cu, 0xE00E9A1Eu, 0x01047F38u, 0xBF00E008u, 0x01000006u, 0xD1040F63u, 0x01000067u, 0xBF00E013u, 0x0100000Bu, 0x0F63F1B8u, 0x0200038Au, 0xF34D1627u, 0x2101B363u, 0x02004E27u, 0xF33968C8u, 0x4290B6E7u, 0x0200031Cu, 0xF3395594u, 0xF2C0B0B9u, 0x02000021u, 0xF3398114u, 0x2804B081u, 0x020F9A49u, 0xF3520B20u, 0xA908FC4Du, 0x01096BF1u, 0xE011E04Au, 0x01000012u, 0xD10C0F63u, 0x02098294u, 0x000E0202u, 0x00040144u, 0x02000004u, 0x000E0202u, 0x00040144u, 0x02000001u, 0x000E0202u, 0x00040144u, 0x01016D1Cu, 0x00040036u, 0x01000009u, 0x00040036u, 0x01000004u, 0x00040036u, 0x010000D3u, 0x00000303u, 0x0200000Du, 0x00000303u, 0x010B0001u, 0x02000005u, 0x00000303u, 0x010B0001u, 0x05000145u, 0x00000208u, 0x00000906u, 0x00000000u, 0x00000208u, 0x00000906u, 0x05000007u, 0x00000208u, 0x00000906u, 0x00000000u, 0x00000208u, 0x00000906u, 0x05000001u, 0x0000020Du, 0x00000B2Cu, 0x00000000u, 0x0000020Du, 0x00000B2Cu, 0x050000C7u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u, 0x05000007u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u, 0x05000001u, 0x00000208u, 0x00000AD0u, 0x0028AD01u, 0x00000208u, 0x00000AD0u, 0x02000171u, 0x00020204u, 0x00010002u, 0x0200000Cu, 0x00020204u, 0x00010002u, 0x02000005u, 0x00020204u, 0x00010002u, 0x0803BF77u, 0x00040000u, 0x0004000Cu, 0x00040C60u, 0x00000008u, 0x00180640u, 0x00040008u, 0x08400002u, 0x00040002u, 0x0800000Bu, 0x00040000u, 0x0004000Cu, 0x00040C60u, 0x00000008u, 0x00180640u, 0x00040008u, 0x08400002u, 0x00040002u, 0x08000002u, 0x000C0004u, 0x0C600004u, 0x00080004u, 0x06400000u, 0x00080018u, 0x00020004u, 0x00020840u, 0x00000004u, 0x0400013Fu, 0x00040018u, 0x00000004u, 0x00000039u, 0x0000001Du, 0x0400000Fu, 0x00040018u, 0x00000004u, 0x00000039u, 0x0000001Du, 0x04000005u, 0x00180000u, 0x00040004u, 0x00390000u, 0x001D0000u, 0x040000BDu, 0x02030008u, 0x0033FFFFu, 0x00E2005Bu, 0x00080218u, 0x07000003u, 0x02030008u, 0x0033FFFFu, 0x00E2005Bu, 0x00080218u, 0xFFFF0203u, 0x005B0033u, 0x021800E2u, 0x02000088u, 0x0006019Au, 0x002D000Au, 0x01000002u, 0x04380438u, 0x02000004u, 0x00060471u, 0x002D000Au, 0x03000002u, 0x04380438u, 0x000A0006u, 0x000C002Du, 0x02000001u, 0x04380000u, 0x00080438u, 0x0109760Du, 0x00000001u, 0x02000001u, 0x00000001u, 0x00000001u, 0u
 };
 
 /*
@@ -351,9 +285,17 @@ static const uint16_t g_c01_desc_fixed_s1[] = { 0x33Cu, 1304u, 0x002u, 3143u, 0u
 
 static void cpapp_clone_u32(uint64_t dst, uint64_t src, uint32_t bytes)
 {
-    for (uint32_t i = 0u; i < bytes; i += 4u) {
-        mmio_w32(dst + i, mmio_r32(src + i));
+    copy_u32_words((uint32_t *)(uintptr_t)dst, (const uint32_t *)(uintptr_t)src, bytes >> 2);
+}
+
+static __attribute__((noinline)) int is_zero_u32_range(uint64_t va, uint32_t bytes)
+{
+    for (uint32_t off = 0u; off < bytes; off += 4u) {
+        if (mmio_r32(va + off) != 0u) {
+            return 0;
+        }
     }
+    return 1;
 }
 
 static void apply_c01_deltas(uint64_t dst, const uint8_t *p)
@@ -378,7 +320,7 @@ static void apply_c01_deltas(uint64_t dst, const uint8_t *p)
     }
 }
 
-static void apply_c01_fixed(uint64_t dst, const uint16_t *p)
+static __attribute__((noinline)) void apply_c01_fixed(uint64_t dst, const uint16_t *p)
 {
     for (; p[0] != 0u; p += 2) {
         dst += p[0];
@@ -395,7 +337,7 @@ static void build_c01_desc(uint64_t dst, uint64_t src, const uint8_t *d_priv, co
     apply_c01_fixed(dst, f_priv);
 }
 
-#define CPAPP_ZAF_SRC_PRE_FNV1A 0xD5ECF7ACu
+#define CPAPP_ZAF_SRC_PRE_FNV1A 0xD12E2B66u
 
 static void build_c01_rodata_caves(uint64_t cp_va)
 {
@@ -406,12 +348,15 @@ static void build_c01_rodata_caves(uint64_t cp_va)
     build_c01_desc(cp_va + CPAPP_C01_DESC_S1_OFF, cp_va + 0x00C0CA98u,
                    g_c01_desc_s1_deltas, g_c01_desc_fixed_s1);
 
-    /* zaf_c01 @ 0x00C25620 (0x270 B cloned from 0x00D2DD58; high u16s at +70..+78 are 0) */
-    cpapp_clone_u32(zaf, cp_va + CPAPP_ZAF_C01_SRC_OFF, 0x270u);
-    mmio_w32(zaf + 0x70u, 0x00000001u);
-    mmio_w32(zaf + 0x74u, 0x00000100u);
-    mmio_w32(zaf + 0x78u, 0x00000001u);
-    mmio_w32(zaf + 0x80u, 0x00010101u);
+    /* zaf_c01_z0 @ 0x00C25620 + zaf_c01_nz @ 0x00C25890 (0x4E0 B cloned from 0x00D2DAE8) */
+    cpapp_clone_u32(zaf, cp_va + CPAPP_ZAF_C01_SRC_OFF, 0x4E0u);
+    for (uint32_t k = 0u; k < 2u; k++) {
+        uint64_t zt = zaf + (uint64_t)k * 0x270u;
+        mmio_w32(zt + 0x70u, 0x00000001u);
+        mmio_w32(zt + 0x74u, 0x00000100u);
+        mmio_w32(zt + 0x78u, 0x00000001u);
+        mmio_w32(zt + 0x80u, 0x00010101u);
+    }
 
     for (uint32_t off = (CPAPP_C01_DESC_S0_OFF & ~63u); off <= CPAPP_C01_RO_CAVE_END_OFF; off += 64u) {
         dcache_clean_poc(cp_va + off);
@@ -423,7 +368,7 @@ static void build_c01_rodata_caves(uint64_t cp_va)
  * Cetus is natively booted from OSPI-NOR (ZERO CP_RESET) and waiting for "KRNE"
  * after loading cpapp-b.bin into Cetus DRAM 0x00108000..0x011D4C20.
  * Maps Cetus DRAM over Mira's active PCIe outbound window, waits for Ld Config
- * MEM:2 completion, strictly verifies all 63 cave zero words & 10 hook pre-image
+ * MEM:2 completion, strictly verifies all 133 cave zero words & pre-image
  * words, applies patches, issues dsb sy, and hands off to send_krne_to_cetus
  * (which wakes Cetus to run dc isw and jump into patched cpapp-b.bin).
  */
@@ -470,21 +415,12 @@ static void r5_mira_pre_krne_hook(void *ctx)
             }
 
             uint32_t n_cave = (uint32_t)(sizeof(g_cpapp_cave) / sizeof(g_cpapp_cave[0]));
-            uint32_t all_match = 1u;
-            for (uint32_t i = 0; i < n_cave; i++) {
-                if (mmio_r32(cp_va + CP_CAVE_OFF + i * 4u) != 0u) {
-                    all_match = 0u;
-                    break;
-                }
-            }
-            for (uint32_t off = CPAPP_C01_RO_CAVE_OFF; all_match && off < CPAPP_C01_RO_CAVE_END_OFF; off += 4u) {
-                if (mmio_r32(cp_va + off) != 0u) {
-                    all_match = 0u;
-                    break;
-                }
-            }
+            uint32_t all_match = (uint32_t)(
+                is_zero_u32_range(cp_va + CP_CAVE_OFF, (uint32_t)sizeof(g_cpapp_cave)) &&
+                is_zero_u32_range(cp_va + CPAPP_C01_RO_CAVE_OFF,
+                                  CPAPP_C01_RO_CAVE_END_OFF - CPAPP_C01_RO_CAVE_OFF));
             uint32_t zh = 0x811C9DC5u;
-            for (uint32_t i = 0u; all_match && i < 0x270u; i += 4u) {
+            for (uint32_t i = 0u; all_match && i < 0x4E0u; i += 4u) {
                 zh = fnv_fold(zh, mmio_r32(cp_va + CPAPP_ZAF_C01_SRC_OFF + i), 4u);
             }
             if (zh != CPAPP_ZAF_SRC_PRE_FNV1A) {

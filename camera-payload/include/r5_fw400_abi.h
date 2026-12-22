@@ -133,8 +133,9 @@ typedef int      (*r5_mira_pcie_map_outbound_fn)(uint64_t pci_addr, uint64_t siz
  *     - 0x002665DC -> cave_2665dc: returns C01 s0/s1 (0x00C23EB0/0x00C24A68) for 0x0820/0x0880/0x08C0
  *     - 0x00266C20 -> cave_266c20: returns zaf_c01 (0x00C25620) for 0x0820/0x0880/0x08C0
  *     - ImagerDrvParam idx=21/23/24 (0x0820/0x0880/0x08C0) + RegMatrix selector
- *       (0x01102DC0/C8/CC -> unmodified stock col=1, Reg 0x0001 = 0x49 full 33-block
- *       2112-line readout; RegMatrix col=11 body left 100% untouched; all patched
+ *       (0x01102DC0/C8/CC -> unmodified stock col=1, Reg 0x0001 = 0x49 native
+ *       11-bit 0x010B full 33-block 2112-line readout; RegMatrix col=11 body left
+ *       100% untouched; Table +68 TC[4] kept at stock 1000 = 0x03E8; all patched
  *       VAs <= 0x01102DCF, far below 0x0119E040 Backup shadow)
  *     - Safe fallbacks: Active EIS (0x2820/0x2880/0x28C0) -> IBIS; APS-C 4K -> FF
  */
@@ -149,15 +150,15 @@ typedef int      (*r5_mira_pcie_map_outbound_fn)(uint64_t pci_addr, uint64_t siz
 #define CPAPP_HOOK_APSC_0821_OFF        0x009EF9DCu /* VA 0x00AF79DC: APS-C 0x0821 -> FF */
 #define CPAPP_HOOK_EIS_0820_OFF         0x009EFA26u /* VA 0x00AF7A26: Active EIS -> IBIS (u32 @ 0x009EFA28) */
 
-/* C01 .rodata descriptor & ZAF cave inside cpapp-b.bin (0x00C23EB0..0x00C25890) */
+/* C01 .rodata descriptor & ZAF cave inside cpapp-b.bin (0x00C23EB0..0x00C25B00) */
 #define CPAPP_C01_RO_CAVE_VA            0x00C23EB0u
-#define CPAPP_C01_RO_CAVE_OFF           0x00B1BEB0u /* 0x19E0 zero bytes used of 0x2080 available (0x00B1BEA4..0x00B1DF24) */
+#define CPAPP_C01_RO_CAVE_OFF           0x00B1BEB0u /* 0x1C50 zero bytes used of 0x2080 available (0x00B1BEA4..0x00B1DF24) */
 #define CPAPP_C01_DESC_S0_OFF           0x00B1BEB0u /* VA 0x00C23EB0, 0xBB8 B (from 0x00C0BEE0) */
 #define CPAPP_C01_DESC_S1_OFF           0x00B1CA68u /* VA 0x00C24A68, 0xBB8 B (from 0x00C0CA98) */
-#define CPAPP_C01_ZAF_RO_CAVE_OFF       0x00B1D620u /* VA 0x00C25620, 0x270 B (from 0x00C25D58) */
+#define CPAPP_C01_ZAF_RO_CAVE_OFF       0x00B1D620u /* VA 0x00C25620: z0 @ +0x000, nz @ +0x270 (0x4E0 B) */
 #define CPAPP_C01_ZAF_RO_CAVE_VA        0x00C25620u
-#define CPAPP_ZAF_C01_SRC_OFF           0x00C25D58u /* VA 0x00D2DD58 */
-#define CPAPP_C01_RO_CAVE_END_OFF       0x00B1D890u
+#define CPAPP_ZAF_C01_SRC_OFF           0x00C25AE8u /* VA 0x00D2DAE8 (5020_z0 + 5020_nz contiguous 0x4E0 B) */
+#define CPAPP_C01_RO_CAVE_END_OFF       0x00B1DB00u /* VA 0x00C25B00 (within 0x00C25F24 zero cave) */
 
 _Static_assert((CPAPP_C01_RO_CAVE_OFF + CPAPP_LOAD_VA) == CPAPP_C01_RO_CAVE_VA,
                "CPAPP_C01_RO_CAVE_OFF + CPAPP_LOAD_VA must equal 0x00C23EB0");
@@ -167,8 +168,8 @@ _Static_assert((CPAPP_C01_DESC_S1_OFF + CPAPP_LOAD_VA) == 0x00C24A68u,
                "CPAPP_C01_DESC_S1_OFF + CPAPP_LOAD_VA must equal 0x00C24A68");
 _Static_assert((CPAPP_C01_ZAF_RO_CAVE_OFF + CPAPP_LOAD_VA) == CPAPP_C01_ZAF_RO_CAVE_VA,
                "CPAPP_C01_ZAF_RO_CAVE_OFF + CPAPP_LOAD_VA must equal 0x00C25620");
-_Static_assert((CPAPP_C01_ZAF_RO_CAVE_OFF + 0x270u) == CPAPP_C01_RO_CAVE_END_OFF,
-               "CPAPP_C01_ZAF_RO_CAVE_OFF + 0x270u must equal CPAPP_C01_RO_CAVE_END_OFF");
+_Static_assert((CPAPP_C01_ZAF_RO_CAVE_OFF + 0x4E0u) == CPAPP_C01_RO_CAVE_END_OFF,
+               "CPAPP_C01_ZAF_RO_CAVE_OFF + 0x4E0u must equal CPAPP_C01_RO_CAVE_END_OFF");
 
 /* IMX451 sensor drive mode IDs & Table A/F/H0/H1/RegMatrix indices */
 #define CPAPP_SMODE_C01_5020            0x5020u /* idx 5:  C01 3168x2112 3x3 3:2 50p/60p */
@@ -199,8 +200,56 @@ _Static_assert((CPAPP_C01_ZAF_RO_CAVE_OFF + 0x270u) == CPAPP_C01_RO_CAVE_END_OFF
 #define CPAPP_LOG_RING_PTR_VA           0x0192DCA0u
 
 #define CPAPP_ZAF_ROI_PTR_TBL_VA        0x00D2DAE8u /* ZAF ROI geometry pointer table */
+/*
+ * Dual-pipe DPC (defect-pixel correction), PDAF/DDX LUT, & runtime Static/Dynamic DPC ABI:
+ *   - 0x00D5840C (CPAPP_DPC_DDX_LUT_VA): dual-pipe PDAF/periodic-pixel DDX LUT
+ *     horizontal/vertical start table (0x0820/0x0880/0x08C0 @ 0x00D5847C/94/A0).
+ *     Stock formula: x0_q = (crop_x + 2) / 4, x1_q = x0_q + (s1[+8] - s0[+8]) / 4,
+ *     y = 4. For M1 C01 crop_x=54 (SSIF +0x33C=64), s0[+8]=8, s1[+8]=1248:
+ *     x0_q = 14 (0x000E), x1_q = 324 (0x0144) -> {0x000E0202u, 0x00040144u}.
+ *   - 0x00DB3770 (CPAPP_IMAGER_DRV_PARAM_20_VA): DEFDET.BIN + 0x02B1 bad-pixel
+ *     crop origin & timing flags (20 B/idx; idx=21/23/24 word+4 @ 0x00DB3918/40/54).
+ *     Stock 3x3 law: crop_x = SSIF(+0x33C) - 10; for SSIF +0x33C = 64 -> crop_x = 54
+ *     (0x0036), crop_y = 4 -> 0x00040036u.
+ *   - Dynamic DPC curve selector: 0x00380DBC (hook @ 0x00380E3E -> returns 3x3 curve
+ *     index 2 for 0x0820/0x0880/0x08C0).
+ *   - Static DPC (DEFDET.BIN + 0x02B1 learned hot pixels) runtime conversion pipeline:
+ *       * 0x00353FDC: DEFDET/0x02B1 table lookup (hooked to return read-only Slot 0)
+ *       * 0x0089CA12: `bl 0x0075943A` static DPC dispatch site (hooked with dual lock:
+ *                     bit 23 == 0 && width == 0 -> runs 1x1->3x3 ConvThin rm=18 into
+ *                     non-persistent DDX SRAM, 76 KB x 2, zero Backup writes)
+ *       * 0x00352A08: defect table unpack
+ *       * 0x00351BEC: ConvThin (rm=18, 1x1 -> 3x3 coordinate conversion)
+ *       * 0x00352BDC: defect table pack
+ *       * 0x0075943A: DDX SRAM DMA loader
+ *       * 0x00759534: DDX offset calculator
+ *   - Hardware DDX instance map table @ 0x00D1274C (3 instances):
+ *       * [0]: MMIO 0xF3410000 -> SRAM 0xFF080000 (192 KiB)
+ *       * [1]: MMIO 0xF3510000 -> SRAM 0xFF0B0000 (192 KiB)
+ *       * [2]: MMIO 0xF3C10000 -> SRAM 0xFF000000 (128 KiB)
+ */
+#define CPAPP_HOOK_DEFDET_LOOKUP_VA     0x00353FDCu /* DEFDET/0x02B1 slot lookup hook */
+#define CPAPP_FN_DYN_DPC_CURVE_VA       0x00380DBCu /* dynamic DPC curve index resolver */
+#define CPAPP_HOOK_DYN_DPC_CURVE_VA     0x00380E3Eu /* dynamic DPC curve index hook (3x3 curve 2) */
+#define CPAPP_HOOK_STATIC_DPC_DMA_VA    0x0089CA12u /* bl 0x0075943A static DPC dispatch site */
+#define CPAPP_FN_DPC_UNPACK_VA          0x00352A08u /* static DPC table unpack */
+#define CPAPP_FN_DPC_CONVTHIN_VA        0x00351BECu /* static DPC ConvThin (rm=18) */
+#define CPAPP_FN_DPC_PACK_VA            0x00352BDCu /* static DPC table pack */
+#define CPAPP_FN_DDX_SRAM_DMA_VA        0x0075943Au /* hardware DDX SRAM DMA transfer */
+#define CPAPP_FN_DDX_OFFSET_VA          0x00759534u /* hardware DDX SRAM offset helper */
+#define CPAPP_DDX_INSTANCE_TBL_VA       0x00D1274Cu /* 3 HW DDX instances (0xF341/F351/F3C1) */
+#define CPAPP_DDX0_MMIO_VA              0xF3410000u /* -> SRAM 0xFF080000 (192 KiB) */
+#define CPAPP_DDX0_SRAM_VA              0xFF080000u
+#define CPAPP_DDX0_SRAM_SIZE            0x00030000u
+#define CPAPP_DDX1_MMIO_VA              0xF3510000u /* -> SRAM 0xFF0B0000 (192 KiB) */
+#define CPAPP_DDX1_SRAM_VA              0xFF0B0000u
+#define CPAPP_DDX1_SRAM_SIZE            0x00030000u
+#define CPAPP_DDX2_MMIO_VA              0xF3C10000u /* -> SRAM 0xFF000000 (128 KiB) */
+#define CPAPP_DDX2_SRAM_VA              0xFF000000u
+#define CPAPP_DDX2_SRAM_SIZE            0x00020000u
+#define CPAPP_DPC_DDX_LUT_VA            0x00D5840Cu /* dual-pipe PDAF/DDX LUT start coords */
 #define CPAPP_TABLE_A_VA                0x00DB36DCu /* drive_mode ID table (u32[idx]) */
-#define CPAPP_IMAGER_DRV_PARAM_20_VA    0x00DB3770u /* +20 timing flags (20 B/idx) */
+#define CPAPP_IMAGER_DRV_PARAM_20_VA    0x00DB3770u /* +20 DEFDET crop origin & timing (20 B/idx) */
 #define CPAPP_TABLE_F_VA                0x00DB3A54u /* +36 mode desc (type,bin,svr,bits) */
 #define CPAPP_TABLE_H0_VA               0x00DB401Cu /* +44 60Hz (HMAX,VMAX) timing table */
 #define CPAPP_TABLE_H1_VA               0x00DB4394u /* +48 50Hz (HMAX,VMAX) timing table */
@@ -264,23 +313,31 @@ _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRI
 
 /*
  * =========================================================================
- * ROUTE A RED-LINE FORBIDDEN RANGE (DO NOT WRITE): 0x0119E040..0x0119E33F
+ * ROUTE A RED-LINE FORBIDDEN RANGES (DO NOT WRITE):
+ *   1. 0x0119E040..0x0119E33F — BACKUP.BIN subsystem 0xbc shadow buffer
+ *   2. 0x01E50710..0x01EC740F — BACKUP.BIN item 0x02B1 learned hot-pixel shadow
+ *   3. 0x01EC7410..0x01EC9950 — BACKUP.BIN defect/DPC metadata shadow buffer
  * =========================================================================
- * Cetus DRAM 0x0119E040..0x0119E33F is NOT scratch RAM: it is the live NVRAM
- * shadow buffer for Sony BACKUP.BIN subsystem 0xbc (mapping tables at
- * 0x01102188 / 0x011021A0 / 0x011021B8):
- *   - 0x00BC0016 -> 0x0119E040 (0x100 B)
- *   - 0x00BC0017 -> 0x0119E140 (0x100 B)
- *   - 0x00BC0015 -> 0x0119E240 (0x80  B, factory stock all 0xFF)
- *   - 0x00BC0018 -> 0x0119E2C0 (0x40  B)
- *   - 0x00BC001C -> 0x0119E300 (0x40  B, factory stock all 0x00, SLVS-EC err)
+ * 1) Cetus DRAM 0x0119E040..0x0119E33F is NOT scratch RAM: it is the live NVRAM
+ *    shadow buffer for Sony BACKUP.BIN subsystem 0xbc (mapping tables at
+ *    0x01102188 / 0x011021A0 / 0x011021B8):
+ *      - 0x00BC0016 -> 0x0119E040 (0x100 B)
+ *      - 0x00BC0017 -> 0x0119E140 (0x100 B)
+ *      - 0x00BC0015 -> 0x0119E240 (0x80  B, factory stock all 0xFF)
+ *      - 0x00BC0018 -> 0x0119E2C0 (0x40  B)
+ *      - 0x00BC001C -> 0x0119E300 (0x40  B, factory stock all 0x00, SLVS-EC err)
+ *    Writes to this range can be flushed to camera flash (nflasha2/BACKUP.BIN)
+ *    by BOTH normal power-off (0x0095CCFC -> 0x0095DE80) AND SLVS-EC error
+ *    handling (0x00381144 -> 0x0095E046 -> 0x0095DE6A + 0x0095DEB6).
  *
- * Writes to this range can be flushed to camera flash (nflasha2/BACKUP.BIN)
- * by BOTH normal power-off (0x0095CCFC -> 0x0095DE80) AND SLVS-EC error
- * handling (0x00381144 -> 0x0095E046 -> 0x0095DE6A + 0x0095DEB6).
+ * 2) Cetus DRAM 0x01E50710..0x01EC740F (0x02B1 learned hot-pixel table) and
+ *    0x01EC7410..0x01EC9950 are ALSO Backup NVRAM shadow buffers:
+ *    Route A payloads are STRICTLY FORBIDDEN from writing anywhere in these
+ *    ranges; ONLY pure read-only reads of Slot 0 are permitted (runtime 1x1->3x3
+ *    conversion writes exclusively to non-persistent hardware DDX SRAM).
  *
  * ALL Route A feature and probe payloads are STRICTLY FORBIDDEN from writing
- * anywhere in 0x0119E040..0x0119E33F. See docs/INCIDENT_ROUTE_A_BC0015.md.
+ * to any Backup NVRAM shadow range above. See docs/INCIDENT_ROUTE_A_BC0015.md.
  */
 
 /* =========================================================================

@@ -103,7 +103,7 @@ make check
 1. 编译并运行 `uart-boot` 主机单元测试（4,338 项断言）+ `duo_uart_boot selfcheck` + `rtos-c906` 严格编译检查；
 2. 编译并运行 `usb-fastboot` 主机单元测试（SHA-256/SHA-512、空间保护、`.part` 原子落盘双哈希校验、白名单、模拟 USB 状态机、看门狗解析）+ `r5_duo_workflow.py selfcheck`；
 3. 对 `system/` 下所有 BusyBox POSIX 脚本执行 `sh -n` 语法检查与 **90 项** `--dry-run`、CRLF 配置解析、`R5_MODE="opengate"` 与安全负向测试；
-4. 编译并校验相机侧全部 AArch64 裸机载荷：`camera-payload/build/fastboot.bin`（`<= 64 KiB`）、`chainload.bin`（`<= 64 KiB`）与 `opengate_mvp1.bin`（LZMA1 SFX **`7144 B <= 7200 B`**），均强制检查入口 `0xFE020000`、零 FP/NEON 指令、`sfx_lzma_host` LZMA1 往返校验、内置标志与 USB 端口一致性。
+4. 编译并校验相机侧全部 AArch64 裸机载荷：`camera-payload/build/fastboot.bin`（`<= 64 KiB`）、`chainload.bin`（`<= 64 KiB`）与 `opengate_mvp1.bin`（AArch64 BCJ + LZMA1 SFX **`7188 B <= 7200 B`**），均强制检查入口 `0xFE020000`、零 FP/NEON 指令、`sfx_lzma_host` 往返校验、内置标志与 USB 端口一致性。
 
 ### 2. 为 Milk-V Duo 与相机交叉编译全部产物
 - **Linux（Milk-V 官方工具链 + `aarch64-linux-gnu-gcc`）**：
@@ -117,8 +117,8 @@ make check
   make -C usb-fastboot/c clean linux CC="zig cc -target riscv64-linux-musl" LDFLAGS="-static -s"
   make build-fastboot                            # 默认走机身侧面 USB Type-C（自动翻转 CC1/CC2）
   make build-chainload                           # 可选：纯内存冷启链式引导载荷（零闪存写入）
-  make build-opengate                            # 可选：路线 A 纯内存 3:2 Open Gate 载荷（7144 B <= 7200 B）
-  make -C camera-payload regmatrix-probe         # 可选：纯 RAM RegMatrix col=11 探测载荷（P=5/6/7，各 3980 B <= 7200 B，零 Backup 触碰）
+  make build-opengate                            # 可选：路线 A 纯内存 3:2 Open Gate 载荷（7188 B <= 7200 B）
+  make -C camera-payload regmatrix-probe         # 可选：纯 RAM RegMatrix col=11 探测载荷（P=5/6/7，各 3740 B <= 7200 B，零 Backup 触碰）
   # 可选固定 Type-C 极性：make build-fastboot TYPEC_CC=cc1   （支持 auto | cc1 | cc2）
   # 如需切回 Multi 15 针前排 USB 2.0：
   # make build-fastboot USB_PORT=multi
@@ -128,9 +128,9 @@ make check
 - `uart-boot/linux/duo_uart_boot`（Milk-V Duo RISC-V 静态二进制）
 - `usb-fastboot/c/r5_fastboot_cli`（Milk-V Duo RISC-V 静态二进制）
 - `camera-payload/build/fastboot.bin`（相机侧 AArch64 裸机只读 Fastboot RAM 载荷，默认 Type-C 版约 `24.3 KiB`，Multi 版约 `23.7 KiB`）
-- `camera-payload/build/chainload.bin`（纯内存冷启链式引导载荷，`3584 B`，零闪存写入）
-- `camera-payload/build/opengate_mvp1.bin`（路线 A 纯内存 3:2 Open Gate 载荷，LZMA1 SFX **`7144 B <= 7200 B`**，解压 `10104 B` 至 `0xFE028000`，SHA-256 `3d51b284...`，断电即恢复 100% 原厂固件）
-- `camera-payload/build/regmatrix_probe_p5_46.bin` / `p6_44.bin` / `p7_43.bin`（独立纯 RAM RegMatrix col=11 传感器模式探测载荷，各未压缩 **`3980 B <= 7200 B`**，零触碰 Backup NVRAM 影子区，需显式运行 `make -C camera-payload regmatrix-probe` 编译）
+- `camera-payload/build/chainload.bin`（纯内存冷启链式引导载荷，`3348 B`，零闪存写入）
+- `camera-payload/build/opengate_mvp1.bin`（路线 A 纯内存 3:2 Open Gate 载荷，AArch64 BCJ + LZMA1 (`lc=0, lp=2, pb=2`) SFX **`7188 B <= 7200 B`**，解压 `10076 B` 至 `0xFE028000`，SHA-256 `b715d491...`，断电即恢复 100% 原厂固件）
+- `camera-payload/build/regmatrix_probe_p5_46.bin` / `p6_44.bin` / `p7_43.bin`（独立纯 RAM RegMatrix col=11 传感器模式探测载荷，各未压缩 **`3740 B <= 7200 B`**，零触碰 Backup NVRAM 影子区，需显式运行 `make -C camera-payload regmatrix-probe` 编译）
 
 #### Fastboot USB 端口编译选项速查
 
@@ -144,12 +144,14 @@ make check
 
 #### 路线 A 纯内存 3:2 Open Gate（`opengate_mvp1.bin`）、Phase-2 Plan A/B 与脱机自启动（零闪存写入）
 
-面向 **Sony A7R V（`ILCE-7RM5`，FW 4.00）** 的纯内存 3:2 Open Gate 载荷 `camera-payload/build/opengate_mvp1.bin`（**`7144 B` LZMA1 SFX `<= 7200 B`** Cetus `SPI 1st` 启动窗口预算，SHA-256 `3d51b284...`，主机 `sfx_lzma_host` 往返校验通过）。全程仅在相机 DRAM 中注入（**零写入 eMMC / OSPI-NOR，严禁触碰 `0x0119E040..0x0119E33F` Backup 影子区，断电重启即 100% 恢复原厂固件**），全部 FW 4.00 逆向入口与红线警戒已统一记录于 [r5_fw400_abi.h](camera-payload/include/r5_fw400_abi.h) 与 [docs/INCIDENT_ROUTE_A_BC0015.md](docs/INCIDENT_ROUTE_A_BC0015.md)：
+面向 **Sony A7R V（`ILCE-7RM5`，FW 4.00）** 的纯内存 3:2 Open Gate 载荷 `camera-payload/build/opengate_mvp1.bin`（**`7188 B`** AArch64 BCJ + LZMA1 `lc=0, lp=2, pb=2` SFX `<= 7200 B` Cetus `SPI 1st` 启动窗口预算，SHA-256 `b715d491...`，主机 `sfx_lzma_host` 往返校验通过）。全程仅在相机 DRAM 中注入（**零写入 eMMC / OSPI-NOR，严禁触碰 `0x0119E040..0x0119E33F` 与 `0x01E50710..0x01EC9950` Backup 影子区，断电重启即 100% 恢复原厂固件**），全部 FW 4.00 逆向入口与红线警戒已统一记录于 [r5_fw400_abi.h](camera-payload/include/r5_fw400_abi.h) 与 [docs/INCIDENT_ROUTE_A_BC0015.md](docs/INCIDENT_ROUTE_A_BC0015.md)：
 
-- **已验收模式（12/12 项）与 M1 Plan A（`C01` `0x49` 1.0x FF 3:2 — 实机验收通过）**：`XAVC HS 8K`（`6144×4096` 3:2 10-bit HEVC）、`XAVC HS 4K`（常规与 S&Q，4:2:0 & 4:2:2 10-bit）、`XAVC S 4K`（常规与 S&Q，4:2:2 10-bit）与 `XAVC S-I 4K`（常规与 S&Q，4:2:2 10-bit，实测 60p 621 Mbps 双核无缝）均输出原生 **`3072×2048` 3:2** 并提供满屏 3:2 取景与机内回放；`XAVC S HD` 与 61MP 静态照片模式保持 **100% 原厂**。在此基础上，M1 Plan A 将 4K 读出（`idx=21/23/24`）切换至 **100% 未修改原厂 `RegMatrix col=1`（`Reg 0x0001 = 0x49` 全 33 块 2112 行，`RegMatrix` 本体 0 修改）** + `.rodata` 描述符 cave（`0x00C23EB0..0x00C2588F`，V-OB 精确命中 `142..149`），**实机验证画面、录制与机内回放均正常**。
-  - **已知待修项（Known Issue）**：M1 4K（`idx=21/23/24 -> C01`）下存在坏点屏蔽（DPC）映射异常、可见坏点（原厂 HD 下无此现象），已立案独立反汇编排查根因。
-- **纯 RAM `RegMatrix col=11` 探测与 Plan B 结案（`regmatrix_probe_p5_46` / `p6_44` / `p7_43`，各 `3980 B <= 7200 B`）**：旧版 `opengate_probe.bin` / `planb_probe.c` 因写入 `0x00BC0015` Backup 影子内存已永久废弃，旧 `P=1..7` 实测全部作废（详见 [docs/INCIDENT_ROUTE_A_BC0015.md](docs/INCIDENT_ROUTE_A_BC0015.md)）。新版 `make -C camera-payload regmatrix-probe` 在 100% 恢复干净的实机上完成 `P=5/6/7`（`0x46`/`0x44`/`0x43`）零持久化重测，确认 FW 4.00 下无可用 `2×2` 全画幅 3:2 读出（`0x46`/`0x44` 无取景、`0x43` 红屏且重启即恢复原厂），**Plan B 已正式结案**，全力收敛至 Plan A `C01`（详见 [docs/PLAN_B_PROBE_FEASIBILITY.md](docs/PLAN_B_PROBE_FEASIBILITY.md)）。
-- **伴随 `CxxxxM01.XML` 实证结论（Milestone 3b）**：实证确认 `appFw.so` 无任何 XML/`NrtMeta` 符号，全部 XML 生成位于 `/usr/lib/libmpr.so`（`XavcsMovieWriter::ConvertVPCToLevel` -> `NrtMeta` / `std::map 0x3BB220` 与 `TransAspectRatio2String` `0x187E88` 枚举无 `"3:2"`，严格受 `nonRealTimeMeta:ver.2.20` XSD 约束）；全局修改 `.rodata` 会破坏 8-bit 4K/1080p/8K XML 与 `GetResolutionFromVideoCodecType`（`0x185270`）回放/Catalyst 解析，且条件 `.text` 补丁超出 `7200 B` SPI 窗口预算，因此 `og_patch.c` 刻意保留 `NrtMeta` 原状，**`.MP4` 容器头（`tkhd`/`stsd`/`hvcC`/`avcC` SPS）为权威 `3072×2048` / `6144×4096` 1:1 SAR 数据源**（已在 `C0162`..`C0173` 实录验证）。
+- **已验收模式（12/12 项）与 M1 统一 Plan A（`C01` `0x49` 1.0x FF 3:2）**：`XAVC HS 8K`（`6144×4096` 3:2 10-bit HEVC）与全部 4K 模式（`XAVC HS 4K`、`XAVC S 4K` 8-bit/10-bit、`XAVC S-I 4K`，含常规与 S&Q，实测 60p 621 Mbps 双核无缝）均统一输出原生 **`3072×2048` 3:2** 并提供满屏 3:2 取景与机内回放；`XAVC S HD` 与 61MP 静态照片模式保持 **100% 原厂**。M1 4K（`idx=21/23/24`）指向 **100% 未修改原厂 `RegMatrix col=1`（`Reg 0x0001 = 0x49` 原生 11-bit `0x010B` 全 33 块 2112 行，`RegMatrix` 本体 0 修改，`TC[4]` 保持原厂 `1000`）** + `.rodata` 描述符/双 ZAF 表 cave（`0x00C23EB0..0x00C25B00`，V-OB 精确命中 `142..149`，支持 `GetZafTable` `_z0/_nz` 分发）+ 完整纯 RAM 静态/动态 DPC 坏点屏蔽修复（静态 DPC 运行时只读读取 `Slot 0` 原厂 `DEFDET` + `0x02B1` 学习热像素双表并即时 `1×1 -> 3×3` `ConvThin(rm=18)` 直写硬件非持久 DDX SRAM `76 KB×2`、动态 DPC 切换 `3×3 curve 2`、双管道坏点坐标修正 `crop_x=54 / x0_q=14 / x1_q=324`），已实机验收通过（坏点屏蔽与全画幅 3:2 全模式均正常）。
+  - **已知使用边界（M1 统一 4K 3:2 驻留期间）**：
+    - **USB Streaming (UVC)**：因所有 4K（含 8-bit `XAVC S 4K`）统一为 3:2，**4K (`2160p`) UVC** 会被 `av-cam.bin` 16:9 32-px 对齐校验拦截不可用；**`1080p`/`720p` UVC 正常，冷重启回原厂即可恢复 4K UVC**。
+    - **Proxy 副流与 Aspect Marker**：Proxy 副流仍保持 16:9；开启机内画幅参考线（Aspect Marker）时建议实拍前核对构图。
+- **纯 RAM `RegMatrix col=11` 探测与 Plan B 结案（`regmatrix_probe_p5_46` / `p6_44` / `p7_43`，各 `3740 B <= 7200 B`）**：旧版 `opengate_probe.bin` / `planb_probe.c` 因写入 `0x00BC0015` Backup 影子内存已永久废弃，旧 `P=1..7` 实测全部作废（详见 [docs/INCIDENT_ROUTE_A_BC0015.md](docs/INCIDENT_ROUTE_A_BC0015.md)）。新版 `make -C camera-payload regmatrix-probe` 在 100% 恢复干净的实机上完成 `P=5/6/7`（`0x46`/`0x44`/`0x43`）零持久化重测，确认 FW 4.00 下无可用 `2×2` 全画幅 3:2 读出（`0x46`/`0x44` 无取景、`0x43` 红屏且重启即恢复原厂），**Plan B 已正式结案**，全力收敛至 Plan A `C01`（详见 [docs/PLAN_B_PROBE_FEASIBILITY.md](docs/PLAN_B_PROBE_FEASIBILITY.md)）。
+- **伴随 `CxxxxM01.XML` 实证结论（Milestone 3b）**：实证确认 `appFw.so` 无任何 XML/`NrtMeta` 符号，全部 XML 生成位于 `/usr/lib/libmpr.so`（`XavcsMovieWriter::ConvertVPCToLevel` -> `NrtMeta` / `std::map 0x3BB220` 与 `TransAspectRatio2String` `0x187E88` 枚举无 `"3:2"`，严格受 `nonRealTimeMeta:ver.2.20` XSD 约束）；`og_patch.c` **有意保留 `CxxxxM01.XML` 名义 `3840×2160` / `7680×4320` 以通过 `NrtMeta` XSD 校验并保障 Log 模式下 `.cube` LUT 嵌入**，**`.MP4` 主文件本身（`tkhd`/`stsd`/`hvcC`/`avcC` SPS）为精确 `3072×2048` / `6144×4096` 3:2 `SAR=1:1` 权威数据源**（已在 `C0162`..`C0173` 实录验证）。
 - **脱机开机自动注入（`R5_MODE="opengate"`，非默认）**：出厂默认仍为安全的 **`R5_MODE="readonly"` 只读备份**；如需开机纯串口脱机注入 Open Gate（零 USB Host / Fastboot 依赖、零闪存写入、每启动周期 `opengate.done` 防循环保护、支持 `/boot/r5-duo/opengate_mvp1.bin` FAT32 回退与可选 `OPENGATE_WAIT_BUTTON="1"` `GP7` 按键触发），可使用 `install-to-duo.sh --mode opengate --opengate-payload camera-payload/build/opengate_mvp1.bin`（或随时用 `--mode readonly` 切回默认）。
 - 完整三层内存补丁架构、编译参数与上传/注入命令见 [camera-payload/README.md](camera-payload/README.md) 与 [system/README.md](system/README.md)。
 

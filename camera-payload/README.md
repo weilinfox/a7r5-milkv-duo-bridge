@@ -34,14 +34,14 @@ camera-payload/
 │   ├── regmatrix_probe.c   # Standalone pure-RAM RegMatrix col=11 sensor mode probe (P=5/6/7, zero Backup writes)
 │   └── reset_bc0015.c      # Standalone single-purpose 0x00BC0015/0x00BC001C Backup recovery payload (isolated)
 ├── opengate/
-│   ├── lzma_pack.py        # Clean-room host LZMA1 packer + round-trip verifier (lc=0,lp=0,pb=0,dict=16384)
+│   ├── lzma_pack.py        # Clean-room host ARM64 B/BL BCJ + LZMA1 packer + verifier (lc=0,lp=2,pb=2,dict=16384)
 │   ├── lzss_pack.py        # Legacy host LZSS packer (retained for reference)
 │   ├── mira_raw.ld         # Uncompressed stage-2 linker script (linked at 0xFE028000)
 │   ├── og_patch.c          # Freestanding AArch64 Linux userspace patcher (tmpfs /tmp_wbshd bind-mount)
-│   ├── og_patch.ld         # Minimal ELF linker script (1460 B <= 2048 B initrd slot)
-│   ├── sfx.ld              # LZMA1 self-extracting wrapper linker script (entry 0xFE020000)
-│   ├── sfx_lzma.c          # Bare-metal LZMA1 decompressor + host round-trip test harness (sfx_lzma_host)
-│   └── sfx_stub.S          # AArch64 EL3 LZMA1 SFX stub (0xFE110000 stack, unpacks to 0xFE028000, cleans cache)
+│   ├── og_patch.ld         # Minimal ELF linker script (1336 B <= 2048 B initrd slot)
+│   ├── sfx.ld              # ARM64 BCJ + LZMA1 self-extracting wrapper linker script (entry 0xFE020000)
+│   ├── sfx_lzma.c          # Bare-metal LZMA1 (lc=0,lp=2,pb=2) decompressor + host test harness (sfx_lzma_host)
+│   └── sfx_stub.S          # AArch64 EL3 BCJ+LZMA1 SFX stub (0xFE110000 stack, unpacks to 0xFE028000, reverse BCJ & cache clean)
 ```
 
 ## Design Guarantees
@@ -81,54 +81,54 @@ make -C camera-payload TYPEC_CC=cc1
 make -C camera-payload USB_PORT=multi
 # (or from repository root: make build-fastboot USB_PORT=multi)
 
-# 4. Pure-RAM cold-boot chainloader (zero flash writes, ~3.6 KiB)
+# 4. Pure-RAM cold-boot chainloader (zero flash writes, ~3.3 KiB)
 make -C camera-payload chainload
 # (or from repository root: make build-chainload)
 
-# 5. Pure-RAM 3:2 Open Gate chainloader (Route A, LZMA1 self-extracting, zero flash writes, 7144 B <= 7200 B)
+# 5. Pure-RAM 3:2 Open Gate chainloader (Route A, ARM64 BCJ + LZMA1 SFX, zero flash writes, 7188 B <= 7200 B)
 make -C camera-payload opengate
 # (or from repository root: make build-opengate)
 
-# 6. Standalone Pure-RAM RegMatrix col=11 Sensor Mode Probes (P=5/6/7: 0x46/0x44/0x43, 3980 B each <= 7200 B, zero Backup NVRAM writes)
+# 6. Standalone Pure-RAM RegMatrix col=11 Sensor Mode Probes (P=5/6/7: 0x46/0x44/0x43, 3740 B each <= 7200 B, zero Backup NVRAM writes)
 make -C camera-payload regmatrix-probe
 
 # Output binaries (entry 0xFE020000, <= 64 KiB; Open Gate / probe payloads <= 7200 B Cetus SPI budget):
 #   camera-payload/build/fastboot.bin              (~24.3 KiB Type-C / ~23.7 KiB Multi, 0 FP/NEON)
-#   camera-payload/build/chainload.bin             (3584 B, 0 FP/NEON)
-#   camera-payload/build/opengate_mvp1.bin         (7144 B LZMA1 SFX <= 7200 B, raw 10104 B @ 0xFE028000, og_patch.elf 1336 B <= 2048 B, 0 FP/NEON, host sfx_lzma_host round-trip verified)
-#   camera-payload/build/regmatrix_probe_p5_46.bin (3980 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x46)
-#   camera-payload/build/regmatrix_probe_p6_44.bin (3980 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x44)
-#   camera-payload/build/regmatrix_probe_p7_43.bin (3980 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x43)
+#   camera-payload/build/chainload.bin             (3348 B, 0 FP/NEON)
+#   camera-payload/build/opengate_mvp1.bin         (7188 B ARM64-BCJ+LZMA1 SFX <= 7200 B, raw 10076 B @ 0xFE028000, og_patch.elf 1336 B <= 2048 B, 0 FP/NEON, host sfx_lzma_host round-trip verified)
+#   camera-payload/build/regmatrix_probe_p5_46.bin (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x46)
+#   camera-payload/build/regmatrix_probe_p6_44.bin (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x44)
+#   camera-payload/build/regmatrix_probe_p7_43.bin (3740 B uncompressed <= 7200 B, 0 FP/NEON, Reg 0x0001 = 0x43)
 ```
 
 ## Route A Pure-RAM 3:2 Open Gate (`opengate_mvp1.bin`)
 
-`build/opengate_mvp1.bin` (`7144 B` LZMA1 SFX `<= 7200 B`, SHA-256 `3d51b284...`, unpacking `10104 B` to `0xFE028000` using USBDMA `0xFE100000` for `5228 B` probability state and `0xFE110000` stack, verified via `sfx_lzma_host` round-trip check, `0` FP/NEON instructions) finishes UART injection well inside Cetus's `3.0 s` `SPI 1st` boot window with zero writes to eMMC or OSPI-NOR (power-cycling restores 100% stock firmware). It enables native 3:2 aspect-ratio recording (Movie and S&Q 4K 10-bit), full-screen 3:2 LiveView/AF, and in-camera playback on **Sony A7R V (`ILCE-7RM5`, FW 4.00)** across all 10-bit 4K and 8K modes while keeping HD and Still/Photo modes 100% stock:
+`build/opengate_mvp1.bin` (`7188 B` AArch64 B/BL BCJ + LZMA1 `lc=0, lp=2, pb=2, dict=16384` SFX `<= 7200 B`, SHA-256 `b715d491...`, unpacking `10076 B` to `0xFE028000` using USBDMA `0xFE100000` for `4246`-prob `8492 B` probability state and `0xFE110000` stack, verified via `sfx_lzma_host` round-trip check, `0` FP/NEON instructions) finishes UART injection well inside Cetus's `3.0 s` `SPI 1st` boot window with zero writes to eMMC or OSPI-NOR (power-cycling restores 100% stock firmware). It enables native 3:2 aspect-ratio recording (Movie and S&Q 4K 10-bit), full-screen 3:2 LiveView/AF, and in-camera playback on **Sony A7R V (`ILCE-7RM5`, FW 4.00)** across all 4K (unified 8-bit & 10-bit) and 8K modes while keeping HD and Still/Photo modes 100% stock:
 
 | Camera Video Mode | Bit Depth / Codec | Output Resolution & Aspect | Notes |
 |---|---|---|---|
 | **XAVC HS 8K** (24p / 25p, 200M / 400M) | 10-bit 4:2:0 HEVC | **`6144 × 4096` (3:2)** | Dual-core IMOLA encode & decode (`Vsize_Core0 = 2048`), 256px aligned, H.265 L6.0 / L6.1 (live-verified `6144×4096`, 447 Mbps) |
 | **XAVC HS 4K** (Movie & S&Q, 24/25/30/50/60p, 4:2:0 & 4:2:2) | 10-bit HEVC | **`3072 × 2048` (3:2)** | Single-core Movie + dual-core S&Q (`Vsize_Core0 = 1024`), 256px aligned, H.265 L5.0 / L5.1 (live-verified 24p/60p 4:2:0 & 4:2:2 & S&Q) |
-| **XAVC S 4K** (Movie & S&Q, 4:2:2 10-bit, 24/25/30/50/60p) | 10-bit 4:2:2 AVC | **`3072 × 2048` (3:2)** | Long-GOP H.264 (S&Q `Vsize_Core0 = 1024`), `avcC` Level 5.1 / 5.2 (live-verified 24p/60p) |
+| **XAVC S 4K** (Movie & S&Q, 4:2:2 10-bit & 4:2:0 8-bit, 24/25/30/50/60p) | 10-bit / 8-bit AVC | **`3072 × 2048` (3:2)** | Unified 4K Open Gate (Long-GOP H.264, S&Q `Vsize_Core0 = 1024`, `avcC` Level 5.1 / 5.2) |
 | **XAVC S-I 4K** (Movie & S&Q, 4:2:2 10-bit, 24/25/30/50/60p) | 10-bit 4:2:2 All-Intra AVC | **`3072 × 2048` (3:2)** | Dual-core AVC (`Vsize_Core0 = 1024`), Level 5.1 / 5.2 (live-verified 60p 621 Mbps, seamless split) |
-| **XAVC S 4K** (4:2:0 8-bit) / **XAVC S HD** / **Still** | 8-bit / Photo | **100% Stock** (`3840×2160` / `1920×1080` / Still) | Unmodified recording, LiveView, and playback (all live-verified) |
+| **XAVC S HD** / **Still** | 1080p / Photo | **100% Stock** (`1920×1080` / Still) | Unmodified recording, LiveView, and playback (all live-verified) |
 
-> **Scope Notes**:
-> - **M1 Unified Plan A (`C01` `0x49` Full-Frame 3:2 in 4K 24p–60p — LIVE-VERIFIED PASS)**: `opengate_mvp1.bin` (`7144 B`, SHA-256 `3d51b284...`) redirects 4K Movie modes (`idx=21/23/24`: `0x0820`/`0x0880`/`0x08C0`) to **unmodified stock `RegMatrix col=1`** (`Reg 0x0001 = 0x49`, full 33-block `3168×2112` readout; `0` bytes modified inside `RegMatrix` body) with `.rodata` descriptor cave `0x00C23EB0..0x00C2588F` (V-OB lines `142..149`, image `154..2269`). LiveView, 4K 3:2 recording, and in-camera playback are **live-verified passing on physical ILCE-7RM5 FW 4.00**.
-> - **Known Issue (Tracked)**: Under M1 4K (`idx=21/23/24 -> C01`), defect-pixel correction (DPC) mapping is anomalous and hot pixels are visible, whereas stock HD (`XAVC S HD`) is clean. Root-cause disassembly of Cetus DPC/bad-pixel tables is actively being tracked for the next fix.
-> - **4K USB Streaming (UVC)**: `appFw.so` reuses the saved Movie `yuvbit` when entering 4K 8-bit USB Streaming. Switch Movie file format to 8-bit `XAVC S 4K` (or power-cycle to stock) before using 4K USB Streaming.
+> **Scope Notes & Known Boundaries**:
+> - **M1 Unified Plan A (`C01` `0x49` Full-Frame 3:2 in all 4K 24p–60p modes)**: Redirects all 4K Movie modes (`idx=21/23/24`: `0x0820`/`0x0880`/`0x08C0`, unified 8-bit & 10-bit) to **unmodified stock `RegMatrix col=1`** (`Reg 0x0001 = 0x49`, native 11-bit `0x010B`, full 33-block `3168×2112` readout; `0` bytes modified inside `RegMatrix` body; `TC[4]` kept at stock `1000 = 0x03E8`) with `.rodata` descriptor + dual ZAF cave `0x00C23EB0..0x00C25B00` (V-OB lines `142..149`, image `154..2269`, `GetZafTable` `_z0/_nz` dispatch), dual-pipe DPC crop/DDX LUT fix (`crop_x=54 / x0_q=14 / x1_q=324`), **pure-RAM Static DPC** (read-only `Slot 0` lookup of `DEFDET` + `0x02B1` learned hot-pixel tables -> runtime `1×1 -> 3×3` `ConvThin(rm=18)` unpack/convert/pack directly into non-persistent hardware DDX SRAM `76 KB × 2`, zero writes to Backup shadow `0x01E50710..0x01EC9950`), and **Dynamic DPC** (`3×3 curve 2`) — live-verified on real A7R V hardware (hot pixels completely eliminated, full-frame 3:2 normal across all modes).
+> - **4K USB Streaming (UVC)**: Because Unified M1 converts **all** 4K modes (including 8-bit `XAVC S 4K`) to `3072×2048` 3:2 while resident in RAM, **4K (`2160p`) USB Streaming (UVC)** is rejected by `av-cam.bin`'s 16:9 32-px alignment check and is unavailable while M1 is active. **`1080p` / `720p` UVC works normally**, and a **cold reboot back to stock firmware immediately restores 4K UVC**.
+> - **Proxy Sub-Stream & Aspect Markers (Known Boundaries)**: Proxy sub-streams remain 16:9; verify framing before shooting when in-camera Aspect Markers are enabled.
 
 ### Pure-RAM Patch Pipeline (All Pre-Image Checked; ABI Recorded in [r5_fw400_abi.h](include/r5_fw400_abi.h))
-1. **Cetus `cpapp-b.bin` (via Mira PCIe Pre-`KRNE` hook `0xFE04F474`)**: Places **77 words** (`0x00BEF168..0x00BEF29C`) in verified zero-padded `.text` and applies **44 delta-word runs / 145 `u32` words** (`CPAPP_MVP1_PRE_FNV1A = 0x5038A75Du`, all VAs `<= 0x01102DCF`, far below `0x0119E040..0x0119E33F` Backup shadow):
+1. **Cetus `cpapp-b.bin` (via Mira PCIe Pre-`KRNE` hook `0xFE04F474`)**: Places **133 words** (`532 B`, `0x00BEF168..0x00BEF37C`) in verified zero-padded `.text` and applies **49 delta-word runs / 135 `u32` words** (`CPAPP_MVP1_PRE_FNV1A = 0xAC61447Fu`, all VAs `<= 0x01102DCC`, far below `0x0119E040..0x0119E33F` and `0x01E50710..0x01EC9950` Backup shadows):
    - **Aspect / LiveView hooks (`cave_smf`, `cave_wf_chk`, `cave_rc2`, `cave_rc2b`, `cave_idt`)**: Uses Sony's native `[ParamSet + 0x1c] == 0` Movie gate to update RAM `main_table` (`0x01915B30`: `6144×4096` for 8K, `3072×2048` for 4K) and set `[ImageParam + 0x458] = 2` (3:2) so `WF::CheckAspectValid`, IDT/AF (`640×428`), and `SyncYCOut::SetPinConfig` deliver full-screen 3:2 LCD (`640×480`) and EVF (`640×428`).
-   - **Unified In-Place Plan A (`C01` `0x49`, Live-Verified PASS)**: Keeps `GetInfo` (`0x0820`/`0x0880`/`0x08C0`), `ImgModeDefaultParam` (`num_engine=3`, 2-stripe), `RegMatrix` body, 8K, HD, and Still/LiveView 100% intact. Hooks `0x002665DC` (`cave_2665dc`) and `0x00266C20` (`cave_266c20`) to return `.rodata` cave descriptors `0x00C23EB0`/`0x00C24A68` (`3072×2112` Camcore dual-stripe crop `[64..3143]`, V-OB `142..149`) and `zaf_c01` (`0x00C25620`), patches `ImagerDrvParam` `idx=21/23/24` in-place, and points `0x01102DC0/C8/CC` to unmodified stock `RegMatrix col=1` (`Reg 0x0001 = 0x49`, full 33-block `2112`-line readout).
+   - **Unified In-Place Plan A (`C01` `0x49`) + Pure-RAM Static/Dynamic DPC**: Keeps `GetInfo` (`0x0820`/`0x0880`/`0x08C0`), `ImgModeDefaultParam` (`num_engine=3`, 2-stripe), `RegMatrix` body, Table `+68` `TC[4]=1000`, 8K, HD, and Still/LiveView 100% intact. Hooks `0x002665DC` (`cave_2665dc`) and `0x00266C20` (`cave_266c20`) to return `.rodata` cave descriptors `0x00C23EB0`/`0x00C24A68` (`3072×2112` Camcore dual-stripe crop `[64..3143]`, V-OB `142..149`) and `[r0, #0x0A]`-dispatched `zaf_c01_z0`/`zaf_c01_nz` (`0x00C25620`/`0x00C25890`), hooks `0x00380E3E` (Dynamic DPC `3×3 curve 2`), `0x00353FDC` (`DEFDET`/`0x02B1` read-only `Slot 0` lookup), and `0x0089CA12` (dual-locked `bit23==0 && width==0` runtime `1×1 -> 3×3` `ConvThin(rm=18)` unpack/convert/pack directly into hardware DDX SRAM `0xFF08A000`/`0xFF0BA000` `76 KB × 2`), patches `ImagerDrvParam` `idx=21/23/24` + dual-pipe DPC tables (`0x00D5840C` / `0x00DB3770`) in-place, and points `0x01102DC0/C8/CC` to unmodified stock `RegMatrix col=1` (`Reg 0x0001 = 0x49`, native 11-bit `0x010B`, full 33-block `2112`-line readout).
 2. **Mira RTOS `av-cam.bin` (in Mira DRAM `0x401000000` at Pre-Kernel hook `0xFE04EB00`)**: Applies **77** pre-image-checked `u32` patches (34 delta-word runs, `AVCAM_U32_PRE_FNV1A = 0x16C1E390u`: clip table `0x38ADD8`, AVC size tables `0x353F50`/`0x353FD0`, DFS clock tiers `0x16A4B0`/`0x178FE0`, 4K IMOLA queue doubling `0x1A2D5C`, AVC SEI stuffing `0x279A20`, plus full in-camera playback decode path) and **207** encoder slot pairs (185 4K + 22 8K).
 3. **Linux Userspace `libmpr.so` (via `INITRD.IMG` + `og_patch.elf` `1336 B <= 2048 B` in `/tmp_wbshd` `tmpfs` + `MS_BIND`)**: Applies pre-image-checked `u32` patches (`g_videoParamComb`, `ConvWriterParam`, `GetLevelIdc`, `ConvertSizeToResolutionEnum`, `BuildVideoStsd`, `GetVprfProfile`, `GetVprfSar`, and `XavcsMovieReader`).
 
 ### Pure-RAM RegMatrix `col=11` Sensor Mode Probe (`regmatrix_probe_p5_46` / `p6_44` / `p7_43`)
 > **Deprecation Notice (P0 Safety Gate)**: The legacy `opengate_probe.bin` / `planb_probe.c` probe (which wrote to `0x0119E240..0x0119E2BF`, the `BACKUP.BIN` subsystem `0xbc` item `0x00BC0015` NVRAM shadow buffer) has been **permanently removed** and all prior `P=1..7` live observations are **invalidated** due to NVRAM contamination (subsequently restored 100% byte-for-byte via the isolated `make -C camera-payload reset-bc0015` payload; see [../docs/INCIDENT_ROUTE_A_BC0015.md](../docs/INCIDENT_ROUTE_A_BC0015.md)).
 
-To cleanly re-test IMX451 readout mode codes `0x46` (`P5`), `0x44` (`P6`), and `0x43` (`P7`) in pure RAM with **zero Backup NVRAM access**, `make -C camera-payload regmatrix-probe` builds three standalone uncompressed binaries (`3980 B <= 7200 B` each, `0` FP/NEON, no Open Gate / `av-cam` / `initrd` / `og_patch` / LZMA, no `0xFE04EB00` hook, no code cave, and no modification to `0x0095CCFC`):
+To cleanly re-test IMX451 readout mode codes `0x46` (`P5`), `0x44` (`P6`), and `0x43` (`P7`) in pure RAM with **zero Backup NVRAM access**, `make -C camera-payload regmatrix-probe` builds three standalone uncompressed binaries (`3740 B <= 7200 B` each, `0` FP/NEON, no Open Gate / `av-cam` / `initrd` / `og_patch` / LZMA, no `0xFE04EB00` hook, no code cave, and no modification to `0x0095CCFC`):
 - `build/regmatrix_probe_p5_46.bin` (`Reg 0x0001 = 0x46`)
 - `build/regmatrix_probe_p6_44.bin` (`Reg 0x0001 = 0x44`)
 - `build/regmatrix_probe_p7_43.bin` (`Reg 0x0001 = 0x43`)
@@ -145,7 +145,7 @@ Binary inspection of FW 4.00 `appFw.so`, `/usr/lib/libmpr.so`, and live-recorded
 - `XavcsMovieWriter::ConvertVPCToLevel` (`0x117388`) -> `NrtMeta` (`0x2456AC` / `0x24E1AC` / `0x2503DC` / `std::map 0x3BB220`) and `TransAspectRatio2String` (`0x187E88` enum: `"4:3"`, `"16:9"`, `"1:1"`, `"256:135"`, `"512:389"`, `"mixed"` — **no `"3:2"`**) strictly enforce `nonRealTimeMeta:ver.2.20` XSD enums.
 - Global `.rodata` string edits (`0x2D6380` `"3840"`, `0x2D6485` `"3840_2160"`, `0x2D64B6` `"16:9"`) corrupt 8-bit 4K/1080p/8K XML and break `GetResolutionFromVideoCodecType` (`0x185270`) playback and Sony Catalyst parsing.
 - Conditional `.text` cave patching inside `libmpr.so` is unsafe (risking `0x24E1AC` static `std::map` initialization) and exceeds the tight `7188 / 7200 B` SPI window budget.
-- Consequently, `og_patch.c` intentionally leaves `NrtMeta` unmodified, and the `.MP4` container (`tkhd`/`stsd`/`hvcC`/`avcC` SPS) remains the authoritative `3072×2048` / `6144×4096` `1:1` SAR source (live-verified across `C0162`..`C0173`).
+- Consequently, `og_patch.c` intentionally leaves `NrtMeta` unmodified — retaining nominal `3840×2160` / `7680×4320` in `CxxxxM01.XML` so `NrtMeta` XSD validation and Log-mode `.cube` LUT embedding continue to work cleanly — while the `.MP4` container (`tkhd`/`stsd`/`hvcC`/`avcC` SPS) remains the authoritative `3072×2048` / `6144×4096` `3:2` `SAR=1:1` source (live-verified across `C0162`..`C0173`).
 
 ### Milk-V Duo Quick Upload & Test Command
 Upload `camera-payload/build/opengate_mvp1.bin` from your host to `/mnt/sd/r5-duo/opengate_mvp1.bin` on the Milk-V Duo:
