@@ -6,6 +6,8 @@
 - **IMX451 传感器纯 RAM 探测与研究框架**：提供独立隔离的 `chainload`、`regmatrix-probe`、`winwv-probe`（及应急 `reset-bc0015`）裸机载荷，在严格零写闪存与零触碰 Backup NVRAM 影子区的前提下验证传感器寄存器、垂直窗口平移与高分辨率读出方案（已实机定量证实 `0x45` 具备完整 3:2 垂直扫描范围 `[97, 6433)`，正向全幅 `4752×3168 → 3840×2560 @ 30p` 推进）；
 - **480 Mbps 高速 USB Fastboot 脱机只读备份与双哈希校验**：出厂默认 `R5_MODE="readonly"`，自动脱机导出 Mira/Cetus BootROM、Cetus OSPI-NOR、eMMC 全盘及解密 `nflasha2`，并完成流式 + 清缓存冷重读 **SHA-256 + SHA-512** 双哈希校验。
 
+> **配套开源硬件载板**：[sony-injector（立创开源硬件平台 OSHWHub）](https://oshwhub.com/weilinfox/project_ctyeqbpn)（集成 Milk-V Duo 40-pin 接口、1.8V 电平隔离/开关电路、`USB1` 相机接口、`USB2` CH343G 调试串口与 `SW1` 模式按键）。
+
 > **安全与硬件连接硬性规则（实机验证）**
 > 1. **电气红线**：Sony Multi 15 针串口为 **1.8V 开漏逻辑域**，Milk-V Duo 排针为 **3.3V**，**严禁直连**！必须经过 **1.8V 隔离 / 电平转换电路**（默认由 `GP8 / GPIO 373` 控制使能，空闲时自动保持高阻隔离）。
 > 2. **底板 `USB1` 与 Duo 本体 Type-C 严禁同时插线（哪怕空线也不行）**：在载板 `sony-injector` 上，`USB1` 的 `D+/D-` 与 Milk-V Duo 本体 Type-C 并联；**哪怕空闲口只插了一根另一头悬空的线缆**，也会形成高速开路短截线破坏信号完整性：
@@ -59,6 +61,8 @@ milkv-duo-r5-bridge/
 ---
 
 ## 整体硬件与软件架构
+
+> 配套载板原理图与 PCB 工程：[sony-injector @ OSHWHub](https://oshwhub.com/weilinfox/project_ctyeqbpn)
 
 ```text
                     +-------------------------------------------+
