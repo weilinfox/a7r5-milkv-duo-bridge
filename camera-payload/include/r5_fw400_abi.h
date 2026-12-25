@@ -298,6 +298,8 @@ _Static_assert((CPAPP_C01_ZAF_RO_CAVE_OFF + 0x4E0u) == CPAPP_C01_RO_CAVE_END_OFF
 #define CPAPP_REGMAT_C11_R7_OFF         0x00FFA568u
 #define CPAPP_REGMAT_C11_R8_VA          0x01102580u /* row 8, reg 0x0010 ZAF_WIN1       (orig 0x1C) */
 #define CPAPP_REGMAT_C11_R8_OFF         0x00FFA580u
+#define CPAPP_REGMAT_C11_R10_VA         0x011025B0u /* row 10, reg 0x0019 (orig 0x42, word 0x42424745) */
+#define CPAPP_REGMAT_C11_R10_OFF        0x00FFA5B0u
 #define CPAPP_REGMATRIX_COL11_SEL_VA    0x01102DC8u /* modeoff[23] == 11 (0x0B) load sentinel */
 #define CPAPP_REGMATRIX_COL11_SEL_OFF   0x00FFADC8u
 
@@ -319,6 +321,10 @@ _Static_assert((CPAPP_REGMAT_C11_R7_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R7_
                "CPAPP_REGMAT_C11_R7_OFF mismatch");
 _Static_assert((CPAPP_REGMAT_C11_R8_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R8_VA,
                "CPAPP_REGMAT_C11_R8_OFF mismatch");
+_Static_assert((CPAPP_REGMAT_C11_R10_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R10_VA &&
+               (CPAPP_REGMAT_C11_R10_VA & 3u) == 0u &&
+               CPAPP_REGMAT_C11_R10_VA < 0x0119E040u,
+               "CPAPP_REGMAT_C11_R10_OFF/alignment/Backup-bound mismatch");
 _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRIX_COL11_SEL_VA,
                "CPAPP_REGMATRIX_COL11_SEL_OFF mismatch");
 
@@ -368,8 +374,12 @@ _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRI
 #define CPAPP_TABLE_I0_I24_H_VA         0x00EA4A70u /* Table I0 idx=24 ActiveH lo16 (orig 0x000A0A70u) */
 #define CPAPP_TABLE_I0_I24_H_OFF        (CPAPP_TABLE_I0_I24_H_VA - CPAPP_LOAD_VA)
 
+#define CPAPP_TABLE_L_I23_R19_VA        0x00EA5568u /* Table L idx=23 u16[2] Reg 0x0019 hi16 (orig 0x0042000Au) */
+#define CPAPP_TABLE_L_I23_R19_OFF       (CPAPP_TABLE_L_I23_R19_VA - CPAPP_LOAD_VA)
 #define CPAPP_TABLE_L_I23_RD_VA         0x00EA5574u /* Table L idx=23 RdLines (orig 0x05710571u) */
 #define CPAPP_TABLE_L_I23_RD_OFF        (CPAPP_TABLE_L_I23_RD_VA - CPAPP_LOAD_VA)
+#define CPAPP_TABLE_L_I24_R19_VA        0x00EA557Cu /* Table L idx=24 u16[2] Reg 0x0019 lo16 (orig 0x000C0042u) */
+#define CPAPP_TABLE_L_I24_R19_OFF       (CPAPP_TABLE_L_I24_R19_VA - CPAPP_LOAD_VA)
 #define CPAPP_TABLE_L_I24_RD0_VA        0x00EA5584u /* Table L idx=24 RdLines hi16 (orig 0x05710000u) */
 #define CPAPP_TABLE_L_I24_RD0_OFF       (CPAPP_TABLE_L_I24_RD0_VA - CPAPP_LOAD_VA)
 #define CPAPP_TABLE_L_I24_RD1_VA        0x00EA5588u /* Table L idx=24 RdLines lo16 (orig 0x00080571u) */
@@ -379,8 +389,10 @@ _Static_assert(CPAPP_DDX_PDAF_0880_VA < 0x0119E040u && CPAPP_DDX_PDAF_08C0_VA < 
                CPAPP_SC_0880_S0_VA < 0x0119E040u && CPAPP_SC_0880_S1_VA < 0x0119E040u &&
                CPAPP_SC_0880_S1_95C_VA < 0x0119E040u && CPAPP_DEFDET_08C0_Y_VA < 0x0119E040u &&
                CPAPP_TABLE_E_I24_Y_VA < 0x0119E040u && CPAPP_TABLE_I0_I24_H_VA < 0x0119E040u &&
-               CPAPP_TABLE_L_I24_RD1_VA < 0x0119E040u,
-               "All Plan B Phase-2 target VAs must stay strictly below 0x0119E040 Backup shadow");
+               CPAPP_TABLE_L_I23_R19_VA < 0x0119E040u && CPAPP_TABLE_L_I24_R19_VA < 0x0119E040u &&
+               CPAPP_TABLE_L_I24_RD1_VA < 0x0119E040u &&
+               (CPAPP_TABLE_L_I23_R19_VA & 3u) == 0u && (CPAPP_TABLE_L_I24_R19_VA & 3u) == 0u,
+               "All Plan B Phase-2/2b target VAs must be 4-byte aligned and < 0x0119E040 Backup shadow");
 _Static_assert((CPAPP_SC_0880_S0_VA + 0x784u) == CPAPP_SC_0880_S0_784_VA &&
                (CPAPP_SC_0880_S0_VA + 0x78Cu) == CPAPP_SC_0880_S0_78C_VA &&
                (CPAPP_SC_0880_S0_VA + 0x95Cu) == CPAPP_SC_0880_S0_95C_VA &&

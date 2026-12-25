@@ -37,6 +37,18 @@
 _Static_assert(PROBE_MODE == 0 || PROBE_MODE == 1 || PROBE_MODE == 2,
                "PROBE_MODE must be 0 (pdaf), 1 (h2800), or 2 (h3168)");
 
+#ifndef PROBE_SQUASH
+#define PROBE_SQUASH    0
+#endif
+_Static_assert(PROBE_SQUASH == 0 || PROBE_SQUASH == 1,
+               "PROBE_SQUASH must be 0 or 1");
+
+#ifndef PROBE_REG19_VAL
+#define PROBE_REG19_VAL 0
+#endif
+_Static_assert(PROBE_REG19_VAL == 0 || PROBE_REG19_VAL == 0x2Du,
+               "PROBE_REG19_VAL must be 0 (stock 0x42) or 0x2D");
+
 #if PROBE_MODE == 0
 #define P2_WINWV_ST     0x0049u /* 73 */
 #define P2_WINWV_SZ     0x0543u /* 1347 -> ActiveH 2672 */
@@ -122,6 +134,16 @@ static const struct r5_u32_patch g_p2_patches[] = {
     { CPAPP_SC_0880_S0_78C_OFF,  0x00001521u, P2_V_PH },
     { CPAPP_SC_0880_S1_784_OFF,  0x11891189u, 0x11890000u | P2_V_ST },
     { CPAPP_SC_0880_S1_78C_OFF,  0x00001521u, P2_V_PH },
+#endif
+#if PROBE_SQUASH
+    /* Full-sensor SyncRC diagnostic squash hook: VA 0x004B63D8 -> b.n 0x004B63E8; nop */
+    { CPAPP_HOOK_SYNCRC_FULLSENSOR_OFF, CPAPP_HOOK_SYNCRC_FULLSENSOR_ORIG, CPAPP_HOOK_SYNCRC_FULLSENSOR_NEW },
+#endif
+#if PROBE_REG19_VAL != 0
+    /* Reg 0x0019 override: RegMatrix col=11 row 10 + Table L idx=23/24 u16[2] */
+    { CPAPP_REGMAT_C11_R10_OFF,  0x42424745u, (((uint32_t)PROBE_REG19_VAL) << 24) | 0x00424745u },
+    { CPAPP_TABLE_L_I23_R19_OFF, 0x0042000Au, (((uint32_t)PROBE_REG19_VAL) << 16) | 0x0000000Au },
+    { CPAPP_TABLE_L_I24_R19_OFF, 0x000C0042u, 0x000C0000u | (uint32_t)PROBE_REG19_VAL },
 #endif
 };
 

@@ -97,7 +97,7 @@ make -C camera-payload regmatrix-probe
 # 7. Standalone Pure-RAM RegMatrix col=11 (0x45) Fixed-Height Vertical Window Shift Probes (5 binaries, 3752/3776 B <= 7200 B, zero Backup NVRAM writes)
 make -C camera-payload winwv-probe
 
-# 8. Standalone Pure-RAM Plan B Phase-2 PDAF-Sync & Height-Expansion Probes (3 binaries: pdaf 3872 B, h2800/h3168 4724 B <= 7200 B, zero Backup NVRAM writes)
+# 8. Standalone Pure-RAM Plan B Phase-2/2b PDAF-Sync, Height-Expansion & Full-Sensor Squash Probes (6 binaries: 3872..4772 B <= 7200 B, zero Backup NVRAM writes)
 make -C camera-payload planb-p2-probe
 
 # Output binaries (entry 0xFE020000, <= 64 KiB; Open Gate / probe payloads <= 7200 B Cetus SPI budget):
@@ -115,6 +115,9 @@ make -C camera-payload planb-p2-probe
 #   camera-payload/build/planb_p2_pdaf.bin            (3872 B uncompressed <= 7200 B, 0 FP/NEON, 0x45 ST=0x0049 SZ=0x0543 PDAF/DEFDET/Table E sync)
 #   camera-payload/build/planb_p2_h2800.bin           (4724 B uncompressed <= 7200 B, 0 FP/NEON, 0x45 ST=0x01B9 SZ=0x0583 ActiveH=2800 + ScTable)
 #   camera-payload/build/planb_p2_h3168.bin           (4724 B uncompressed <= 7200 B, 0 FP/NEON, 0x45 ST=0x0049 SZ=0x063B ActiveH=3168 + ScTable)
+#   camera-payload/build/planb_p2b_h2800.bin          (4736 B uncompressed <= 7200 B, 0 FP/NEON, ActiveH=2800 + full-sensor SyncRC squash)
+#   camera-payload/build/planb_p2b_h3168.bin          (4736 B uncompressed <= 7200 B, 0 FP/NEON, ActiveH=3168 + full-sensor SyncRC squash)
+#   camera-payload/build/planb_p2b_h3168_r19_2d.bin   (4772 B uncompressed <= 7200 B, 0 FP/NEON, ActiveH=3168 + squash + Reg 0x0019 = 0x2D)
 ```
 
 ## Route A Pure-RAM 3:2 Open Gate (`opengate_mvp1.bin`)
@@ -153,7 +156,7 @@ Each binary applies exactly **5 pre-image-checked `u32` patches** in Cetus `cpap
 1. `0x00381144` (`+0x00279144`): `0xF77FF1DC -> 0xBF00E014` (`b.n 0x00381170; nop`) — bypasses the SLVS-EC error `0x0095E046` Backup flush and `ElectrostaticError` crash so non-viable modes remain safely observable without touching flash.
 2. `0x011024C0` / `0x011024F0` / `0x01102568` / `0x01102580`: in-place `.rodata` `RegMatrix col=11` updates (`Reg 0x0001 = PROBE_REG0001`, `0x0005 = 0x00`, `0x000E = 0x00`, `0x0010 = 0x00`).
 
-Full clean post-recovery hardware re-test results (`P=5/6/7` non-viable, normal reboot restores 100% stock), the hardware-proven **`make -C camera-payload winwv-probe`** 5-binary `0x45` fixed-height vertical window shift suite (`chainload/winwv_probe.c`), and the follow-up **`make -C camera-payload planb-p2-probe`** 3-binary Phase-2 PDAF-sync & single-frame vertical expansion suite (`chainload/planb_p2_probe.c`: `pdaf` / `h2800` / `h3168`, keeping `Reg 0x0001 = 0x45` untouched with zero Backup NVRAM writes, zero code caves, and zero `0xFE04EB00` hooks) are documented in [../docs/PLAN_B_PROBE_FEASIBILITY.md](../docs/PLAN_B_PROBE_FEASIBILITY.md).
+Full clean post-recovery hardware re-test results (`P=5/6/7` non-viable, normal reboot restores 100% stock), the hardware-proven **`make -C camera-payload winwv-probe`** 5-binary `0x45` fixed-height vertical window shift suite (`chainload/winwv_probe.c`), and the follow-up **`make -C camera-payload planb-p2-probe`** 6-binary Phase-2/2b PDAF-sync, vertical expansion & full-sensor squash diagnostic suite (`chainload/planb_p2_probe.c`: `planb_p2_{pdaf,h2800,h3168}` + `planb_p2b_{h2800,h3168,h3168_r19_2d}`, keeping `Reg 0x0001 = 0x45` untouched with zero Backup NVRAM writes, zero code caves, and zero `0xFE04EB00` hooks) are documented in [../docs/PLAN_B_PROBE_FEASIBILITY.md](../docs/PLAN_B_PROBE_FEASIBILITY.md).
 
 ### Empirical `CxxxxM01.XML` Investigation Conclusion (Milestone 3b)
 Binary inspection of FW 4.00 `appFw.so`, `/usr/lib/libmpr.so`, and live-recorded sidecar XML clips (`C0162M01.XML`..`C0173M01.XML`, e.g. `C0163M01.XML`) established why `CxxxxM01.XML` intentionally retains stock values:

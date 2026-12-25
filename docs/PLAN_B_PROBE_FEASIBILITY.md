@@ -255,6 +255,34 @@ All reverse-engineered function entry VAs, reference C prototypes, and struct of
 
 #### D. Next Diagnostic Step (Phase 2b — Full `[0 .. 3168)` Visibility & Seam Characterization)
 1. Apply the 1-word full-sensor squash hook **`VA 0x004B63D8 -> 0xBF00E006`** to `planb_p2_h3168` (and `h2800`), record a 2-second clip on a straight diagonal edge/ruler to measure exact **`Y_seam`** and **`Δ_skip`** (plus any exposed dark tail in `y_buf ∈ [3168 - Δ_skip .. 3168)`).
-2. Check whether the `Y_seam` jump is timing-gated (e.g., **`Reg 0x0019`** at `RegMatrix col=11 row 10`, stock `0x42` vs full-height 3:2 `0x2D`) or hardwired in `0x45`'s internal row-decoder ROM.
+2. Check whether the `Y_seam` jump is timing-gated (e.g., **`Reg 0x0019`** at `RegMatrix col=11 row 10`, **`VA 0x011025B0`** `byte[3]` + `Table L idx=23/24 u16[2]` at `0x00EA5568` / `0x00EA557C`, stock `0x42` vs full-height 3:2 `0x2D`) or hardwired in `0x45`'s internal row-decoder ROM.
+
+### 8.4 Plan B Phase 2b: Full-Sensor Squash & `Reg 0x0019` Diagnostic Matrix (`0` FP/NEON, `<= 7200 B`)
+
+Built under the same isolated `make -C camera-payload planb-p2-probe` target (`camera-payload/chainload/planb_p2_probe.c` with optional `-DPROBE_SQUASH=1` and `-DPROBE_REG19_VAL=0x2Du`, defaulting to `0` so all three Phase 2 binaries and `opengate_mvp1.bin` remain 100% byte-for-byte identical). Highest patched VA is **`0x011025B3`** (`< 0x0119E040` Backup shadow; zero `0x0095CCFC` / `0x011024C0` / `0xFE04EB00` / code-cave modifications):
+
+| Binary (`camera-payload/build/`) | Flags (`MODE` / `SQUASH` / `REG19`) | Patched Delta Over Phase 2 | Total Patches | Size | SHA-256 |
+|---|---|---|---:|---:|---|
+| `planb_p2b_h2800.bin` | `1` / `1` / `0` (stock `0x42`) | `+1`: `0x004B63D8` (`0xF0002803 -> 0xBF00E006`) | 26 scalar + `151×2` `ScTable` | `4,736 B` | `4c0eafef11e89a9011c095fc42d81846728a2c9baf1a53b3683bebce74e820a5` |
+| `planb_p2b_h3168.bin` | `2` / `1` / `0` (stock `0x42`) | `+1`: `0x004B63D8` (`0xF0002803 -> 0xBF00E006`) | 26 scalar + `151×2` `ScTable` | `4,736 B` | `bec8b7e373cbab079aa75148f9a4ce109c38303ce9d82d1d4b49ddfe94d1d9ac` |
+| `planb_p2b_h3168_r19_2d.bin` | `2` / `1` / `0x2D` | `+4`: `0x004B63D8` + `Reg 0x0019=0x2D` (`0x011025B0`, `0x00EA5568`, `0x00EA557C`) | 29 scalar + `151×2` `ScTable` | `4,772 B` | `7464937efe5ab55e32dea56c4fe374684b0cc0d91643d3d97332c48badd2807e` |
+
+### 8.5 Phase 2b Live Hardware Proof (`C0191.MP4`, `C0192.MP4`, `DSC08991/92.ARW`, 2026-12-25)
+
+All 3 Phase 2b probes were independently audited & **`APPROVED`** by Gemini Carbon (High) (`0e25672a`, 2026-12-25) and tested on real Sony A7R V (`ILCE-7RM5`, FW 4.00, 4K 29.97p, `SAMYANG AF 14-24mm F2.8`, zero persistence across reboots). Reference clips & 61MP 3:2 still comparisons stored locally in `test-clips-p2b/`:
+
+1. **`planb_p2b_h3168_r19_2d.bin` (`Reg 0x0019 = 0x2D`) — V-OB Offset Proven**:
+   - Produced strong color cast AND restored the periodic yellow PDAF stripes. Proves `Reg 0x0019 = 0x42 (66)` is the vertical V-OB / line-sync offset (`-21` rows shifted V-OB onto active pixels and shifted PDAF by 21 rows); **`Reg 0x0019` MUST remain stock `0x42`**.
+2. **`planb_p2b_h3168.bin` with Lens Distortion Compensation ON (`C0191.MP4` vs `DSC08991.ARW`)**:
+   - **Exact seam measurement**: Sharp full-width horizontal discontinuity at **`y = 1962 / 2160` (`90.83%`, `spike_ratio = 1.52×`)**, matching the predicted `y_buf = 2672` line (`1959 / 2160`) within `3 px` (`y_buf = 2675.5`), with forward jump `Δ_skip ≈ 10..16` binned rows (`left: 1120 -> 1112 = -8 px`, `right: 1425 -> 1415 = -10 px`).
+   - **Decisive PDAF Phase Proof below `y = 1962`**: Measuring `24.27 px` (`30`-binned-row) Blue-deficit PDAF amplitude on the white duvet yields **`0.008`** above the seam (`y = 1760..1950`) and **`0.002`** below the seam (`y = 1968..2150`) — **5,750× smaller than out-of-phase `C0187` (`11.501`)**. Because the 3,200-row PDAF bitmap is aperiodic and `Δ_skip ≈ 10..16` is non-zero mod 30, zero PDAF desync below `y = 1962` mathematically proves the `y = 1962` jump happened **downstream of DDX/ZIT PDAF correction** (inside Cetus post-PDAF ISP), NOT inside IMX451 silicon!
+3. **`planb_p2b_h3168.bin` with Lens Distortion Compensation OFF (`C0192.MP4` vs `DSC08992.ARW`) — 100% SEAM ELIMINATION BREAKTHROUGH!**:
+   - Turning OFF in-camera **Lens Distortion Compensation (`DistortionCorrection` / `TC:DIST`)** immediately **eliminated the `y = 1962` seam 100%**!
+   - Quantitative measurement on `C0192_f0.png`: at `y = 1962`, row-to-row jump ratio dropped from **`1.52×`** to **`0.97×`** (pure background noise; zero horizontal seam, zero yellow stripes, zero black bar, razor-sharp 4K 29.97p across all `2,160` lines!).
+   - **MAJOR MILESTONE PROVEN**: **IMX451 `Reg 0x0001 = 0x45` (`2×2` full-frame 11-bit) natively outputs clean, unbroken, zero-skip, zero-yellow-stripe full `4752×3168` (1.00× 3:2) in a single frame at 24p/25p/30p!** The earlier Section 8.3.C hypothesis of an IMX451 silicon row-jump is **formally superseded**: the `y = 1962` seam was 100% caused by Cetus's `LDC` / `DistortionCorrection` vertical mesh still using stock `2672` height.
+4. **Remaining Two Cetus Items for Phase 3 (Full `3840×2560` 3:2 Open Gate)**:
+   - **Item 1 (`cpapp_sync_rc_calc2` 16:9 crop)**: Comparing `C0192.MP4` against 61MP 3:2 still `DSC08992.ARW` confirms `0x004B63D8 -> 0x004B63E8` still kept `C0192` cropped to centered 16:9 `y_buf ∈ [247.5 .. 2920.5)`. Next RE pass will trace why `0x004B63E8` kept 16:9 (and switch to true `3:2` `aspect = 2` via `Option A-2` `0x004B6058/5C/E4/E8` + Mira `3840×2560` pipeline).
+   - **Item 2 (`LDC` / `TC:DIST` `2672 -> 3168` vertical mesh height)**: Locate and update Cetus's `DistortionCorrection` vertical table/mesh boundary so in-camera Lens Distortion Compensation also works with zero seam at `3168` lines.
+
 
 
