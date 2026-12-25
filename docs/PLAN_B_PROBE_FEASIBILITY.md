@@ -203,3 +203,58 @@ Executed on physical Sony A7R V (`ILCE-7RM5`, FW 4.00, Full-Frame 4K 23.98p, `SA
   1. **PDAF Stripe Elimination Verification**: Synchronize `Table E` (`0x00EA51C2`) `Y` origin and Cetus PDAF/DPC vertical mask phase (`0x00DB3770` / `0x00D5840C`) on `p2`/`p3` (or test a `60`-row-multiple shift) to confirm 100% elimination of the `60`-physical-row Blue-deficit yellow stripes.
   2. **Single-Frame Vertical Expansion Probe (`ActiveH = 2672 -> 2800 -> 3168`)**: Expand `WINWV_SZ` (`0x0543 -> 0x0583 -> 0x063B`) and `WINWV_ST` (`0x0239 -> 0x01B9 -> 0x0049`) alongside `EA46C6` (`ActiveH`) and `Table L` (`RdLines`) to verify whether `0x45` outputs all **`4752x3168`** lines in a single frame — unlocking true uncropped **`1.00x` full-frame 4K 3:2 Open Gate (`3840x2560 @ 24p/25p/30p`, `1.2375x` isotropic oversampling, `22.43 ms` RS)**!
 
+---
+
+## 8. Plan B Phase 2: Pure-RAM PDAF Phase Sync & Single-Frame Height Expansion Probes (`make -C camera-payload planb-p2-probe`)
+
+> **Status (2026-12-25)**: All 3 probes independently audited & **`APPROVED`** by Gemini Carbon (High) (`0e25672a`) and **live-tested on physical Sony A7R V (FW 4.00)**.
+> - **`planb_p2_pdaf.bin`**: **100% PASS** — the 60-physical-row Blue-deficit yellow horizontal stripes disappeared completely on the first try!
+> - **`planb_p2_h2800.bin`**: Clean LiveView, zero crash, zero yellow stripes (`1.048×` not discernible by eye due to dynamic 16:9 crop below).
+> - **`planb_p2_h3168.bin`**: LiveView stayed un-squashed 16:9 with **zero bottom black bar**, while exhibiting a **missing horizontal strip in the lower portion with real live scene stitched below it** — fully root-caused via Cetus disassembly in Section 8.3!
+
+Implemented in `camera-payload/chainload/planb_p2_probe.c` (standalone Makefile target `make -C camera-payload planb-p2-probe`, strictly excluded from `all`/`chainload`/`opengate` — `opengate_mvp1.bin` remains byte-for-byte identical at `7,188 B`, SHA-256 `b715d491...`).
+
+### 8.1 Safety & Isolation Invariants (Strict `INCIDENT_ROUTE_A_BC0015.md` Compliance)
+- **ZERO** writes to `0x0119E040..0x0119E33F` (`BACKUP.BIN` subsystem `0xbc` shadow), `0x01E50710..0x01EC9950`, or ANY Backup shadow RAM (all patched VAs are strictly `<= 0x01102583`).
+- **ZERO** modifications to `0x0095CCFC` (read-only sentinel ONLY) and **ZERO** modifications to `0x011024C0` (`Reg 0x0001 = 0x45` stays 100% untouched).
+- **ZERO** `0xFE04EB00` Pre-Kernel hook, **ZERO** Open Gate / `av-cam` / `initrd` / `og_patch` / LZMA / code caves; keeps `0x00381144 -> 0xBF00E014` (`b.n 0x00381170; nop`).
+- Verifies both read-only load sentinels (`+0x00FFADC8 == 0x0B`, `+0x00854CFC == 0xF8C0F001`), ALL scalar pre-image words (16 in `pdaf`, 25 in `h2800`/`h3168`), and `ScTable s0/s1 +0x004` sentinels (`0x0A900A70` / `0x0A900AF0` in `h2800`/`h3168`) **before writing any word**, then applies strictly 32-bit aligned writes + per-word `dc cvac` + `dsb sy` + full per-word non-posted PCIe readback (covering every scalar word and all `151 × 2` `ScTable` `u16` vertical fields).
+
+### 8.2 3-Probe Matrix, Carbon High Sign-Off & Live Hardware Results (`0` FP/NEON, `<= 7200 B`)
+
+| Binary (`camera-payload/build/`) | `PROBE_MODE` | `WINWV_ST` / `WINWV_SZ` | `ActiveH` (`DELTA_H`) | `Y_PDAF` / `CROP_Y` / `OPT_Y` | `RdLines` / `V_st` / `V_ph` | Size & SHA-256 | Live Hardware Result (2026-12-25) |
+|---|---:|---|---|---|---|---|---|
+| `planb_p2_pdaf.bin` | `0` | `0x0049` (`73`) / `0x0543` (`1347`) | `2672` (`+0`) | `2` / `0` / `78` | stock (unchanged) | `3,872 B` (`28314fea...aa1a`) | **PASS** — top-shifted FOV, **60-row yellow stripes 100% eliminated** |
+| `planb_p2_h2800.bin` | `1` | `0x01B9` (`441`) / `0x0583` (`1411`) | `2800` (`+128`) | `186` / `184` / `446` | `1457` / `4704` / `3856` | `4,724 B` (`b3fc325e...9ecb`) | Clean LiveView, 0 yellow stripes (`y_buf=2672` mapped to `y_lcd=2108/2160` behind OSD) |
+| `planb_p2_h3168.bin` | `2` | `0x0049` (`73`) / `0x063B` (`1595`) | `3168` (`+496`) | `2` / `0` / `78` | `1641` / `5321` / `769` | `4,724 B` (`3fb7e3ca...a60c`) | Un-squashed 16:9, **0 bottom black bar**, lower horizontal band missing with live bottom scene stitched up |
+
+### 8.3 Complete Cetus Reverse-Engineering Record & Disassembly Root-Cause Proof (`cpapp-b.bin`)
+
+All reverse-engineered function entry VAs, reference C prototypes, and struct offsets are permanently documented in `camera-payload/include/r5_fw400_abi.h` (Section 3b).
+
+#### A. Dual-Engine 60-Physical-Row Blue-Masked PDAF Fix (Live-Verified `PASS`)
+- Cetus embeds three `400 B` (`3,200`-binned-row) full-sensor `2×2` Blue-masked PDAF row-shielding bitmaps at **`VA 0x00D2FCA8` / `0x00D2FE38` / `0x00D2FFC8`**. Direct DFT of the ROM bitmap over a `2,672`-row window yields fundamental **`k = 89`** (`30.0225` binned / `60.045` physical rows) and 2nd harmonic **`k = 178`** — matching the `C0187` video DFT to 4 significant digits.
+- Because the 3,200-row bitmap has no short repeating superperiod, both hardware PDAF engines index it by absolute `2×2` coordinate **`y_pdaf = (WINWV_ST - 69) / 2`**:
+  1. **Engine A (`DDX`)**: `0x00D5840C` lookup (site `0x0075BAB8`) -> `cpapp_ddx_pdaf_write_mmio` (`0x0025DEF4`, MMIO `+0x54AC` @ `0x0025E13C`); `0x0880`/`0x08C0` words at `0x00D58498` / `0x00D584A4`.
+  2. **Engine B (`ZIT/SA`)**: `cpapp_zit_pdaf_bitmap_a/b` (`0x0089BF16` / `0x0089BFC8`) reading `ScTable[4/5] + 0x95E` (`0x00D15FAC` / `0x00D16B64`).
+- Synchronizing both engines plus `DEFDET` `crop_y = (WINWV_ST - 73) / 2` (`0x00DB3940/54`, consumed by `cpapp_defdet_boot_preclip` `0x0089F574` & `cpapp_defdet_runtime_crop` `0x0089C886`) and `Table E` `opt_y = WINWV_ST + 5` (`0x00EA530C/18`) completely eliminated the yellow stripes on real hardware (`planb_p2_pdaf.bin`).
+
+#### B. Why `planb_p2_h3168` Was NOT Vertically Squashed (100% Disassembly Proof)
+1. Because Mira remained stock, `[ParamSet + 0x84]` (`ImageParam.aspect`) stayed `0` (`16:9`).
+2. `cpapp_sync_rc_calc2` (`0x004B5CAC`) read `ActiveW = 4752, ActiveH = 3168` (from our patched `Table I0` `0x00EA4A48/70`) and dynamically shrunk `crop_h` back to `(9 * 4752) / 16 = 2673` (`udiv` @ `0x004B620E`), calling `cpapp_calc_rcs` (`0x00B074A0`) to center **`y_buf ∈ [247.5 .. 2920.5)`** (`2673` rows, discarding `247.5` top rows and `247.5` bottom rows).
+3. `cpapp_param_set_l2` (`0x004C44C4`) compared `crop_h (2673) != ActiveH (3168)` (`0x004C45D4`) and routed Stage-1 away from static `cpapp_split_l1b` (`0x00749992`) into dynamic **`cpapp_split_ezoom2` (`0x0025758C`) -> `cpapp_calc_sgc_ezoom2e` (`0x0076D202`) -> `cpapp_write_cam_lrc_sgc` (`0x0025DBB8`)**, which programmed dynamic 1:1 square-pixel steps (`H_st = 4489, V_st ≈ 4491`) and completely bypassed static `ScTable[4/5] +0x784 (5321)`!
+4. **1-Word Pure-RAM Full-Sensor Squash Fix (Option A-1, zero Mira changes, zero cave)**:
+   - Patch **`VA 0x004B63D8`** (`file off 0x003AE3D8`): `0xF0002803u` (`cmp r0, #3; beq.w 0x4b682c` lo16) -> **`0xBF00E006u`** (`b.n 0x004B63E8; nop`), entering Sony's built-in full-sensor `(0, 0, 4752, 3168) -> (3840, 2160)` override path (bypassing both 16:9 center-crop and SteadyShot IBIS margin crop so all `3168` buffer rows `y_buf ∈ [0 .. 3168)` squash visibly at `1.186×` into `3840 × 2160`).
+
+#### C. Why a Lower Horizontal Band Was Missing with Live Scene Stitched Below It & Zero Bottom Black Bar
+- **Zero Cetus Bug**: Exhaustive audit of `cpapp_dmm_get_write_buf` (`0x0049C7FC`), `cpapp_param_set_l1` (`0x004C3ECC`), `cpapp_alloc_nrv_ref` (`0x004C4F5C`), `cpapp_splitee_set_param_l1` (`0x00749076`), `cpapp_split_ezoom2` (`0x0025758C`), all `1,500` `ScTable[4/5]` fields (diffed against stock `3,528`-row APS-C `ScTable[6/7]`), and all `186` IMX451 SPI/I2C shadow registers confirms **zero** Cetus DRAM ring wrap, vertical split, or buffer cap (`SplitEE` splits strictly horizontally).
+- **Conservation-of-Rows Silicon Proof (`IMX451 Reg 0x0001 = 0x45`)**:
+  1. `planb_p2_h3168` displayed real live scene all the way through `y_buf = 2920.5` (**at least `+249` binned / `+498` physical rows past `2672`**) with **zero bottom black bar** — proving `0x45` does **not** halt output at `2672` lines (unlike `0x47`, which stopped dead at `1782`).
+  2. When `WINWV_SZ = 1595` exceeds `0x45`'s native `1347`-cycle (`2672`-row) budget, `0x45`'s internal vertical row-address decoder jumps forward by **`Δ_skip` binned rows** at a seam `Y_seam` in the lower frame (`y_buf = 2672` lands at **`y_lcd = (2672 - 247.5) * 2160 / 2673 = 1959 / 2160`**, `9.3%` above the bottom edge in `h3168`, vs `2108 / 2160` hidden behind the LCD OSD bar in `h2800`!) and immediately continues clocking out real physical rows below the jump (`y_32 = Y_seam + Δ_skip .. 3168`).
+  3. Because the unpatched `16:9` center-crop discarded `y_buf ∈ [2920.5 .. 3168)` (`247.5` bottom rows), any post-array dark tail of length `Δ_skip <= 247` binned rows was hidden completely inside the cropped-off tail.
+
+#### D. Next Diagnostic Step (Phase 2b — Full `[0 .. 3168)` Visibility & Seam Characterization)
+1. Apply the 1-word full-sensor squash hook **`VA 0x004B63D8 -> 0xBF00E006`** to `planb_p2_h3168` (and `h2800`), record a 2-second clip on a straight diagonal edge/ruler to measure exact **`Y_seam`** and **`Δ_skip`** (plus any exposed dark tail in `y_buf ∈ [3168 - Δ_skip .. 3168)`).
+2. Check whether the `Y_seam` jump is timing-gated (e.g., **`Reg 0x0019`** at `RegMatrix col=11 row 10`, stock `0x42` vs full-height 3:2 `0x2D`) or hardwired in `0x45`'s internal row-decoder ROM.
+
+

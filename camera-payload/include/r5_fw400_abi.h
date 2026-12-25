@@ -322,6 +322,73 @@ _Static_assert((CPAPP_REGMAT_C11_R8_OFF + CPAPP_LOAD_VA) == CPAPP_REGMAT_C11_R8_
 _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRIX_COL11_SEL_VA,
                "CPAPP_REGMATRIX_COL11_SEL_OFF mismatch");
 
+/*
+ * Plan B Phase-2 pure-RAM PDAF-sync & single-frame vertical height expansion
+ * .rodata ABI sites for C11 (0x0880 / 0x08C0, idx=23/24, Reg 0x0001 = 0x45).
+ * All VAs are strictly < 0x0119E040 (disjoint from Backup subsystem 0xbc shadow).
+ */
+#define CPAPP_DDX_PDAF_0880_VA          0x00D58498u /* orig 0x00FA01F9u (hi16 = y_pdaf 250) */
+#define CPAPP_DDX_PDAF_0880_OFF         (CPAPP_DDX_PDAF_0880_VA - CPAPP_LOAD_VA)
+#define CPAPP_DDX_PDAF_08C0_VA          0x00D584A4u /* orig 0x00FA01F9u (hi16 = y_pdaf 250) */
+#define CPAPP_DDX_PDAF_08C0_OFF         (CPAPP_DDX_PDAF_08C0_VA - CPAPP_LOAD_VA)
+
+#define CPAPP_SC_0880_S0_VA             0x00D15650u /* 0x0880/0x08C0 ScTable stripe 0 (+0x004 = 0x0A900A70u) */
+#define CPAPP_SC_0880_S0_OFF            (CPAPP_SC_0880_S0_VA - CPAPP_LOAD_VA)
+#define CPAPP_SC_0880_S1_VA             0x00D16208u /* 0x0880/0x08C0 ScTable stripe 1 (+0x004 = 0x0A900AF0u) */
+#define CPAPP_SC_0880_S1_OFF            (CPAPP_SC_0880_S1_VA - CPAPP_LOAD_VA)
+#define CPAPP_SC_0880_S0_004_EXPECT     0x0A900A70u
+#define CPAPP_SC_0880_S1_004_EXPECT     0x0A900AF0u
+
+#define CPAPP_SC_0880_S0_784_VA         0x00D15DD4u /* s0+0x784 H_st:V_st   (orig 0x11891189u) */
+#define CPAPP_SC_0880_S0_784_OFF        (CPAPP_SC_0880_S0_784_VA - CPAPP_LOAD_VA)
+#define CPAPP_SC_0880_S0_78C_VA         0x00D15DDCu /* s0+0x78C V_init_ph   (orig 0x00001521u) */
+#define CPAPP_SC_0880_S0_78C_OFF        (CPAPP_SC_0880_S0_78C_VA - CPAPP_LOAD_VA)
+#define CPAPP_SC_0880_S0_95C_VA         0x00D15FACu /* s0+0x95C y_pdaf hi16 (orig 0x00FA0101u) */
+#define CPAPP_SC_0880_S0_95C_OFF        (CPAPP_SC_0880_S0_95C_VA - CPAPP_LOAD_VA)
+
+#define CPAPP_SC_0880_S1_784_VA         0x00D1698Cu /* s1+0x784 H_st:V_st   (orig 0x11891189u) */
+#define CPAPP_SC_0880_S1_784_OFF        (CPAPP_SC_0880_S1_784_VA - CPAPP_LOAD_VA)
+#define CPAPP_SC_0880_S1_78C_VA         0x00D16994u /* s1+0x78C V_init_ph   (orig 0x00001521u) */
+#define CPAPP_SC_0880_S1_78C_OFF        (CPAPP_SC_0880_S1_78C_VA - CPAPP_LOAD_VA)
+#define CPAPP_SC_0880_S1_95C_VA         0x00D16B64u /* s1+0x95C y_pdaf hi16 (orig 0x00FA0101u) */
+#define CPAPP_SC_0880_S1_95C_OFF        (CPAPP_SC_0880_S1_95C_VA - CPAPP_LOAD_VA)
+
+#define CPAPP_DEFDET_0880_Y_VA          0x00DB3940u /* DEFDET idx=23 crop_y hi16 (orig 0x00F8000Au) */
+#define CPAPP_DEFDET_0880_Y_OFF         (CPAPP_DEFDET_0880_Y_VA - CPAPP_LOAD_VA)
+#define CPAPP_DEFDET_08C0_Y_VA          0x00DB3954u /* DEFDET idx=24 crop_y hi16 (orig 0x00F8000Au) */
+#define CPAPP_DEFDET_08C0_Y_OFF         (CPAPP_DEFDET_08C0_Y_VA - CPAPP_LOAD_VA)
+
+#define CPAPP_TABLE_E_I23_Y_VA          0x00EA530Cu /* Table E idx=23 opt_y lo16 (orig 0x00E2023Eu) */
+#define CPAPP_TABLE_E_I23_Y_OFF         (CPAPP_TABLE_E_I23_Y_VA - CPAPP_LOAD_VA)
+#define CPAPP_TABLE_E_I24_Y_VA          0x00EA5318u /* Table E idx=24 opt_y hi16 (orig 0x023E0032u) */
+#define CPAPP_TABLE_E_I24_Y_OFF         (CPAPP_TABLE_E_I24_Y_VA - CPAPP_LOAD_VA)
+
+#define CPAPP_TABLE_I0_I23_H_VA         0x00EA4A48u /* Table I0 idx=23 ActiveH hi16 (orig 0x0A70000Au) */
+#define CPAPP_TABLE_I0_I23_H_OFF        (CPAPP_TABLE_I0_I23_H_VA - CPAPP_LOAD_VA)
+#define CPAPP_TABLE_I0_I24_H_VA         0x00EA4A70u /* Table I0 idx=24 ActiveH lo16 (orig 0x000A0A70u) */
+#define CPAPP_TABLE_I0_I24_H_OFF        (CPAPP_TABLE_I0_I24_H_VA - CPAPP_LOAD_VA)
+
+#define CPAPP_TABLE_L_I23_RD_VA         0x00EA5574u /* Table L idx=23 RdLines (orig 0x05710571u) */
+#define CPAPP_TABLE_L_I23_RD_OFF        (CPAPP_TABLE_L_I23_RD_VA - CPAPP_LOAD_VA)
+#define CPAPP_TABLE_L_I24_RD0_VA        0x00EA5584u /* Table L idx=24 RdLines hi16 (orig 0x05710000u) */
+#define CPAPP_TABLE_L_I24_RD0_OFF       (CPAPP_TABLE_L_I24_RD0_VA - CPAPP_LOAD_VA)
+#define CPAPP_TABLE_L_I24_RD1_VA        0x00EA5588u /* Table L idx=24 RdLines lo16 (orig 0x00080571u) */
+#define CPAPP_TABLE_L_I24_RD1_OFF       (CPAPP_TABLE_L_I24_RD1_VA - CPAPP_LOAD_VA)
+
+_Static_assert(CPAPP_DDX_PDAF_0880_VA < 0x0119E040u && CPAPP_DDX_PDAF_08C0_VA < 0x0119E040u &&
+               CPAPP_SC_0880_S0_VA < 0x0119E040u && CPAPP_SC_0880_S1_VA < 0x0119E040u &&
+               CPAPP_SC_0880_S1_95C_VA < 0x0119E040u && CPAPP_DEFDET_08C0_Y_VA < 0x0119E040u &&
+               CPAPP_TABLE_E_I24_Y_VA < 0x0119E040u && CPAPP_TABLE_I0_I24_H_VA < 0x0119E040u &&
+               CPAPP_TABLE_L_I24_RD1_VA < 0x0119E040u,
+               "All Plan B Phase-2 target VAs must stay strictly below 0x0119E040 Backup shadow");
+_Static_assert((CPAPP_SC_0880_S0_VA + 0x784u) == CPAPP_SC_0880_S0_784_VA &&
+               (CPAPP_SC_0880_S0_VA + 0x78Cu) == CPAPP_SC_0880_S0_78C_VA &&
+               (CPAPP_SC_0880_S0_VA + 0x95Cu) == CPAPP_SC_0880_S0_95C_VA &&
+               (CPAPP_SC_0880_S1_VA + 0x784u) == CPAPP_SC_0880_S1_784_VA &&
+               (CPAPP_SC_0880_S1_VA + 0x78Cu) == CPAPP_SC_0880_S1_78C_VA &&
+               (CPAPP_SC_0880_S1_VA + 0x95Cu) == CPAPP_SC_0880_S1_95C_VA,
+               "ScTable 0x0880 s0/s1 sub-offset mismatch");
+
 /* Isolated Mode 12 (0x5002) 24p (23.976 fps) timing override VAs (.rodata) */
 #define CPAPP_TABLE_F_M12_SVR_VA        0x00DB3BACu /* Table F[12]+0x08: u16 svr 1->2 */
 #define CPAPP_TABLE_H0_M12_VMAX0_VA     0x00DB4140u /* Table H0[12]+0x04: VMAX 2310->2888 */
@@ -355,6 +422,145 @@ _Static_assert((CPAPP_REGMATRIX_COL11_SEL_OFF + CPAPP_LOAD_VA) == CPAPP_REGMATRI
  * ALL Route A feature and probe payloads are STRICTLY FORBIDDEN from writing
  * to any Backup NVRAM shadow range above. See docs/INCIDENT_ROUTE_A_BC0015.md.
  */
+
+/* =========================================================================
+ * 3b. Cetus (CXD90058) Reverse-Engineered Sensor, PDAF, DMM & Stage-1/2
+ *     Pipeline ABI (FW 4.00, Cortex-R7 Thumb-2, Plan B Phase 2 RE Record)
+ * =========================================================================
+ *
+ * Verified Thumb-2 function entry VAs (all checked for real push prologues in
+ * cpapp-b.bin; mid-function call/patch sites are explicitly tagged _SITE_VA /
+ * _HOOK_VA rather than _FN_VA):
+ *
+ *  A. Sensor ImagerDrvParam & SLVS-EC / Camcore Setup
+ *   - void cpapp_imager_build_drvparam(void *ctx);              @ 0x0095EA44
+ *       Sole constructor binding all 14 ImagerDrvParam tables (37 drive modes).
+ *       Reads Table L RdLines @ 0x0095EF92 for shutter SHS ceiling & VMAX check.
+ *       Dynamic WINWV_ST write exists ONLY for magnify mode 0x8000 @ 0x0095F2E0.
+ *   - int  cpapp_calc_drvparam_with_arg(void *out, u32 mode);   @ 0x00130FC8
+ *   - int  cpapp_camcore_drvparam(void *out, const void *i0);   @ 0x00131110
+ *       Propagates Table I0 (0x00EA46C6) ActiveH (+26) into Camcore VC0 window.
+ *   - int  cpapp_ec_drvparam(void *out, const void *drv);       @ 0x00131290
+ *       SLVS-EC 8-lane link/bit-depth/width setup (ZERO dependency on ActiveH).
+ *   - int  cpapp_lc_drvparam(void *out, const void *i0);        @ 0x001314C0
+ *       Line-controller vertical window setup driven directly from Table I0.
+ *   - int  cpapp_zpd_ctrl(void *ctx, ...);                      @ 0x0025BE7C
+ *       VC1 ZAF on-sensor PDAF stream controller (site 0x0025BF80; idle when
+ *       Reg 0x0005=0x01, 0x000E=0, 0x0010=0 -> Table I1 0x00EA4C44 unchanged).
+ *
+ *  B. Dual-Engine 60-Physical-Row (30-Binned-Row) Blue-Masked PDAF Correction
+ *     & Companion Static DPC / Optical Center Origin Tables
+ *     Universal 2x2 coordinate laws (verified across C10 ST=1093, C11 ST=569,
+ *     and live hardware planb_p2_pdaf ST=73 -> 0 yellow stripes):
+ *       y_pdaf = (WINWV_ST - 69) / 2   (DDX 0x00D58498/A4 & ScTable +0x95E)
+ *       crop_y = (WINWV_ST - 73) / 2   (DEFDET 0x00DB3940/54)
+ *       opt_y  =  WINWV_ST + 5         (Table E 0x00EA530C/18)
+ *   - 0x00D2FCA8 / 0x00D2FE38 / 0x00D2FFC8: Three 400 B (3,200-binned-row)
+ *       full-sensor 2x2 Blue-masked PDAF row-shielding bitmaps (DFT k=89 over
+ *       2672 rows = 30.0225 binned / 60.045 physical rows, aperiodic -> indexed
+ *       by absolute y_pdaf rather than a small modulo phase).
+ *   - void cpapp_ddx_pdaf_write_mmio(void *ddx, ...);           @ 0x0025DEF4
+ *       Engine A: writes DDX0/1 periodic PDAF gain/offset MMIO +0x54AC (site
+ *       0x0025E13C) fed from 0x00D5840C lookup (site 0x0075BAB8).
+ *   - void cpapp_zit_pdaf_bitmap_a(void *ctx, ...);             @ 0x0089BF16
+ *   - void cpapp_zit_pdaf_bitmap_b(void *ctx, ...);             @ 0x0089BFC8
+ *       Engine B: ZIT/SA 3,200-row PDAF bitmap & pixel-replacement engine
+ *       (sites 0x0089BF2C / 0x0089C0AE), indexing bitmaps via ScTable +0x95E.
+ *   - void cpapp_defdet_boot_preclip(void *ctx);                @ 0x0089F574
+ *       Boot-time DEFDET.BIN static defect pre-clipper using 0x00DB3770 crop_y.
+ *   - void cpapp_defdet_runtime_crop(void *ctx, ...);           @ 0x0089C886
+ *       Runtime static DPC crop matcher using 0x00DB3770 crop_y.
+ *
+ *  C. DMM L1 RAW / NRV 3DNR Dynamic Allocation & L1/L2 SplitEE Pipeline
+ *   - void *cpapp_dmm_get_write_buf(void *dmm, u32 size);       @ 0x0049C7FC
+ *       Checks [slot+8] == m_size (site 0x0049C870); reallocates contiguous
+ *       DRAM on any m_size change (0x0049CB04 -> 0x004EACD8, no fixed wrap).
+ *   - void *cpapp_dmm_alloc_pages(u32 tag, u32 bytes);          @ 0x00AF54E8
+ *       Allocates from Cetus's 112 MiB DMM pool (0x01091540: 0x1000 x 28 KiB).
+ *   - int  cpapp_param_set_l1(void *ctx, ...);                  @ 0x004C3ECC
+ *   - int  cpapp_alloc_nrv_ref(void *ctx, ...);                 @ 0x004C4F5C
+ *   - u32  cpapp_nrv_size_query(const void *sc_tbl);            @ 0x007410DC
+ *       Dynamically sizes L1 NRV 3DNR ref buffer from ScTable +0x128..+0x13E
+ *       (0880 3188 rows = 23.87 MB, 11.35 MB below stock APS-C 0881 35.22 MB).
+ *   - int  cpapp_splitee_set_param_l1(void *ee, ...);           @ 0x00749076
+ *       Programs L1 IIF/DDX/NRV exclusively from ScTable +0x000..0x172.
+ *
+ *  D. Dynamic 16:9 Center-Crop & Stage-1 CamLrcSgc Scaler Path (h3168 RE)
+ *   - void cpapp_sync_rc_calc2(void *ctx, ...);                 @ 0x004B5CAC
+ *       Reads [sl,#0x84] (ImageParam.aspect: 0=16:9, 2=3:2) @ 0x004B605A &
+ *       0x004B60E6. When aspect==0 and ActiveH=3168 (> 9*4752/16 = 2673),
+ *       udiv @ 0x004B620E shrinks crop_h to 2673 and CalcRCS @ 0x00B074A0
+ *       centers crop_y = 247.5 (y_buf in [247.5..2920.5)).
+ *       At 0x004B63D6..0x004B63DA (`cmp r0,#3; beq.w 0x4b682c`), Movie mode
+ *       takes the cropped path; patching 0x004B63D8 -> `b.n 0x4b63e8; nop`
+ *       enters Sony's built-in full-sensor (0, 0, ActiveW, ActiveH) ->
+ *       (3840, 2160) path (bypassing both 16:9 crop and IBIS margin crop).
+ *   - void cpapp_calc_rcs(void *rcs_out, ...);                  @ 0x00B074A0
+ *   - int  cpapp_param_set_l2(void *ctx, ...);                  @ 0x004C44C4
+ *       Compares [CamHead+0xD86] (crop_h) vs [CamHead+0x48A] (ActiveH) @
+ *       0x004C45D4; if unequal, sets [sp+0x44]=1 -> Split_Ezoom2 instead of
+ *       static Split_L1b.
+ *   - int  cpapp_split_l1b(void *ee, ...);                      @ 0x00749992
+ *       Static ScTable Stage-1 path (sets [ExlWrapper+0]=0 -> uses ScTable
+ *       +0x784 V_st and +0x78C V_ph directly).
+ *   - int  cpapp_split_ezoom2(void *ee, ...);                   @ 0x0025758C
+ *       Dynamic crop/zoom Stage-1 path (sets [ExlWrapper+0]=2, DRAM y_off
+ *       stride adjust @ 0x00257BD4, calls calcSgcParamCamEzoom2E).
+ *   - int  cpapp_calc_sgc_ezoom2e(void *exl, ...);              @ 0x0076D202
+ *       Computes independent dynamic X/Y CamLrcSgc steps into ExlWrapper+0x690.
+ *   - void cpapp_write_cam_lrc_sgc(void *exl, ...);             @ 0x0025DBB8
+ *       Writes CamLrcSgc MMIO +0x9000..0x905C from ExlWrapper+0x690 when
+ *       mode in {1,2}, or from static ScTable +0x784/+0x78C when mode==0.
+ */
+#define CPAPP_FN_IMAGER_BUILD_DRV_VA    0x0095EA44u
+#define CPAPP_FN_CALC_DRVPARAM_ARG_VA   0x00130FC8u
+#define CPAPP_FN_CAMCORE_DRVPARAM_VA    0x00131110u
+#define CPAPP_FN_EC_DRVPARAM_VA         0x00131290u
+#define CPAPP_FN_LC_DRVPARAM_VA         0x001314C0u
+#define CPAPP_FN_ZPD_CTRL_VA            0x0025BE7Cu
+
+#define CPAPP_PDAF_BITMAP0_VA           0x00D2FCA8u /* 400 B (3,200-row 2x2 bitmap 0) */
+#define CPAPP_PDAF_BITMAP1_VA           0x00D2FE38u /* 400 B (3,200-row 2x2 bitmap 1) */
+#define CPAPP_PDAF_BITMAP2_VA           0x00D2FFC8u /* 400 B (3,200-row 2x2 bitmap 2) */
+#define CPAPP_SITE_DDX_PDAF_LOOKUP_VA   0x0075BAB8u
+#define CPAPP_FN_DDX_PDAF_WRITE_MMIO_VA 0x0025DEF4u /* MMIO +0x54AC write @ 0x0025E13C */
+#define CPAPP_FN_ZIT_PDAF_BITMAP_A_VA   0x0089BF16u /* ScTable +0x95E reader A */
+#define CPAPP_FN_ZIT_PDAF_BITMAP_B_VA   0x0089BFC8u /* ScTable +0x95E reader B */
+#define CPAPP_FN_DEFDET_BOOT_PRECLIP_VA 0x0089F574u
+#define CPAPP_FN_DEFDET_RUNTIME_CROP_VA 0x0089C886u
+
+#define CPAPP_DMM_POOL_DESC_VA          0x01091540u /* 112 MiB Cetus DMM page pool */
+#define CPAPP_FN_DMM_GET_WRITE_BUF_VA   0x0049C7FCu
+#define CPAPP_FN_DMM_ALLOC_PAGES_VA     0x00AF54E8u
+#define CPAPP_FN_PARAM_SET_L1_VA        0x004C3ECCu
+#define CPAPP_FN_PARAM_SET_L2_VA        0x004C44C4u
+#define CPAPP_FN_ALLOC_NRV_REF_VA       0x004C4F5Cu
+#define CPAPP_FN_NRV_SIZE_QUERY_VA      0x007410DCu
+#define CPAPP_FN_SPLITEE_SET_L1_VA      0x00749076u
+
+#define CPAPP_FN_SYNCRC_CALC2_VA        0x004B5CACu
+#define CPAPP_FN_CALC_RCS_VA            0x00B074A0u
+#define CPAPP_FN_SPLIT_L1B_VA           0x00749992u
+#define CPAPP_FN_SPLIT_EZOOM2_VA        0x0025758Cu /* DRAM y_off stride @ 0x00257BD4 */
+#define CPAPP_FN_CALC_SGC_EZOOM2E_VA    0x0076D202u
+#define CPAPP_FN_WRITE_CAM_LRC_SGC_VA   0x0025DBB8u
+
+/* 1-word full-sensor diagnostic squash hook inside cpapp_sync_rc_calc2 (Option A-1):
+ * Replaces `cmp r0,#3; beq.w 0x4b682c` (lo16) with `b.n 0x4b63e8; nop` so Movie
+ * mode uses full (0, 0, ActiveW, ActiveH) -> (3840, 2160) without 16:9/IBIS crop. */
+#define CPAPP_HOOK_SYNCRC_FULLSENSOR_VA  0x004B63D8u
+#define CPAPP_HOOK_SYNCRC_FULLSENSOR_OFF (CPAPP_HOOK_SYNCRC_FULLSENSOR_VA - CPAPP_LOAD_VA)
+#define CPAPP_HOOK_SYNCRC_FULLSENSOR_ORIG 0xF0002803u
+#define CPAPP_HOOK_SYNCRC_FULLSENSOR_NEW  0xBF00E006u
+
+/* Optional 4-word IBIS-compatible 3:2 aspect override in cpapp_sync_rc_calc2 (Option A-2) */
+#define CPAPP_HOOK_SYNCRC_ASP_A0_VA     0x004B6058u /* 0xF8DA5594u -> 0x23025594u */
+#define CPAPP_HOOK_SYNCRC_ASP_A1_VA     0x004B605Cu /* 0xF2C03084u -> 0xF2C0BF00u */
+#define CPAPP_HOOK_SYNCRC_ASP_B0_VA     0x004B60E4u /* 0xF8DA8114u -> 0x20028114u */
+#define CPAPP_HOOK_SYNCRC_ASP_B1_VA     0x004B60E8u /* 0x28040084u -> 0x2804BF00u */
+
+_Static_assert(CPAPP_HOOK_SYNCRC_FULLSENSOR_VA < 0x0119E040u,
+               "Full-sensor SyncRC hook must stay strictly below Backup shadow");
 
 /* =========================================================================
  * 4. Mira RTOS av-cam.bin (FW 4.00, AArch64, loaded at DRAM 0x401000000)
