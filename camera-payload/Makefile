@@ -173,13 +173,15 @@ PLANB_P2_BINS      := $(BUILD)/planb_p2_pdaf.bin \
                       $(BUILD)/planb_p2_h3168.bin \
                       $(BUILD)/planb_p2b_h2800.bin \
                       $(BUILD)/planb_p2b_h3168.bin \
-                      $(BUILD)/planb_p2b_h3168_r19_2d.bin
+                      $(BUILD)/planb_p2b_h3168_r19_2d.bin \
+                      $(BUILD)/planb_p2c_h3168.bin
 PLANB_P2_ELFS      := $(BUILD)/planb_p2_pdaf.elf \
                       $(BUILD)/planb_p2_h2800.elf \
                       $(BUILD)/planb_p2_h3168.elf \
                       $(BUILD)/planb_p2b_h2800.elf \
                       $(BUILD)/planb_p2b_h3168.elf \
-                      $(BUILD)/planb_p2b_h3168_r19_2d.elf
+                      $(BUILD)/planb_p2b_h3168_r19_2d.elf \
+                      $(BUILD)/planb_p2c_h3168.elf
 
 .PHONY: all chainload opengate reset-bc0015 regmatrix-probe winwv-probe planb-p2-probe clean check-toolchain \
         verify verify-chainload verify-opengate verify-reset-bc0015 verify-regmatrix-probe verify-winwv-probe verify-planb-p2-probe
@@ -403,6 +405,9 @@ $(BUILD)/planb_p2b_h3168.o: chainload/planb_p2_probe.c include/r5_config.h inclu
 $(BUILD)/planb_p2b_h3168_r19_2d.o: chainload/planb_p2_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
 	$(CC) $(CFLAGS) -DPROBE_MODE=2 -DPROBE_SQUASH=1 -DPROBE_REG19_VAL=0x2Du -c -o $@ $<
 
+$(BUILD)/planb_p2c_h3168.o: chainload/planb_p2_probe.c include/r5_config.h include/r5_hw.h include/r5_payload.h include/r5_fw400_abi.h $(BUILD)/.cflags.stamp | $(BUILD)
+	$(CC) $(CFLAGS) -DPROBE_MODE=2 -DPROBE_SQUASH=1 -DPROBE_P2C_FULL=1 -c -o $@ $<
+
 $(BUILD)/planb_p2%.elf: $(BUILD)/planb_p2%.o $(REGMAT_COMMON_OBJS) mira.ld
 	$(CC) -Wl,-T,mira.ld $(LDFLAGS_BASE) -o $@ $< $(REGMAT_COMMON_OBJS)
 
@@ -607,7 +612,7 @@ verify-planb-p2-probe: $(PLANB_P2_ELFS) $(PLANB_P2_BINS)
 	@if [ -z "$(OBJDUMP)" ]; then \
 		echo "ERROR: No objdump found to verify zero FP/ASIMD instructions"; exit 1; \
 	 fi; \
-	 for name in planb_p2_pdaf planb_p2_h2800 planb_p2_h3168 planb_p2b_h2800 planb_p2b_h3168 planb_p2b_h3168_r19_2d; do \
+	 for name in planb_p2_pdaf planb_p2_h2800 planb_p2_h3168 planb_p2b_h2800 planb_p2b_h3168 planb_p2b_h3168_r19_2d planb_p2c_h3168; do \
 		elf="$(BUILD)/$$name.elf"; \
 		bin="$(BUILD)/$$name.bin"; \
 		sig=$$(od -An -tx1 -N4 "$$elf" | tr -d ' \n'); \

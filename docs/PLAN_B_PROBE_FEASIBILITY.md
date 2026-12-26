@@ -280,9 +280,44 @@ All 3 Phase 2b probes were independently audited & **`APPROVED`** by Gemini Carb
    - Turning OFF in-camera **Lens Distortion Compensation (`DistortionCorrection` / `TC:DIST`)** immediately **eliminated the `y = 1962` seam 100%**!
    - Quantitative measurement on `C0192_f0.png`: at `y = 1962`, row-to-row jump ratio dropped from **`1.52×`** to **`0.97×`** (pure background noise; zero horizontal seam, zero yellow stripes, zero black bar, razor-sharp 4K 29.97p across all `2,160` lines!).
    - **MAJOR MILESTONE PROVEN**: **IMX451 `Reg 0x0001 = 0x45` (`2×2` full-frame 11-bit) natively outputs clean, unbroken, zero-skip, zero-yellow-stripe full `4752×3168` (1.00× 3:2) in a single frame at 24p/25p/30p!** The earlier Section 8.3.C hypothesis of an IMX451 silicon row-jump is **formally superseded**: the `y = 1962` seam was 100% caused by Cetus's `LDC` / `DistortionCorrection` vertical mesh still using stock `2672` height.
-4. **Remaining Two Cetus Items for Phase 3 (Full `3840×2560` 3:2 Open Gate)**:
-   - **Item 1 (`cpapp_sync_rc_calc2` 16:9 crop)**: Comparing `C0192.MP4` against 61MP 3:2 still `DSC08992.ARW` confirms `0x004B63D8 -> 0x004B63E8` still kept `C0192` cropped to centered 16:9 `y_buf ∈ [247.5 .. 2920.5)`. Next RE pass will trace why `0x004B63E8` kept 16:9 (and switch to true `3:2` `aspect = 2` via `Option A-2` `0x004B6058/5C/E4/E8` + Mira `3840×2560` pipeline).
-   - **Item 2 (`LDC` / `TC:DIST` `2672 -> 3168` vertical mesh height)**: Locate and update Cetus's `DistortionCorrection` vertical table/mesh boundary so in-camera Lens Distortion Compensation also works with zero seam at `3168` lines.
+4. **Remaining Two Cetus Items — SOLVED in Section 8.6 (`planb_p2c_h3168.bin`)**:
+   - **Item 1 (`Rect 2` Stage-2 cancellation)**: Solved via `0x004B6398` (`0xD5190740 -> 0xBF000740`) paired with `0x004B63D8`.
+   - **Item 2 (`LDC` / `TC:DIST` `2672 -> 3168` vertical mesh)**: Solved via `0x004E7DB4` (`ldc_y0: 248 -> 0`) + `0x004E7DC4` (`ldc_h: 2672 -> 3168`) inside `cpapp_ldc_init_sync_cfg` (`0x004E7A70`).
+
+### 8.6 Plan B Phase 2c: Complete `Rect 1 + Rect 2` Full-3168 Unlock & `LDC` `2672 -> 3168` Seam Fix (`planb_p2c_h3168.bin`)
+
+Disassembly of `cpapp_sync_rc_calc2` (`0x004B5CAC`) and `cpapp_ldc_init_sync_cfg` (`0x004E7A70`) resolved both remaining Phase 2b items to exact instruction-level proof (all 25 newly reverse-engineered Cetus function entry VAs and C prototypes are documented in `camera-payload/include/r5_fw400_abi.h` Section 3b):
+
+1. **Why `C0191`/`C0192` Stayed Un-Squashed `16:9`**:
+   - `0x004B63D8 -> 0x004B63E8` **did** force Stage-1 (`Rect 1` = `[SyncRCOut + 0x48..+0x56]`) to scale all `4752 × 3168` rows into `4336 × 2438`.
+   - However, `cpapp_calc_rcs` (`0x00B074A0`) had already written Stage-2 **`Rect 2`** (`[SyncRCOut + 0x84..+0x92]`) = centered `4336 × 2057.0625` (`y0 = 190.46875`) to produce `1:1` square pixels inside Mira's untouched `3840 × 2160` output, algebraically cancelling Stage-1's `2438/3168` squash (`(2438/3168) * (2160 / (2438 * 2673/3168)) = 2160/2673`)!
+   - **1-Word Fix**: Patch **`VA 0x004B6398`** (`0xD5190740 -> 0xBF000740`, `lsls r0,r0,#29; nop`), entering Sony's built-in full-Stage-1 `Rect 2 = (0, 0, 4336, 2438)` path (`0x004B639C`). Combined with `0x004B63D8`, all `3168` rows `y_buf ∈ [0 .. 3168)` squash edge-to-edge (`1.1852×`) into `3840 × 2160`.
+2. **Why `DistortionCorrection` Created the `y = 1962` (`+10..16`-row) Seam**:
+   - `cpapp_ldc_init_sync_cfg` (`0x004E7A70`, sole caller `0x00B08B1A`) loaded `ldc_y0 = 248` (`0x004E7DB4`) and `ldc_h = 2672` (`0x004E7DC4`) from Mira's `16:9` `ParamSet`. `cpapp_rct_normalize_dist_param` (`0x0013D838`) scaled the 10-tile `2672`-row mesh by `2438/3168`, so tile 10 terminated at exact `y_buf = 2672.0` (`y_out = 1959.2 + ~2.8 px` barrel warp = `1962 / 2160`), dropping `Δy_ldc` (`-10..-16` binned rows) to `0` at `y_buf = 2673`.
+   - **2-Word Fix**: Patch **`VA 0x004E7DB4`** (`0x0002F8BA -> 0x0000F04F`, `mov.w r0, #0`) and **`VA 0x004E7DC4`** (`0x0006F8BA -> 0x6046F44F`, `mov.w r0, #3168`) so the 10-tile LDC mesh spans `3168 * (2438/3168) = 2438.000` Stage-1 rows (**100% edge-to-edge with zero seam even with Lens Distortion Compensation ON**).
+   - *(Note for Milestone 2 full `3840 × 2560` 3:2 Open Gate: once Mira sends `3:2` `ParamSet` with `aspect = 2`, `3840 × 2560`, `phys_y0 = 0`, `phys_h = 6336`, both `SyncRC` and `LDC` compute full `4752 × 3168` natively without needing these 4 Cetus diagnostic patches!)*
+
+- **Phase 2c Probe Artifact**: `camera-payload/build/planb_p2c_h3168.bin` (`-DPROBE_MODE=2 -DPROBE_SQUASH=1 -DPROBE_P2C_FULL=1`, **`4,772 B <= 7,200 B`**, SHA-256 `be8fa52f145b917186477075772361f0728f7714c79f8faa7de12ec3b0b4f4d7`, 29 scalar + `151×2` `ScTable`, highest patched VA `0x01102583`, zero Backup shadow writes, `0` FP/NEON) — independently audited & **`APPROVED`** by Gemini Carbon (High) (`0e25672a`, 2026-12-26).
+
+### 8.7 Phase 2c Final Live Hardware Verification (`PLAN B PHASE 2 COMPLETE — 100% PASS!`, 2026-12-26)
+
+Executed on physical Sony A7R V (`ILCE-7RM5`, FW 4.00) with **in-camera Lens Distortion Compensation ON**:
+
+1. **Full `4752 × 3168` (`1.00×` Uncropped 3:2) Edge-to-Edge Vertical FOV + `1.185×` Squash**: **PASS** — top and bottom vertical edges match 61MP 3:2 Still (`DSC08992`), **0 black bars**!
+2. **In-Camera Lens Distortion Compensation (`LDC / TC:DIST`) ON**: **PASS** — the `y = 1962` horizontal seam is **100% eliminated** across all `3,168` rows!
+3. **Zero Yellow PDAF Stripes + 24p/30p Smooth LiveView & Recording**: **PASS** — zero 60-physical-row Blue-deficit stripes, both 24p and 30p run smoothly, cold reboot restores 100% stock!
+4. **Expected Static Hot-Pixel (`DEFDET`/`0x02B1`) Observation (Already Solved by M1 Architecture)**:
+   - As expected for a standalone sensor/Cetus probe (without M1's runtime DDX SRAM converter), changing `0x00DB3940/54` (`crop_y`) from stock `248` to `0` caused Cetus to load the factory pre-clipped `16:9` `2×2` defect table (`y_stored = y_sensor - 248`, which omits the top/bottom `248` rows and shifts remaining masks by `-248` rows; `0x0089F574` does not run at cold boot).
+   - **Milestone 2 Solution (Zero NVRAM Writes)**: Reuse M1's live-verified pure-RAM runtime converter (`Slot 0` full-frame `9504×6336` `1×1` master -> `ConvThin` `1×1 -> 2×2` -> hardware non-persistent DDX SRAM `76 KiB × 2`) so **100% of factory + learned hot pixels across the entire `4752 × 3168` frame are masked cleanly**!
+
+### 8.8 Plan B Final Status -> Ready for Milestone 2 (`3840 × 2560 @ 24p/25p/30p` True 1.00× Full-Frame 4K 3:2 Open Gate)
+
+- **Plan B Hardware Feasibility**: **100% PROVEN & COMPLETE**. Sony A7R V's IMX451 (`Reg 0x0001 = 0x45`, `2×2` 11-bit) + Cetus ISP natively deliver full uncropped **`4752 × 3168`** (`1.00×` 3:2, `15.05 MP`, `22.43 ms` RS, `24p/25p/30p`) with full PDAF correction, full `TC:DIST` Lens Distortion Compensation, zero seams, zero stripes, and zero flash/NVRAM writes.
+- **Next Engineering Milestone (Milestone 2)**:
+  1. **Stage-2 High-Speed UART Loader** (`Stage-1 < 2 KB` -> `921600 bps` -> `Stage-2 64 KB`, lifting the `7,200 B` Cetus SPI limit);
+  2. **True `1.00×` Full-Frame 4K 3:2 Open Gate (`4752×3168 -> 3840×2560 @ 24p/25p/30p`, `1.2375×` isotropic oversampling)** + M1's runtime `Slot 0 -> 2×2 ConvThin` static DPC + `3×3` `1.00×` preserved for 60p + unified zero-reboot mode integration.
+
+
 
 
 

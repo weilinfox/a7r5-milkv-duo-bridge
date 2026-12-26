@@ -49,6 +49,13 @@ _Static_assert(PROBE_SQUASH == 0 || PROBE_SQUASH == 1,
 _Static_assert(PROBE_REG19_VAL == 0 || PROBE_REG19_VAL == 0x2Du,
                "PROBE_REG19_VAL must be 0 (stock 0x42) or 0x2D");
 
+#ifndef PROBE_P2C_FULL
+#define PROBE_P2C_FULL  0
+#endif
+_Static_assert(PROBE_P2C_FULL == 0 ||
+               (PROBE_P2C_FULL == 1 && PROBE_MODE == 2 && PROBE_SQUASH == 1 && PROBE_REG19_VAL == 0),
+               "PROBE_P2C_FULL=1 requires PROBE_MODE=2, PROBE_SQUASH=1, PROBE_REG19_VAL=0");
+
 #if PROBE_MODE == 0
 #define P2_WINWV_ST     0x0049u /* 73 */
 #define P2_WINWV_SZ     0x0543u /* 1347 -> ActiveH 2672 */
@@ -136,8 +143,15 @@ static const struct r5_u32_patch g_p2_patches[] = {
     { CPAPP_SC_0880_S1_78C_OFF,  0x00001521u, P2_V_PH },
 #endif
 #if PROBE_SQUASH
-    /* Full-sensor SyncRC diagnostic squash hook: VA 0x004B63D8 -> b.n 0x004B63E8; nop */
+    /* Full-sensor SyncRC Stage-1 Rect1 bypass: VA 0x004B63D8 -> b.n 0x004B63E8; nop */
     { CPAPP_HOOK_SYNCRC_FULLSENSOR_OFF, CPAPP_HOOK_SYNCRC_FULLSENSOR_ORIG, CPAPP_HOOK_SYNCRC_FULLSENSOR_NEW },
+#endif
+#if PROBE_P2C_FULL
+    /* Full-Stage-1 SyncRC Stage-2 Rect2 bypass: VA 0x004B6398 -> lsls r0,r0,#29; nop (4336x2438 -> 3840x2160) */
+    { CPAPP_SYNC_RC_RECT2_FULL_BYPASS_SITE_OFF, CPAPP_SYNC_RC_RECT2_FULL_BYPASS_ORIG, CPAPP_SYNC_RC_RECT2_FULL_BYPASS_NEW },
+    /* Sync LDC vertical mesh 2672 -> 3168 (y0: 248 -> 0) inside cpapp_ldc_init_sync_cfg (0x004E7A70) */
+    { CPAPP_LDC_SYNC_Y0_LOAD_SITE_OFF, CPAPP_LDC_SYNC_Y0_LOAD_ORIG, CPAPP_LDC_SYNC_Y0_LOAD_NEW },
+    { CPAPP_LDC_SYNC_H_LOAD_SITE_OFF,  CPAPP_LDC_SYNC_H_LOAD_ORIG,  CPAPP_LDC_SYNC_H_LOAD_NEW_3168 },
 #endif
 #if PROBE_REG19_VAL != 0
     /* Reg 0x0019 override: RegMatrix col=11 row 10 + Table L idx=23/24 u16[2] */

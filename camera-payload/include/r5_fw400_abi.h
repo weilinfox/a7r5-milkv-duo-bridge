@@ -574,6 +574,119 @@ _Static_assert((CPAPP_SC_0880_S0_VA + 0x784u) == CPAPP_SC_0880_S0_784_VA &&
 _Static_assert(CPAPP_HOOK_SYNCRC_FULLSENSOR_VA < 0x0119E040u,
                "Full-sensor SyncRC hook must stay strictly below Backup shadow");
 
+/*
+ * Plan B Phase 2c: Cetus SyncRC Stage-1/Stage-2 Crop & CamLrcDst (LDC) Mesh Pipeline
+ * Base load VA of cpapp-b.bin: 0x00108000 (file_off = VA - 0x00108000).
+ * All *_VA macros below are verified function entry VAs (Thumb bit 0 NOT set).
+ * Mid-function instruction patch targets use *_SITE_VA.
+ */
+#define CPAPP_IMAGER_BUILD_DRV_PARAM_VA         0x00131618u /* push {r4-r7, lr} */
+#define CPAPP_RCT_NORMALIZE_DIST_PARAM_VA       0x0013D838u /* push {r4-r7, lr} */
+#define CPAPP_LDC_EVAL_GRID_MESH_VA             0x003F8E60u /* push {r4-r7, lr} */
+#define CPAPP_LDC_EVAL_MESH_VERTICES_VA         0x003F947Cu /* push {r4-r7, lr} */
+#define CPAPP_SYNC_RC_APPLY_IMAGE_PARAM_VA      0x004B0C68u /* push {r4-r7, lr} */
+#define CPAPP_MOVIE_VD_CROP_RUNNER_VA           0x004B232Cu /* push {r4-r7, lr} */
+#define CPAPP_SYNC_RC_LOAD_SC_GEOM_VA           0x004B5830u /* push {r4-r7, lr} */
+#define CPAPP_SYNC_RC_CALC2_VA                  0x004B5CACu /* push {r4-r7, lr} */
+#define CPAPP_MOVIE_VD_EZOOM_CALC_VA            0x004B7A04u /* push {r4-r7, lr} */
+#define CPAPP_MOVIE_L2_PARAM_DISPATCH_VA        0x004C67ACu /* push {r4-r7, lr} */
+#define CPAPP_MOVIE_PACK_L2_DST_PARAM_VA        0x004C6D6Cu /* push {r4-r7, lr} */
+#define CPAPP_EZOOM2_CALC_STEP_VA               0x004DC5C0u /* push {r4, r5, r7, lr} */
+#define CPAPP_EZOOM2_SOLVE_RECT_VA              0x004DDFD4u /* push {r4-r7, lr} */
+#define CPAPP_LDC_INIT_SYNC_CFG_VA              0x004E7A70u /* push {r4-r7, lr} */
+#define CPAPP_LDC_INIT_STILL_CFG_VA             0x004E8250u /* push {r4-r7, lr} */
+#define CPAPP_CAMLRC_NORMALIZE_DIST_PARAM_VA    0x0051A3C8u /* push {r4-r7, lr} */
+#define CPAPP_LDC_LOAD_OPT_CENTER_STATE_VA      0x00A6FC94u /* push {r4, r5, r7, lr} */
+#define CPAPP_LDC_SETUP_GRID_PITCH_VA           0x00A70256u /* push {r4-r7, lr} */
+#define CPAPP_LDC_BUILD_MESH_SYNC_VA            0x00A8E3F4u /* push {r4-r7, lr} */
+#define CPAPP_CALC_RCS_VA                       0x00B074A0u /* push {r4-r7, lr} */
+#define CPAPP_CALC_RCS_WRAP_VA                  0x00B07A26u /* push {r4-r7, lr} */
+#define CPAPP_MAKE_DIST_PARAM_FOR_SYNC_VA       0x00B08B1Au /* push {r4-r7, lr} */
+#define CPAPP_LDC_CALC_FULL_SENSOR_SIZE_VA      0x00B0A04Au /* push {r4-r7, lr} */
+#define CPAPP_LDC_COPY_DRV_OPT_CENTER_VA        0x00B0A0A4u /* leaf: ldr r2, [r0, #0x30] .. bx lr */
+#define CPAPP_IPC_RECV_PARAMSET_VA              0x00B0CD58u /* push {r4-r7, lr} */
+
+/* Mid-function 4-byte-aligned .text patch sites for Plan B Phase 2c (4752x3168 pure-Cetus probe) */
+#define CPAPP_SYNC_RC_RECT2_FULL_BYPASS_SITE_VA  0x004B6398u /* inside cpapp_sync_rc_calc2: lsls r0,r0,#29; bpl.n -> nop */
+#define CPAPP_SYNC_RC_RECT2_FULL_BYPASS_SITE_OFF (CPAPP_SYNC_RC_RECT2_FULL_BYPASS_SITE_VA - CPAPP_LOAD_VA)
+#define CPAPP_SYNC_RC_RECT2_FULL_BYPASS_ORIG     0xD5190740u
+#define CPAPP_SYNC_RC_RECT2_FULL_BYPASS_NEW      0xBF000740u
+
+#define CPAPP_SYNC_RC_RECT1_FULL_BYPASS_SITE_VA  CPAPP_HOOK_SYNCRC_FULLSENSOR_VA /* 0x004B63D8u */
+
+#define CPAPP_LDC_SYNC_Y0_LOAD_SITE_VA           0x004E7DB4u /* inside cpapp_ldc_init_sync_cfg: ldrh.w r0,[sl,#2] -> mov.w r0,#0 */
+#define CPAPP_LDC_SYNC_Y0_LOAD_SITE_OFF          (CPAPP_LDC_SYNC_Y0_LOAD_SITE_VA - CPAPP_LOAD_VA)
+#define CPAPP_LDC_SYNC_Y0_LOAD_ORIG              0x0002F8BAu
+#define CPAPP_LDC_SYNC_Y0_LOAD_NEW               0x0000F04Fu
+
+#define CPAPP_LDC_SYNC_H_LOAD_SITE_VA            0x004E7DC4u /* inside cpapp_ldc_init_sync_cfg: ldrh.w r0,[sl,#6] -> mov.w r0,#3168 */
+#define CPAPP_LDC_SYNC_H_LOAD_SITE_OFF           (CPAPP_LDC_SYNC_H_LOAD_SITE_VA - CPAPP_LOAD_VA)
+#define CPAPP_LDC_SYNC_H_LOAD_ORIG               0x0006F8BAu
+#define CPAPP_LDC_SYNC_H_LOAD_NEW_3168           0x6046F44Fu
+
+_Static_assert((CPAPP_SYNC_RC_RECT2_FULL_BYPASS_SITE_VA & 3u) == 0u &&
+               CPAPP_SYNC_RC_RECT2_FULL_BYPASS_SITE_VA < 0x0119E040u,
+               "Rect2 full-bypass site must be 4-byte aligned and below Backup shadow");
+_Static_assert((CPAPP_LDC_SYNC_Y0_LOAD_SITE_VA & 3u) == 0u &&
+               CPAPP_LDC_SYNC_Y0_LOAD_SITE_VA < 0x0119E040u,
+               "LDC sync y0 site must be 4-byte aligned and below Backup shadow");
+_Static_assert((CPAPP_LDC_SYNC_H_LOAD_SITE_VA & 3u) == 0u &&
+               CPAPP_LDC_SYNC_H_LOAD_SITE_VA < 0x0119E040u,
+               "LDC sync h site must be 4-byte aligned and below Backup shadow");
+
+#ifndef __ASSEMBLER__
+/* Populate 352-byte ImagerDrvParam descriptor from Cetus per-mode tables (0x00131618). */
+void cpapp_imager_build_drv_param(void *drv_param_out, uint32_t drive_mode_idx);
+/* Scale CamLrcDst 10-tile mesh pitch (+0x16/+0x18) & valid span (+0x1C/+0x1E) by stage1_dim / rect1_dim (0x0013D838). */
+void cpapp_rct_normalize_dist_param(void *dist_param, uint16_t stage1_dim, uint16_t rect1_dim, uint32_t axis_is_x);
+/* Evaluate 11x11 lens distortion correction mesh & grid pitch into ldc_out (0x003F8E60). */
+uint32_t cpapp_ldc_eval_grid_mesh(void *mesh_ctx, const void *ldc_cfg, void *grid_work, void *ldc_out, void *ext_arg);
+/* Evaluate per-vertex radial distortion warp offsets across the 11x11 LDC grid (0x003F947C). */
+void cpapp_ldc_eval_mesh_vertices(uint32_t mode, const void *ldc_cfg, void *grid_work, void *out_state);
+/* Unpack SyncRCOut Q12 Rect1/Rect2 crops & LDC params into runtime ImageParam struct (0x004B0C68). */
+void cpapp_sync_rc_apply_image_param(void *wf_ctx, const void *sync_rc_out, void *image_param_out);
+/* Per-VD Movie crop/zoom runner that updates Stage-1/Stage-2 scaler & LDC hardware packets (0x004B232C). */
+void cpapp_movie_vd_crop_runner(void *movie_vd_ctx);
+/* Load sensor/Stage-1/Stage-2 base dimensions from active ScTable into WFParamBase +0xB3C..+0xB52 (0x004B5830). */
+void cpapp_sync_rc_load_sc_geom(void *wf_param_base, const void *sc_table);
+/* Master Movie/LiveView SyncRC geometry solver: builds LDC mesh, Rect1 (Stage-1), and Rect2 (Stage-2) (0x004B5CAC). */
+void cpapp_sync_rc_calc2(void *wf_param_base, const uint32_t *mode_flags, void *sync_rc_out);
+/* Per-VD Movie ezoom/Stage-2 crop calculator reading ImageParam +0x10C0..+0x10DE (0x004B7A04). */
+void cpapp_movie_vd_ezoom_calc(void *ezoom_ctx, const void *image_param, void *l2_out);
+/* Dispatch computed Movie Stage-2 scaler & distortion parameters to L2 ISP packet builder (0x004C67AC). */
+void cpapp_movie_l2_param_dispatch(void *l2_ctx, const void *ezoom_out);
+/* Pack Stage-2 CamLrcSgc independent X/Y scaler steps & crop offsets into hardware descriptor (0x004C6D6C). */
+void cpapp_movie_pack_l2_dst_param(void *hw_l2_pkt, const void *l2_param);
+/* Compute Q14 CamLrcSgc scaler step & phase for a single axis (in_dim -> out_dim, max 4.0x) (0x004DC5C0). */
+int32_t cpapp_ezoom2_calc_step(uint32_t in_q4, uint32_t out_px, void *step_out);
+/* Solve Stage-2 (CamLrcSgc) X and Y scaler steps from Stage-1 Rect2 crop to final output WxH (0x004DDFD4). */
+int32_t cpapp_ezoom2_solve_rect(const void *rect2_in, const uint16_t *out_wh, void *ezoom2_out);
+/* Initialize 120-byte ldc_cfg (+0x64..+0x6A = x0, y0, w, h; +0x39 = 1) for Movie/LV Sync LDC (0x004E7A70). */
+int32_t cpapp_ldc_init_sync_cfg(const void *imager_drv_handle, const void *sync_ldc_in, void *ldc_cfg_out);
+/* Initialize 120-byte ldc_cfg (+0x64..+0x6A; +0x39 = 0) for Still-capture LDC (0x004E8250). */
+int32_t cpapp_ldc_init_still_cfg(const void *imager_drv_handle, const void *still_ldc_in, void *ldc_cfg_out);
+/* Inner CamLrc implementation normalizing distortion grid pitch & reciprocal to post-Stage-1 coords (0x0051A3C8). */
+void cpapp_camlrc_normalize_dist_param(void *dist_param, uint16_t stage1_dim, uint16_t rect1_dim, uint32_t axis_is_x);
+/* Populate active optical-center & lens state work struct prior to LDC vertex evaluation (0x00A6FC94). */
+void cpapp_ldc_load_opt_center_state(const void *ldc_cfg, void *opt_work_out);
+/* Compute 10-tile LDC grid pitch (dim << 3) & reciprocal (0x2000000 / dim) from ldc_cfg +0x68/+0x6A (0x00A70256). */
+void cpapp_ldc_setup_grid_pitch(const void *ldc_cfg, void *grid_work, void *pitch_out, uint32_t flags);
+/* Top-level Sync LDC mesh builder invoking cpapp_ldc_eval_grid_mesh (0x00A8E3F4). */
+int32_t cpapp_ldc_build_mesh_sync(const void *ldc_cfg, void *opt_info, void *dist_out, void *work_buf);
+/* Core CalcRCS solver computing Stage-1 Rect1 and Stage-2 Rect2 crops for target aspect & zoom (0x00B074A0). */
+int32_t cpapp_calc_rcs(const void *rcs_in, void *sync_rc_out);
+/* Wrapper around cpapp_calc_rcs used by cpapp_sync_rc_calc2 (0x00B07A26). */
+int32_t cpapp_calc_rcs_wrap(const void *rcs_in, void *sync_rc_out);
+/* Build Movie/LiveView Sync lens distortion mesh & grid parameters into SyncRCOut +0x08..+0x38 (0x00B08B1A). */
+int32_t cpapp_make_dist_param_for_sync(const void *imager_drv_handle, const void *sync_ldc_in, void *dist_en, void *dist_out);
+/* Compute binned full-sensor dimensions into ldc_cfg +0x60/+0x62 from DrvParam +0x54/+0x66 (0x00B0A04A). */
+void cpapp_ldc_calc_full_sensor_size(const void *drv_param_flat, uint16_t fb_w, uint16_t fb_h, void *ldc_cfg_out);
+/* Copy sensor pitch & Table E optical-center offsets (+12/+14) from ImagerDrv handle into ldc_cfg +0x14..+0x20 (0x00B0A0A4). */
+int32_t cpapp_ldc_copy_drv_opt_center(const void *imager_drv_handle, void *ldc_cfg_out);
+/* Receive Mira IPC ID 21 ParamSet payload into Cetus shadow ParamSet (0x0164FD80 / 0x01650420) (0x00B0CD58). */
+void cpapp_ipc_recv_paramset(const void *ipc_msg, uint32_t msg_len);
+#endif /* !__ASSEMBLER__ */
+
 /* =========================================================================
  * 4. Mira RTOS av-cam.bin (FW 4.00, AArch64, loaded at DRAM 0x401000000)
  * ========================================================================= */
